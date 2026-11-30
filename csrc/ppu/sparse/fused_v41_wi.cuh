@@ -111,7 +111,7 @@ struct Config : ::DSA_Traits<cutlass::bfloat16_t, 512, Arch_> {
     static __forceinline__ __device__ void finish_q(
         const TileParams& p, TensorQ& q, int tidx, int position);
 
-    template<typename T, typename TensorO>
+    template<typename T, bool DynamicBf16 = true, bool StaticBf16 = false, typename TensorO>
     static __forceinline__ __device__ void store_output(
         const TileParams& p, TensorO& accum, typename T::SharedMemoryPlan& plan,
         int warpgroup_idx, int idx_in_warpgroup);
@@ -967,7 +967,7 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
 }
 
 template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4, int Arch, bool PerTokenScale>
-template<typename T, typename TensorO>
+template<typename T, bool DynamicBf16, bool StaticBf16, typename TensorO>
 __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, PerTokenScale>::store_output(
     const TileParams& p, TensorO& accum, typename T::SharedMemoryPlan& plan,
     int warpgroup_idx, int idx_in_warpgroup) {
@@ -1017,12 +1017,13 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
     }
     __syncthreads();
 
-    const OutputFormat format = Mode == FwdMode::Decode && Arch == 80
-        ? fused.output_format : OutputFormat::FP8;
+    const bool bf16_output = !PerTokenScale && (DynamicBf16
+        ? fused.output_format == OutputFormat::BF16 : StaticBf16);
+    const OutputFormat format = Arch == 80 ? fused.output_format : OutputFormat::FP8;
     const bool int8_output = format == OutputFormat::INT8;
     float group_scale_inv = 0.0f;
     if constexpr(PerTokenScale) {
-        if(format != OutputFormat::BF16) {
+        if(!bf16_output) {
             // Four lanes cover one head; a warp covers one complete WV group.
             float group_amax = 0.0f;
             if(head < p.real_heads && multiplier != 0.0f) {
@@ -1086,7 +1087,7 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
             const int in_group = head & 7;
             const int64_t out_offset = int64_t(p.token_idx) * p.real_heads * 512
                 + group * (8 * 512) + tile * (8 * 32) + in_group * 32;
-            if(format == OutputFormat::BF16) {
+            if(bf16_output) {
                 #pragma unroll
                 for(int i = 0; i < 32; ++i) {
                     output::store_bf16(fused.out_fp8, out_offset + i, values[i] * multiplier);

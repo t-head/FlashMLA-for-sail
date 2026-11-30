@@ -41,6 +41,23 @@ at::Tensor allocate_output_scale_factor(const Params& p, const at::Tensor& like)
         {1, aligned_rows * words, aligned_rows}, like.options().dtype(torch::kInt32));
 }
 
+std::pair<at::Tensor, at::Tensor> allocate_fused_output(Params& p, const at::Tensor& q) {
+    const bool bf16_output = p.output_format == OutputFormat::BF16;
+    const auto dtype = bf16_output ? torch::kBFloat16 : p.output_format == OutputFormat::INT8
+        ? torch::kInt8 : torch::kFloat8_e4m3fn;
+    auto out = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512}, q.options().dtype(dtype));
+    auto out_sf = bf16_output ? torch::empty({0}, q.options().dtype(torch::kFloat32))
+                             : allocate_output_scale_factor(p, q);
+    p.out_fp8 = static_cast<uint8_t*>(out.data_ptr());
+    if (!bf16_output) {
+        p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr());
+        p.stride_out_sf_token = out_sf.stride(0);
+        p.stride_out_sf_group = out_sf.stride(1);
+        p.stride_out_sf_word = out_sf.stride(2);
+    }
+    return {out, out_sf};
+}
+
 Params make_fused_params(
     const at::Tensor& q, double sm_scale, int64_t d_v,
     const std::optional<at::Tensor>& attn_sink,
@@ -48,7 +65,7 @@ Params make_fused_params(
     double rms_norm_eps, const at::Tensor& token_positions,
     bool is_rope_neox_style, int64_t rope_dim, const at::Tensor& cos_sin_cache,
     int64_t n_wv_group, int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
-    bool round_sf, bool use_packed_ue8m0, FwdMode mode = FwdMode::Prefill) {
+    bool round_sf, bool use_packed_ue8m0) {
     KU_CHECK_NDIM(q, 3);
     KU_CHECK_NDIM(attn_sink, 1);
     KU_CHECK_NDIM(topk_length, 1);
@@ -71,10 +88,8 @@ Params make_fused_params(
     TORCH_CHECK(q.size(1) / n_wv_group == 8, "WV group size must be 8");
     TORCH_CHECK(!is_rope_neox_style && rope_dim == 64);
     TORCH_CHECK(num_per_channels == 32 || num_per_channels == 4096 ||
-                    (mode == FwdMode::Decode &&
-                     (num_per_channels == -32 || num_per_channels == -4096 || num_per_channels == 0)),
-                "num_per_channels selects FP8 (32 or 4096), INT8 (-32 or -4096, SM80 Decode), "
-                "or BF16 (0, SM80 Decode)");
+                num_per_channels == -32 || num_per_channels == -4096 || num_per_channels == 0,
+                "num_per_channels selects FP8 (32 or 4096), INT8 (-32 or -4096), or BF16 (0)");
     const auto output_format = num_per_channels == 0 ? OutputFormat::BF16 :
                                num_per_channels < 0 ? OutputFormat::INT8 : OutputFormat::FP8;
     const bool per_token_scale = num_per_channels == 4096 || num_per_channels == -4096;
@@ -106,8 +121,8 @@ Params make_fused_params(
     const int major = device_props->major;
     const int minor = device_props->minor;
     TORCH_CHECK(major == 8 && (minor == 0 || minor == 9), "Fused attention requires PPU SM80 or SM89");
-    TORCH_CHECK(output_format == OutputFormat::FP8 || minor == 0,
-                "Fused INT8 and BF16 output require SM80");
+    TORCH_CHECK(output_format != OutputFormat::INT8 || minor == 0,
+                "Fused INT8 output requires SM80");
 
     Params p{};
     p.arch = minor == 9 ? 89 : 80;
@@ -148,15 +163,15 @@ void launch_fused(const Params& p) {
         }
     }
     if constexpr (Mode == FwdMode::Prefill && Heads == 64) {
+        const bool aligned_kv = (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0;
         if constexpr (!EnableNorm) {
             if (p.arch == 80 && !p.per_token_scale && p.s_q == 1 && p.topk == 640
-                && p.topk_length == nullptr && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
-                && p.stride_kv_s_kv % 8 == 0) {
+                && p.topk_length == nullptr && aligned_kv) {
                 fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
                 return;
             }
         }
-        if ((p.arch == 89 || (p.arch == 80 && !EnableNorm)) &&
+        if (aligned_kv && (p.arch == 89 || (p.arch == 80 && !EnableNorm)) &&
             p.topk >= 128 && p.topk % 128 == 0) {
             fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<EnableNorm>(p);
             return;
@@ -427,25 +442,18 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
 
-    auto out_fp8 = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512},
-                                q.options().dtype(torch::kFloat8_e4m3fn));
-    auto out_sf = allocate_output_scale_factor(p, q);
+    auto [out, out_sf] = allocate_fused_output(p, q);
     auto max_logits = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
     auto lse = torch::empty_like(max_logits);
-    p.out_fp8 = static_cast<uint8_t*>(out_fp8.data_ptr());
-    p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr());
     p.max_logits = max_logits.data_ptr<float>();
     p.lse = lse.data_ptr<float>();
-    p.stride_out_sf_token = out_sf.stride(0);
-    p.stride_out_sf_group = out_sf.stride(1);
-    p.stride_out_sf_word = out_sf.stride(2);
     if (p.h_q == 8) {
         if (p.enable_q_norm) fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<true>(p);
         else fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
     } else {
         dispatch_fused<FwdMode::Prefill>(p);
     }
-    return {out_fp8, out_sf, max_logits, lse};
+    return {out, out_sf, max_logits, lse};
 }
 
 std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
@@ -462,8 +470,7 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
     at::cuda::CUDAGuard guard(q.device());
     auto p = make_fused_params(q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
         rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
-        FwdMode::Decode);
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0);
     TORCH_CHECK(p.s_q > 0);
     KU_CHECK_NDIM(kv, 4);
     KU_CHECK_NDIM(indices, 2);
@@ -525,20 +532,8 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
     TORCH_CHECK(int64_t(p.topk) + p.extra_topk + 63 <= std::numeric_limits<int>::max(),
                 "Combined topk exceeds the kernel index range");
 
-    const bool bf16_output = p.output_format == OutputFormat::BF16;
-    const auto dtype = bf16_output ? torch::kBFloat16 : p.output_format == OutputFormat::INT8
-        ? torch::kInt8 : torch::kFloat8_e4m3fn;
-    auto out = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512}, q.options().dtype(dtype));
-    auto out_sf = bf16_output ? torch::empty({0}, q.options().dtype(torch::kFloat32))
-                             : allocate_output_scale_factor(p, q);
+    auto [out, out_sf] = allocate_fused_output(p, q);
     auto lse = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
-    p.out_fp8 = static_cast<uint8_t*>(out.data_ptr());
-    if (!bf16_output) {
-        p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr());
-        p.stride_out_sf_token = out_sf.stride(0);
-        p.stride_out_sf_group = out_sf.stride(1);
-        p.stride_out_sf_word = out_sf.stride(2);
-    }
     p.lse = lse.data_ptr<float>();
     dispatch_fused_decode(p, q);
     return {out, out_sf, lse};
