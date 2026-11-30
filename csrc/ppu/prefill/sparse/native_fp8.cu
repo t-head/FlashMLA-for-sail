@@ -956,8 +956,9 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
         const bool sparse_history = pool_rows > int64_t(requests) * (params.width / 64) *
                                                     flashmla::sparse_native_fp8::TileKeys *
                                                     MinPoolToHistoryRatio;
-        if ((params.maxima || params.lse) && params.lse_queries > 1 && params.queries >= 2 &&
-            enough_scan && scattered_pool && sparse_history) {
+        const bool potential_paged_stats_special = params.lse_queries > 1 && params.queries >= 2 &&
+            enough_scan && scattered_pool && sparse_history;
+        if ((params.maxima || params.lse) && potential_paged_stats_special) {
             flashmla_fp8_std::dispatch<256, 8, 8, true>(params);
             flashmla_fp8_std::dispatch<256, 8, 16, true>(params);
             return true;
@@ -965,17 +966,35 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
         // Use a cheap pool-size screen to avoid sampling overhead when cache reuse may favor four lanes.
         const int64_t gather_locality_budget_bytes = int64_t(device->cache_bytes) *
             flashmla::sparse_native_fp8::GatherLocalityCacheFootprints;
-        const bool adaptive_gather = enough_scan && device->cache_bytes > 0 &&
+        const bool large_gather_pool = device->cache_bytes > 0 &&
             int64_t(params.kvrows) * params.dim > gather_locality_budget_bytes;
+        const bool adaptive_gather = enough_scan && large_gather_pool;
         if (!params.maxima && !params.lse && adaptive_gather) {
             auto launch = params.trusted_full_topk ? flashmla_fp8_std::launch<576, 256, true, 8, 0>
                                                   : flashmla_fp8_std::launch<576, 256, false, 8, 0>;
             launch(params);
             return true;
         }
-        auto launch = !params.maxima && !params.lse ? flashmla_fp8_std::dispatch<256, 8, 4>
-                      : streaming                   ? flashmla_fp8_std::dispatch<256, 8, 16>
-                                                    : flashmla_fp8_std::dispatch<256, 8, 8>;
+        // Match key-tile grouping with and without auxiliary statistics.
+        // Paged statistics that retain the guarded N64 schedule keep the same
+        // N64 grouping for their output-only calls as well.
+        // Large pools with too little scan work retain the two-stage N64 path.
+        if (!large_gather_pool && !potential_paged_stats_special &&
+            params.width % 128 == 0 && device->shared_bytes >= 130560) {
+            auto launch = params.trusted_full_topk ? flashmla_fp8_std::launch_wide_scan<true>
+                                                  : flashmla_fp8_std::launch_wide_scan<false>;
+            launch(params);
+            return true;
+        }
+        // Keep twelve Q fragments resident for the output-only N64 scan.
+        if (!params.maxima && !params.lse) {
+            auto launch = params.trusted_full_topk ? flashmla_fp8_std::launch<576, 256, true, 12, 4>
+                                                  : flashmla_fp8_std::launch<576, 256, false, 12, 4>;
+            launch(params);
+            return true;
+        }
+        auto launch = streaming ? flashmla_fp8_std::dispatch<256, 8, 16>
+                                : flashmla_fp8_std::dispatch<256, 8, 8>;
         launch(params);
     }
     return true;
@@ -1151,7 +1170,10 @@ bool try_sparse_prefill_fp8_ws(const flashmla::sparse_native_fp8::AttentionParam
     const long groups = (long)params.queries * (params.heads / 64);
     if (groups > device->compute_units)
         return false;
-    const bool half_heads = groups <= device->compute_units / 2;
+    // Long D576 lists reuse Q across key tiles and expose two BM32 CTAs per query.
+    const bool half_heads = groups <= device->compute_units / 2 ||
+        (params.dim == 576 && params.heads == 64 &&
+         params.width >= 8 * flashmla::sparse_native_fp8::TileKeys);
     if (half_heads) {
         if (device->max_threads < 512 ||
             device->shared_bytes <
