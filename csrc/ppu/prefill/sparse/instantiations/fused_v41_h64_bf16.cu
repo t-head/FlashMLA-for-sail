@@ -306,6 +306,7 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.rms_norm_eps = p.rms_norm_eps;
     params.token_positions = p.token_positions;
     params.cos_sin_cache = p.cos_sin_cache;
+    params.output_format = p.output_format;
     params.out_fp8 = p.out_fp8;
     params.out_sf = p.out_sf;
     params.max_logits = p.max_logits;

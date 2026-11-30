@@ -103,6 +103,7 @@ struct FusedHs64Traits : Base {
     using SmemLayoutO_Half64x256 = typename Base::SmemLayoutO_Half;
     static constexpr bool kFusedHs64 = true;
     static constexpr bool kFusedDirectQueries = false;
+    static constexpr bool kSm89Bf16Output = false;
     static constexpr bool kSkipNextKPrefetch = SkipNextKPrefetch;
     static constexpr bool kPersistentPrefillQueries = false;
     static constexpr bool kSinglePrefillPair = false;
@@ -482,8 +483,9 @@ struct FusedHs64Traits : Base {
                 && Base::kHeadDim == 512 && Base::kV41FP8 && Base::kExtraFP4
                 && !Base::kHasExtraKTile && !Base::kParkQ5Fragment));
         const auto& fused = static_cast<const FusedParams&>(params);
-        const OutputFormat output_format = Base::kArch == 80 && !Base::kIsPrefill
-            ? fused.output_format : OutputFormat::FP8;
+        const bool bf16_output = !kPerTokenScale && (Base::kArch == 89 && T::kFusedDirectQueries
+            ? T::kSm89Bf16Output : fused.output_format == OutputFormat::BF16);
+        const OutputFormat output_format = Base::kArch == 80 ? fused.output_format : OutputFormat::FP8;
         const bool int8_output = output_format == OutputFormat::INT8;
         Tensor rowcol = make_tensor(rO.data(),
             flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<T>(rO.layout()));
@@ -628,7 +630,8 @@ struct FusedHs64Traits : Base {
                 constexpr bool kZeroNanAtPack = (T::kSinglePrefillPair || T::kMidQSaturatingPack)
                     && T::kDeferPrefillSink && Base::kIsPrefill && Base::kArch == 80
                     && !Norm && !kPerTokenScale;
-                const bool zero_nan_at_pack = kZeroNanAtPack && deferred_sink && tile < 14;
+                const bool zero_nan_at_pack = kZeroNanAtPack && deferred_sink && tile < 14
+                    && output_format == OutputFormat::FP8;
                 if constexpr (kCacheProcessedOutput && !decltype(scan_only)::value) {
                     #pragma unroll
                     for (int i = 0; i < 32; ++i) values[i] = rO(output_cache_half * 32 + i);
@@ -707,7 +710,7 @@ struct FusedHs64Traits : Base {
                 const int64_t out_offset = int64_t(batch_idx) * (64 * 512)
                     + group * 4096 + tile * 256 + in_group * 32;
                 if constexpr (!decltype(scan_only)::value) {
-                    if (output_format == OutputFormat::BF16) {
+                    if (bf16_output) {
                         #pragma unroll
                         for (int i = 0; i < 32; ++i) {
                             output::store_bf16(fused.out_fp8, out_offset + i, values[i]);
@@ -784,7 +787,7 @@ struct FusedHs64Traits : Base {
                 bool use_saturating_pack = false;
 #if ACOMPUTE_VERSION == 10000
                 if constexpr (kSaturatingPack) {
-                    if (bounded_finite) {
+                    if (!int8_output && bounded_finite) {
                         auto* bytes_as_words = reinterpret_cast<uint32_t*>(packed);
                         const uint32_t half_offset = uint32_t(960 + 8 * exponent) * 16u - 8u;
                         const uint32_t paired_offset = half_offset | (half_offset << 16);

@@ -153,9 +153,9 @@ bool run_fused_norm_rope_attn_rope_cast_decode_native_wi_impl(
     p.oaccum_ptr = split.o_accum;
     p.lse_to_log2 = float(M_LOG2E);
     p.o_ptr = params.out_fp8;
-    // make_task's NoSplit view is typed BF16; the fused hook alone writes FP8.
-    p.o_batch_stride = 128 * 512 / sizeof(typename T::InputT);
-    p.o_row_stride = 512 / sizeof(typename T::InputT);
+    p.o_row_stride = params.output_format == OutputFormat::BF16
+        ? 512 : 512 / sizeof(typename T::InputT);
+    p.o_batch_stride = 128 * p.o_row_stride;
     p.softmax_lse_ptr = params.lse;
     p.fused = params;
 

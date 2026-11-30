@@ -26,10 +26,10 @@ def prefill(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
-    A fused kernel for Q Norm + Q RoPE + Core Attn (sparse attention) + O RoPE + O cast to FP8, for DeepSeek-V4.1
-    Only support PPU sm80 / sm89 architectures.
+    Fused Q Norm + Q RoPE + sparse attention + O RoPE + output cast for DeepSeek-V4.1.
+    Only supports PPU SM80 and SM89.
     H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
 
     Args (Norm):
@@ -44,11 +44,11 @@ def prefill(
 
     Args (Cast):
         n_wv_group: n_wv_group during o projection
-        num_per_channels: runtime output quantization granularity; 32 for blockwise UE8M0 scales,
-            or 4096 for one FP32 scale per token/WV group. Both are supported by the same extension.
-        use_tma_aligned_col_major_sf: True for per-32; False for per-token FP32 scales
-        round_sf: True for per-32; False for per-token FP32 scales
-        use_packed_ue8m0: True for per-32; False for per-token FP32 scales
+        num_per_channels: 32/4096 select FP8; -32/-4096 select INT8 (SM80 only);
+            0 selects BF16 with no scale. ±32 uses one packed UE8M0 scale per 32 values;
+            ±4096 uses one FP32 scale per token and WV group.
+        use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0: All True for ±32,
+            all False for ±4096, and ignored for BF16.
 
     Args (Core Attn):
         q: [s_q, h_q, d_qk], bfloat16
@@ -63,8 +63,9 @@ def prefill(
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
 
     Returns:
-        - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result (wv_group_size = h_q / n_wv_group)
-        - out_sf: per-32 uses [s_q, n_wv_group, 32] int32 packed UE8M0; per-token uses contiguous [s_q, n_wv_group, 1] float32 dequantization scales
+        - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
+        - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, contiguous
+          [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling, or None for BF16.
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
@@ -76,8 +77,8 @@ def prefill(
 
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
     )
-    out_fp8, out_sf, max_logits, lse = results
-    return out_fp8, out_sf, max_logits, lse
+    out, out_sf, max_logits, lse = results
+    return out, out_sf if num_per_channels != 0 else None, max_logits, lse
 
 
 def decode(
@@ -129,7 +130,7 @@ def decode(
             packed UE8M0 scale per 32 values.
             4096 gives FP8 and -4096 gives torch.int8, both with one FP32 scale per token
             per WV group (4096 values).
-            0 gives torch.bfloat16 with out_sf=None. INT8 and BF16 outputs require SM80.
+            0 gives torch.bfloat16 with out_sf=None on either architecture. INT8 requires SM80.
         use_tma_aligned_col_major_sf: True for ±32. False for ±4096.
         round_sf: True for ±32. False for ±4096.
         use_packed_ue8m0: True for ±32. False for ±4096.
