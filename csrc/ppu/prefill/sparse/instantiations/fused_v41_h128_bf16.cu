@@ -16,7 +16,7 @@ struct FusedH128Params : SparsePrefillParams {
     OutputParams<PerTokenScale> fused;
 };
 
-template<bool Norm, bool PerTokenScale>
+template<bool Norm, bool PerTokenScale, bool Bf16Output>
 struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
     using Base = DSA_Traits<cutlass::bfloat16_t, 512, 89>;
     using FusedConfig = Config<FwdMode::Prefill, 128, Norm, false, 89, PerTokenScale>;
@@ -78,7 +78,7 @@ struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
         const FusedH128Params<PerTokenScale>& params, int m_block_idx, TensorQ& q,
         int tidx, int warp_idx, __mbarrier_t* barrier) {
         const TileParams tile = make_tile(params, m_block_idx);
-        FusedConfig::template load_q<FusedH128PrefillTraits<Norm, PerTokenScale>>(
+        FusedConfig::template load_q<FusedH128PrefillTraits>(
             tile, m_block_idx, q, tidx, warp_idx, barrier);
     }
 
@@ -87,7 +87,7 @@ struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
         const FusedH128Params<PerTokenScale>& params, int m_block_idx, TensorQ& q,
         int tidx, int warp_idx, __mbarrier_t* barrier) {
         const TileParams tile = make_tile(params, m_block_idx);
-        return FusedConfig::template issue_q<FusedH128PrefillTraits<Norm, PerTokenScale>>(
+        return FusedConfig::template issue_q<FusedH128PrefillTraits>(
             tile, m_block_idx, q, tidx, warp_idx, barrier);
     }
 
@@ -95,7 +95,7 @@ struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
     static __forceinline__ __device__ void finish_q(
         const FusedH128Params<PerTokenScale>& params, int m_block_idx, TensorQ& q, int tidx, int position) {
         const TileParams tile = make_tile(params, m_block_idx);
-        FusedConfig::template finish_q<FusedH128PrefillTraits<Norm, PerTokenScale>>(tile, q, tidx, position);
+        FusedConfig::template finish_q<FusedH128PrefillTraits>(tile, q, tidx, position);
     }
 
     template<typename TensorO>
@@ -104,12 +104,12 @@ struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
         int warpgroup_idx, int idx_in_warpgroup) {
         const int m_block_idx = blockIdx.x;
         const TileParams tile = make_tile(params, m_block_idx);
-        FusedConfig::template store_output<FusedH128PrefillTraits<Norm, PerTokenScale>>(
+        FusedConfig::template store_output<FusedH128PrefillTraits, false, Bf16Output>(
             tile, output, plan, warpgroup_idx, idx_in_warpgroup);
     }
 };
 
-template<bool EnableNorm, bool PerTokenScale>
+template<bool EnableNorm, bool PerTokenScale, bool Bf16Output = false>
 void run_fused_norm_rope_attn_rope_cast_prefill_h128_impl(const Params& p) {
     TORCH_CHECK(p.mode == FwdMode::Prefill && p.arch == 89 && p.h_q == 128);
     TORCH_CHECK(p.enable_q_norm == EnableNorm);
@@ -153,7 +153,7 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128_impl(const Params& p) {
     params.fused = OutputParams<PerTokenScale>{p};
     params.fused.topk_length = topk_length;
 
-    using T = FusedH128PrefillTraits<EnableNorm, PerTokenScale>;
+    using T = FusedH128PrefillTraits<EnableNorm, PerTokenScale, Bf16Output>;
     constexpr size_t bytes = std::max(sizeof(typename T::SharedMemoryPlan), sizeof(typename T::SharedMemoryOutPut));
     auto kernel = &::flash_sparse_prefill_fwd_wg_kernel<T, true, false, FusedH128Params<PerTokenScale>>;
     // Match the ordinary D512 launcher. Each CTA still validates its own row
@@ -169,6 +169,8 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128_impl(const Params& p) {
 template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& p) {
     if (p.per_token_scale) run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, true>(p);
+    else if (p.output_format == OutputFormat::BF16)
+        run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, false, true>(p);
     else run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, false>(p);
 }
 
@@ -263,7 +265,7 @@ struct FusedH64SingleQueryPrefillParams : FusedSmallPrefillParams<PerTokenScale>
     static constexpr int32_t* topk_length = nullptr;
 };
 
-template<bool Norm, bool H8, bool Thin, bool SplitHeads, bool Channelwise>
+template<bool Norm, bool H8, bool Thin, bool SplitHeads, bool Channelwise, bool Sm89Bf16Output>
 struct FusedSmallPrefillTraits
     : std::conditional_t<Thin, small_prefill::H8WideM8Traits, std::conditional_t<H8, small_prefill::H8BaseTraits, small_prefill::BaseTraits>> {
     using Base = std::conditional_t<Thin, small_prefill::H8WideM8Traits, std::conditional_t<H8, small_prefill::H8BaseTraits, small_prefill::BaseTraits>>;
@@ -434,6 +436,9 @@ struct FusedSmallPrefillTraits
         using namespace cute;
         const int64_t s_q_idx = SplitHeads ? 0 : query_idx;
         const auto& p = params.fused;
+        const auto format = ACOMPUTE_VERSION == 10000 ? p.output_format
+            : Sm89Bf16Output ? OutputFormat::BF16 : OutputFormat::FP8;
+        const bool int8_output = format == OutputFormat::INT8;
         constexpr bool kRegisterOutput = H8 && !Norm && kPerTokenScale
             && ACOMPUTE_VERSION >= 10500;
         bool* valid = reinterpret_cast<bool*>(smem + kScratchOffset);
@@ -594,19 +599,34 @@ struct FusedSmallPrefillTraits
                         values[i + 1] = rotated.y;
                     }
                 }
+                const int64_t group = SplitHeads ? m_block : 0;
+                const int64_t out_offset = s_q_idx * ((SplitHeads ? params.h_q : 8) * 512)
+                    + group * (8 * 512) + tile * (8 * 32) + row * 32 + lane * 8;
+                if (format == OutputFormat::BF16) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        output::store_bf16(p.out_fp8, out_offset + i, values[i]);
+                    continue;
+                }
                 float amax = 1e-4f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(values[i]));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
-                const float scale = amax / 448.0f;
+                const float scale = int8_output ? output::quant_scale(amax, format) : amax / 448.0f;
                 const int exponent = int((__float_as_uint(scale) - 1u) >> 23) + 1 - 127;
                 const float scale_inv = __uint_as_float(uint32_t(127 - exponent) << 23);
                 uint2 packed;
                 #pragma unroll
                 for (int i = 0; i < 8; i += 4) {
 #if ACOMPUTE_VERSION == 10000
-                    if constexpr (SplitHeads) {
+                    if (int8_output) {
+                        uint32_t word = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            word |= uint32_t(output::pack_int8(values[i + j] * scale_inv)) << (8 * j);
+                        (i == 0 ? packed.x : packed.y) = word;
+                    } else if constexpr (SplitHeads) {
                         uint32_t word = 0;
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
@@ -621,9 +641,6 @@ struct FusedSmallPrefillTraits
                         (i == 0 ? packed.x : packed.y) = low | (high << 16);
                     }
                 }
-                const int64_t group = SplitHeads ? m_block : 0;
-                const int64_t out_offset = s_q_idx * ((SplitHeads ? params.h_q : 8) * 512)
-                    + group * (8 * 512) + tile * (8 * 32) + row * 32 + lane * 8;
                 *reinterpret_cast<uint2*>(p.out_fp8 + out_offset) = packed;
                 const int sf_index = tile * 8 + row;
                 auto* sf_word = p.out_sf + s_q_idx + group * p.stride_out_sf_group
@@ -664,23 +681,32 @@ struct FusedSmallPrefillTraits
                     values[i + 1] = rotated.y;
                 }
             }
+            const int group = head / 8;
+            const int in_group = head & 7;
+            const int64_t out_offset = s_q_idx * params.h_q * 512
+                + group * (8 * 512) + tile * (8 * 32) + in_group * 32;
+            if (format == OutputFormat::BF16) {
+                #pragma unroll
+                for (int i = 0; i < 32; ++i)
+                    output::store_bf16(p.out_fp8, out_offset + i, values[i]);
+                continue;
+            }
             float amax = 0.0f;
             #pragma unroll
             for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(values[i]));
             amax = fmaxf(1e-4f, amax);
-            const float scale = amax / 448.0f;
+            const float scale = int8_output ? output::quant_scale(amax, format) : amax / 448.0f;
             const int exponent = int((__float_as_uint(scale) - 1u) >> 23) + 1 - 127;
             const float scale_inv = __uint_as_float(uint32_t(127 - exponent) << 23);
             alignas(16) uint8_t packed[32];
             auto* pairs = reinterpret_cast<uint16_t*>(packed);
             #pragma unroll
             for (int i = 0; i < 32; i += 2) {
-                pairs[i / 2] = small_prefill::fp8_pair_from_float(values[i] * scale_inv, values[i + 1] * scale_inv);
+                const float low = values[i] * scale_inv;
+                const float high = values[i + 1] * scale_inv;
+                pairs[i / 2] = int8_output ? splitkv::pack_output_pair(format, low, high)
+                                           : small_prefill::fp8_pair_from_float(low, high);
             }
-            const int group = head / 8;
-            const int in_group = head & 7;
-            const int64_t out_offset = s_q_idx * params.h_q * 512
-                + group * (8 * 512) + tile * (8 * 32) + in_group * 32;
             auto* out = reinterpret_cast<uint4*>(p.out_fp8 + out_offset);
             const auto* words = reinterpret_cast<const uint4*>(packed);
             out[0] = words[0];
@@ -693,7 +719,7 @@ struct FusedSmallPrefillTraits
     }
 };
 
-template<bool Norm, bool Channelwise>
+template<bool Norm, bool Channelwise, bool Sm89Bf16Output = false>
 static void launch_fused_prefill_small(const Params& p) {
     const bool split_h64 = !Norm && !Channelwise && p.arch == 80 && p.h_q == 64
         && p.s_q == 1 && p.topk == 640 && p.topk_length == nullptr;
@@ -748,7 +774,7 @@ static void launch_fused_prefill_small(const Params& p) {
 
     const auto launch = [&](auto h8, auto thin, auto split_heads) {
         using T = FusedSmallPrefillTraits<Norm, decltype(h8)::value, decltype(thin)::value,
-                                          decltype(split_heads)::value, Channelwise>;
+                                          decltype(split_heads)::value, Channelwise, Sm89Bf16Output>;
         constexpr size_t bytes = T::kSmallSmemBytes;
         auto kernel = &flash::flash_sparse_prefill_fwd_kernel<T, true, false, true, false,
                                                              typename T::PrefillParams>;
@@ -793,7 +819,7 @@ static void launch_fused_prefill_small(const Params& p) {
             CHECK_CUDA_KERNEL_LAUNCH();
         }
     };
-    if constexpr (!Norm && !Channelwise) {
+    if constexpr (!Norm && !Channelwise && !Sm89Bf16Output) {
         if (split_h64) {
             launch(std::true_type{}, std::true_type{}, std::true_type{});
             return;
@@ -811,6 +837,8 @@ template<bool Norm>
 void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& p) {
     if (p.per_token_scale)
         launch_fused_prefill_small<Norm, true>(p);
+    else if (p.arch == 89 && p.output_format == OutputFormat::BF16)
+        launch_fused_prefill_small<Norm, false, true>(p);
     else
         launch_fused_prefill_small<Norm, false>(p);
 }

@@ -130,14 +130,16 @@ static FusedHs64Params<PerTokenScale> make_fused_hs64_decode_params(const Output
 }
 
 // Keep generic KV addressing (kPackedMain == 0); only query ownership differs.
-template<int Arch, bool FloatKV, bool PerTokenScale, bool RowUnits = (Arch == 89)>
+template<int Arch, bool FloatKV, bool PerTokenScale, bool RowUnits = (Arch == 89), bool Sm89Bf16Output = false>
 struct FusedHs64DirectTraits : FusedHs64Traits<false,
     flashmla::dsa::hs64::Hs64Traits<512, true, Arch, true, true>, true, false, PerTokenScale> {
     using Base = FusedHs64Traits<false,
         flashmla::dsa::hs64::Hs64Traits<512, true, Arch, true, true>, true, false, PerTokenScale>;
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
     static_assert(!PerTokenScale || Arch == 89);
+    static_assert(!Sm89Bf16Output || (Arch == 89 && !PerTokenScale));
     static constexpr bool kFusedDirectQueries = true;
+    static constexpr bool kSm89Bf16Output = Sm89Bf16Output;
     static constexpr bool kUseRowUnits = RowUnits;
     static constexpr bool kV41FloatKV = FloatKV;
     // Consecutive owned queries alternate the existing two RoPE slots.
@@ -145,9 +147,9 @@ struct FusedHs64DirectTraits : FusedHs64Traits<false,
     static constexpr bool kDeferPrefillSink = true;
     static_assert(Base::kPrefillSinkOffset + 64 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
 };
-template<int Arch, bool FloatKV, bool PerTokenScale>
+template<int Arch, bool FloatKV, bool PerTokenScale, bool Sm89Bf16Output = false>
 static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, int grid_rows) {
-    using T = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale>;
+    using T = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale, Arch == 89, Sm89Bf16Output>;
     static_assert(T::kQBarrierThreads == 512);
     const FusedHs64Params<PerTokenScale> params = make_fused_hs64_decode_params<true>(p);
     if constexpr (Arch == 89) {
@@ -155,7 +157,7 @@ static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, i
                 p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv) &&
             (!p.extra_kv || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
                 p.extra_num_blocks, p.extra_page_block_size, 288, 4, p.stride_extra_kv_block))) {
-            using Narrow = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale, false>;
+            using Narrow = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale, false, Sm89Bf16Output>;
             launch_fused_hs64_wi<Narrow>(params, grid_rows, p.stream);
             return;
         }
@@ -189,6 +191,8 @@ void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& p, int 
     if (p.arch == 89) {
         if (p.per_token_scale)
             run_fused_hs64_direct_output<89, true>(OutputParams<true>{p}, grid_rows);
+        else if (p.output_format == OutputFormat::BF16)
+            run_fused_hs64_direct_output<89, true, false, true>(OutputParams<false>{p}, grid_rows);
         else
             run_fused_hs64_direct_output<89, true>(OutputParams<false>{p}, grid_rows);
     } else if (p.v41_float_kv) {

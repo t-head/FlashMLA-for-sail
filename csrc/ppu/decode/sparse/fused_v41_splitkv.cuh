@@ -849,7 +849,7 @@ __forceinline__ __device__ void store_h8_output(const P& p, int token, int tidx,
 
     const int64_t out_offset = int64_t(token) * kHeads * KT::kHeadDimV + scale_index * 32
         + lane * kChannelsPerLane;
-    if (format == OutputFormat::BF16) {
+    if (P::kSm89Bf16Output || format == OutputFormat::BF16) {
         #pragma unroll
         for (int i = 0; i < kChannelsPerLane; ++i)
             output::store_bf16(p.out_fp8, out_offset + i, values[i]);
@@ -970,7 +970,7 @@ __forceinline__ __device__ void store_output(
         const int in_group = head & 7;
         const int64_t out_offset = int64_t(token) * p.real_heads * 512
             + group * (8 * 512) + chunk * (8 * 32) + in_group * 32;
-        if (format == OutputFormat::BF16) {
+        if (P::kSm89Bf16Output || format == OutputFormat::BF16) {
             #pragma unroll
             for (int i = 0; i < 32; ++i)
                 output::store_bf16(p.out_fp8, out_offset + i, values[i]);
@@ -1018,8 +1018,10 @@ __forceinline__ __device__ void store_output(
 
 }
 
-template<bool EnableNorm, bool PerTokenScale>
+template<bool EnableNorm, bool PerTokenScale, bool Sm89Bf16Output>
 struct FusedSplitKVParams : Flash_fwd_params {
+    static_assert(!Sm89Bf16Output || !PerTokenScale);
+    static constexpr bool kSm89Bf16Output = Sm89Bf16Output;
     float rms_norm_eps;
     OutputFormat output_format = OutputFormat::FP8;
     const int32_t* token_positions;
@@ -1055,11 +1057,13 @@ struct FusedSplitKVParams : Flash_fwd_params {
     }
 };
 
-template<typename KT, bool EnableNorm, bool ExtraFP4, bool Direct, bool TailSplit, bool FloatKV, bool PerTokenScale>
+template<typename KT, bool EnableNorm, bool ExtraFP4, bool Direct, bool TailSplit, bool FloatKV,
+         bool PerTokenScale, bool Sm89Bf16Output>
 __global__ void __launch_bounds__(KT::kNThreads, 1, 1)
 fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
-    __grid_constant__ const FusedSplitKVParams<EnableNorm, PerTokenScale> params) {
-    if constexpr (KT::kBlockM != 8 || ACOMPUTE_VERSION == 10000) {
+    __grid_constant__ const FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> params) {
+    if constexpr ((!Sm89Bf16Output || ACOMPUTE_VERSION >= 10500) &&
+                  (KT::kBlockM != 8 || ACOMPUTE_VERSION == 10000)) {
         constexpr int kBlockN = KT::kBlockN;
         constexpr int kMetadataBlockN = 64;
         const int m_block = blockIdx.x;
@@ -1209,15 +1213,18 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
     }
 }
 
-template<typename KT, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Direct = false, bool TailSplit = false>
+template<typename KT, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Direct = false,
+         bool TailSplit = false, bool Sm89Bf16Output = false>
 auto fused_decode_splitkv_kernels() {
     return std::array{
-        &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit, false, PerTokenScale>,
-        &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit, true, PerTokenScale>,
+        &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
+            Sm89Bf16Output, PerTokenScale, Sm89Bf16Output>,
+        &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
+            true, PerTokenScale, Sm89Bf16Output>,
     };
 }
 
-template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale>
+template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Sm89Bf16Output = false>
 void launch_fused_decode_splitkv(
     const Params& params, const SplitKVParams& split) {
     static_assert(Heads == 8 || Heads == 64 || Heads == 128);
@@ -1231,7 +1238,7 @@ void launch_fused_decode_splitkv(
     const bool has_extra = params.extra_kv != nullptr && params.extra_topk > 0;
     if (has_extra) TORCH_CHECK(params.extra_page_block_size > 0);
 
-    FusedSplitKVParams<EnableNorm, PerTokenScale> p{};
+    FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> p{};
     p.b = params.s_q;
     p.q_orig = 1;
     p.seqlen_q = Heads;
@@ -1292,10 +1299,11 @@ void launch_fused_decode_splitkv(
         using KT = splitkv::Traits<Heads, kPagePow2>;
         constexpr size_t smem_size = splitkv::scratch_offset<KT, ExtraFP4>() + splitkv::scratch_bytes<KT>();
         static_assert(smem_size <= 256 * 1024);
-        auto kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale>();
+        auto kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
+            false, false, Sm89Bf16Output>();
         size_t launch_smem_size = smem_size;
         int launch_threads = KT::kNThreads;
-        if constexpr (Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale) {
+        if constexpr (Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale && !Sm89Bf16Output) {
             if (params.arch == 80 && !split.tile_scheduler_metadata) {
                 using ThinKT = splitkv::Traits<Heads, kPagePow2, true>;
                 constexpr size_t thin_smem_size = splitkv::scratch_offset<ThinKT, ExtraFP4>()
@@ -1325,9 +1333,11 @@ void launch_fused_decode_splitkv(
         if constexpr (Heads == 64 && !EnableNorm && ExtraFP4) {
             if (!split.tile_scheduler_metadata) {
                 if (split.num_splits)
-                    kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale, true, true>();
+                    kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
+                        true, true, Sm89Bf16Output>();
                 else
-                    kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale, true>();
+                    kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
+                        true, false, Sm89Bf16Output>();
             }
         }
         auto kernel = kernels[params.v41_float_kv];
@@ -1390,6 +1400,8 @@ void run_fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
     const Params& params, const SplitKVParams& split) {
     if (params.per_token_scale)
         launch_fused_decode_splitkv<Heads, EnableNorm, ExtraFP4, true>(params, split);
+    else if (params.arch == 89 && params.output_format == OutputFormat::BF16)
+        launch_fused_decode_splitkv<Heads, EnableNorm, ExtraFP4, false, true>(params, split);
     else
         launch_fused_decode_splitkv<Heads, EnableNorm, ExtraFP4, false>(params, split);
 }
