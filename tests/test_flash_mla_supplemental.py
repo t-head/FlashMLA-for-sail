@@ -1,8 +1,7 @@
 """FlashMLA supplemental UTs.
 
-Each UT occupies one row in CASES; add or remove coverage by modifying only this list.
-The kind selects the validation path: dense uses flash_mla.flash_mla_with_kvcache,
-and sparse uses flash_mla.flash_mla_sparse_fwd.
+Each UT occupies one row in CASES. The kind selects dense decode, sparse
+prefill, or the packed V3.2 sparse decode replay check.
 All UTs are correctness tests: performance measurement is disabled and existing numerical tolerances apply.
 
 Run from the repository root:
@@ -27,7 +26,7 @@ import test_flash_mla_dense_decoding as _dense
 
 class Case(NamedTuple):
     id: str
-    kind: str     # Type: dense | sparse
+    kind: str     # Type: dense | sparse | sparse_decode_replay
     params: dict
 
 
@@ -40,6 +39,8 @@ CASES = [
     # With Sq=1, the backend normalizes causal to False, so this covers the API parameter combination.
     Case("dense_fp16_b128_kv8192",          "dense",  dict(dtype="fp16", b=128, s_q=1, s_k=8192, h_q=128, block_size=64, is_causal=True)),
     Case("sparse_prefill_int32_overflow",   "sparse", dict(dtype="bf16", s_q=30220, s_kv=30220, topk=2048, h_q=128, h_kv=1, d_qk=576, d_v=512)),
+    Case("v32_h64_decode_replay_sq1", "sparse_decode_replay", dict(b=1, s_q=1)),
+    Case("v32_h64_decode_replay_sq3", "sparse_decode_replay", dict(b=4, s_q=3)),
 ]
 
 
@@ -160,9 +161,52 @@ def _check_sparse_prefill(*, dtype, s_q, s_kv, topk, h_q, h_kv, d_qk, d_v):
             del ref_bf16, ref_fp32, ref_max_logits, ref_lse, chunk_t
 
 
+@torch.inference_mode()
+def _check_v32_decode_replay(*, b, s_q):
+    if "M890" not in torch.cuda.get_device_name():
+        pytest.skip("Requires the M890 legacy packed V3.2 path")
+
+    with _cuda_case(torch.bfloat16):
+        p = _lib.RawTestParamForDecode(
+            b=b, h_q=64, s_q=s_q, h_kv=1, s_kv=4096, is_varlen=False,
+            topk=2048, is_fp8=True, enable_attn_sink=False, num_runs=0, seed=470,
+        ).to_test_param()
+        operands = _lib.generate_testcase_for_decode(p)
+        schedule, splits = flash_mla.get_mla_metadata()
+
+        def decode():
+            return _lib.run_flash_mla_decode(p, operands, schedule, splits)
+
+        out, lse = decode()
+        expected_out, expected_lse = out.clone(), lse.clone()
+        ref_out, ref_lse = _ref.ref_sparse_attn_decode(p, operands)
+        assert kk.check_is_allclose(
+            "out", expected_out, ref_out, abs_tol=1e-3, rel_tol=2.01 / 128,
+            cos_diff_tol=5e-6,
+        )
+        assert kk.check_is_allclose(
+            "lse", expected_lse, ref_lse, abs_tol=1e-6, rel_tol=8.01 / 65536,
+        )
+
+        for _ in range(32):
+            out, lse = decode()
+            assert torch.equal(lse, expected_lse)
+            assert torch.equal(out, expected_out)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, lse = decode()
+        for _ in range(32):
+            graph.replay()
+            assert torch.equal(lse, expected_lse)
+            assert torch.equal(out, expected_out)
+
+
 @pytest.mark.parametrize("case", CASES, ids=[c.id for c in CASES])
 def test_supplemental(case):
     if case.kind == "dense":
         _check_dense(**case.params)
+    elif case.kind == "sparse_decode_replay":
+        _check_v32_decode_replay(**case.params)
     else:
         _check_sparse_prefill(**case.params)
