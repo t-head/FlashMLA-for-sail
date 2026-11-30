@@ -633,7 +633,9 @@ def test_pipeline_boundaries_graph_updates(grid, width, trusted, heads, dim):
 @pytest.mark.parametrize("trusted", [False, True])
 def test_running_max_rescaling(heads, dim, trusted):
     width = 2176
-    queries = 64
+    # Full-head cases must enter the standard pipeline even on larger devices.
+    cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    queries = max(64, 2 * cu)
     q = torch.ones(queries, heads, dim, device="cuda").to(torch.float8_e4m3fn)
     # Later KV tiles repeatedly raise the running maximum. Some rows start
     # empty, contain a single strongly negative score, or stay entirely empty.
@@ -656,9 +658,10 @@ def test_running_max_rescaling(heads, dim, trusted):
         lengths[1] = 1
         ids[2] = torch.arange(width, device="cuda", dtype=torch.int32)
 
-    def fn():
+    def fn(compute_aux=True):
         return quantized_attention(
-            "prefill", q, kv, ids, topk_length=lengths, trusted_full_topk=trusted
+            "prefill", q, kv, ids, topk_length=lengths, trusted_full_topk=trusted,
+            compute_aux=compute_aux,
         )
 
     ans = fn()
@@ -667,10 +670,126 @@ def test_running_max_rescaling(heads, dim, trusted):
     graph.replay()
     torch.cuda.synchronize()
     check(ans, reference(q, kv, ids, lengths=lengths))
+    # Compare output-only rescaling after repeated maximum changes and masked tiles.
+    noaux = fn(compute_aux=False)
+    assert noaux[1].numel() == noaux[2].numel() == 0
+    torch.testing.assert_close(noaux[0], ans[0], rtol=0, atol=0)
     q.copy_(-q.float())  # Reverse the maximum progression with the same graph.
     graph.replay()
     torch.cuda.synchronize()
     check(ans, reference(q, kv, ids, lengths=lengths))
+    noaux = fn(compute_aux=False)
+    torch.testing.assert_close(noaux[0], ans[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "width,offset,lengths_present",
+    [(2176, 0, False), (2176, 1, False), (2176, 0, True), (2176, 1, True),
+     (2112, 0, False), (2112, 1, True)],
+)
+def test_d576_async_staging_storage_and_graph(width, offset, lengths_present):
+    cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    queries, heads, dim, kv_rows = max(64, 2 * cu), 64, 576, 257
+    torch.manual_seed(2801 + offset + 10 * lengths_present)
+    q = (torch.randn(queries, heads, dim, device="cuda") * 0.3).to(torch.float8_e4m3fn)
+    kv = (torch.randn(kv_rows, 1, dim, device="cuda") * 0.3).to(q.dtype)
+    indices = torch.empty(queries, 1, width, device="cuda", dtype=torch.int32)
+    storage = torch.empty(indices.numel() + offset, device="cuda", dtype=torch.int32)
+    shifted = storage[offset:].view_as(indices)
+    assert shifted.is_contiguous() and shifted.data_ptr() % 16 == offset * 4
+    lengths = (torch.full((queries,), width, device="cuda", dtype=torch.int32)
+               if lengths_present else None)
+
+    def refresh_indices():
+        indices.copy_(torch.randint(kv_rows, indices.shape, device="cuda", dtype=indices.dtype))
+        for column, invalid in zip((0, 1, 2, 3), (-1, torch.iinfo(torch.int32).min,
+                                                  kv_rows, torch.iinfo(torch.int32).max)):
+            indices[:, :, column::71] = invalid
+        indices[0] = -1
+        # Keep live tokens on both sides of the final N64 tile boundary.
+        indices[1, 0, 0] = 7
+        indices[2, 0, width - 2:] = 9
+        shifted.copy_(indices)
+
+    def call():
+        return quantized_attention("prefill", q, kv, shifted,
+                                   topk_length=lengths, compute_aux=False)
+
+    def compare(result):
+        # Use aligned indices for the auxiliary call and validate against FP64.
+        expected = quantized_attention("prefill", q, kv, indices,
+                                       topk_length=lengths, compute_aux=True)
+        assert result[1].numel() == result[2].numel() == 0
+        torch.testing.assert_close(result[0], expected[0], rtol=0, atol=0)
+        oracle = reference(q[:4], kv, indices[:4], lengths=lengths[:4] if lengths_present else None)
+        check(tuple(t[:4] for t in expected), oracle)
+
+    refresh_indices()
+    if lengths is not None:
+        lengths[:4] = torch.tensor([0, 1, width - 1, width], device="cuda", dtype=torch.int32)
+    compare(call())
+    graph, result = capture(call)
+    q.copy_((torch.randn_like(q.float()) * 0.4).to(q.dtype))
+    kv.copy_((torch.randn_like(kv.float()) * 0.4).to(kv.dtype))
+    refresh_indices()
+    if lengths is not None:
+        lengths[:4] = torch.tensor([width, width - 1, 1, 0], device="cuda", dtype=torch.int32)
+    graph.replay()
+    compare(result)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_d576_q_tail_active_tiles_graph(trusted):
+    cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    queries, heads, dim, width, kv_rows = max(64, 2 * cu), 64, 576, 512, 257
+    torch.manual_seed(15173 + trusted)
+    q = (torch.randn(queries, heads, dim, device="cuda") * 0.3).to(torch.float8_e4m3fn)
+    kv = (torch.randn(kv_rows, 1, dim, device="cuda") * 0.3).to(q.dtype)
+    indices = torch.empty(queries, 1, width, device="cuda", dtype=torch.int32)
+    lengths = torch.empty(queries, device="cuda", dtype=torch.int32)
+    out = torch.empty(queries, heads, 512, device="cuda", dtype=torch.bfloat16)
+    boundaries = [0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 511, 512]
+    slots = torch.arange(width, device="cuda")
+
+    def refresh_indices(shift):
+        pattern = boundaries[shift:] + boundaries[:shift]
+        values = (pattern * ((queries + len(pattern) - 1) // len(pattern)))[:queries]
+        lengths.copy_(torch.tensor(values, device="cuda", dtype=torch.int32))
+        indices.copy_(torch.randint(kv_rows, indices.shape, device="cuda", dtype=indices.dtype))
+        if trusted:
+            indices.masked_fill_(slots >= lengths[:, None, None], -1)
+        else:
+            indices[:, :, 31::47] = torch.iinfo(torch.int32).min
+            indices[:, :, 60::79] = kv_rows
+            indices[:, :, 11::101] = torch.iinfo(torch.int32).max
+            indices[0] = -1
+
+    def call():
+        return quantized_attention("prefill", q, kv, indices, topk_length=lengths,
+                                   trusted_full_topk=trusted, compute_aux=False, out=out)
+
+    def compare(result):
+        expected = quantized_attention("prefill", q, kv, indices, topk_length=lengths,
+                                       trusted_full_topk=trusted, compute_aux=True)
+        assert result[1].numel() == result[2].numel() == 0
+        torch.testing.assert_close(result[0], expected[0], rtol=0, atol=0)
+        assert (result[0][lengths == 0] == 0).all()
+        sample = slice(0, len(boundaries))
+        oracle = reference(q[sample], kv, indices[sample], lengths=lengths[sample])
+        check(tuple(t[sample] for t in expected), oracle)
+
+    refresh_indices(0)
+    compare(call())
+    graph, result = capture(call)
+    # Isolate the last fragment and the boundary between resident and streamed Q.
+    for shift, (start, stop) in enumerate(((dim - 32, dim), (32, 96)), start=1):
+        changed_q = torch.zeros(q.shape, device="cuda", dtype=torch.float32)
+        changed_q[..., start:stop] = torch.randn(queries, heads, stop - start, device="cuda") * 0.5
+        q.copy_(changed_q.to(q.dtype))
+        kv.copy_((torch.randn_like(kv.float()) * 0.4).to(kv.dtype))
+        refresh_indices(shift)
+        graph.replay()
+        compare(result)
 
 
 @pytest.mark.parametrize("queries", [64, 128])
@@ -1320,19 +1439,119 @@ def test_gather_reuse_hint_graph_replay():
     assert (result[0] == 0).all() and torch.isposinf(result[1]).all()
 
 
-@pytest.mark.parametrize("heads,width", [(64, 1024), (128, 2048), (64, 2176)])
+@pytest.mark.parametrize('offset', [0, 1])
+@pytest.mark.parametrize('lengths_present', [False, True])
+@pytest.mark.parametrize('trusted', [False, True])
+def test_adaptive_staging_graph(offset, lengths_present, trusted):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    heads, dim, width = 64, 576, 2176
+    cache_bytes = props.L2_cache_size
+    if cache_bytes <= 0:
+        pytest.skip("The adaptive gather requires a reported L2 cache size")
+    queries = max(4 * props.multi_processor_count, math.ceil(3 * cache_bytes / (width * dim)))
+    rows = max(524288, 4 * cache_bytes // dim + 1)
+    torch.manual_seed(29017 + offset + 10 * lengths_present + 100 * trusted)
+    q = (torch.randn(queries, heads, dim, device='cuda') * .3).to(torch.float8_e4m3fn)
+    kv = (torch.randn(rows, 1, dim, device='cuda') * .3).to(q.dtype)
+    storage = torch.empty(queries * width + offset, device='cuda', dtype=torch.int32)
+    ids = storage[offset:].view(queries, 1, width)
+    assert ids.is_contiguous() and ids.data_ptr() % 16 == offset * 4
+    lengths = torch.empty(queries, device='cuda', dtype=torch.int32) if lengths_present else None
+    out = torch.empty(queries, heads, 512, device='cuda', dtype=torch.bfloat16)
+    stats_out = torch.empty_like(out)
+    boundaries = [0, 1, 63, 64, 65, 127, 128, 129, width - 1, width]
+    sampled_slots = torch.arange(32, device='cuda', dtype=torch.int64) * (width - 1) // 31
+    probe = queries // 2
+
+    def refresh(phase):
+        if phase == 0:
+            # Independent, broad address spans favor the eight-lane gather.
+            ids.copy_(torch.randint(rows, ids.shape, device='cuda', dtype=ids.dtype))
+        elif phase == 1:
+            # Shared broad history, followed by unrelated but narrow local windows.
+            history = torch.randint(rows, (1, 1, width), device='cuda', dtype=ids.dtype)
+            ids[:probe].copy_(history.expand(probe, 1, width))
+            count = queries - probe
+            starts = torch.arange(count, device='cuda', dtype=ids.dtype).view(count, 1, 1) * 17
+            local = torch.randint(4096, (count, 1, width), device='cuda', dtype=ids.dtype)
+            ids[probe:].copy_(local + starts)
+        else:
+            # Every sampled position agrees while the unsampled payload differs.
+            history = torch.randint(rows, (1, 1, width), device='cuda', dtype=ids.dtype)
+            ids.copy_(history.expand_as(ids))
+            ids[:, 0, 1] = rows // 2 + torch.arange(queries, device='cuda', dtype=ids.dtype)
+        if not trusted:
+            for column, invalid in zip((7, 13, 21, 29),
+                    (-1, torch.iinfo(torch.int32).min, rows, torch.iinfo(torch.int32).max)):
+                ids[:, 0, column] = invalid
+            ids[-1] = -1
+        if lengths is not None:
+            pattern = boundaries[phase:] + boundaries[:phase]
+            values = (pattern * ((queries + len(pattern) - 1) // len(pattern)))[:queries]
+            lengths.copy_(torch.tensor(values, device='cuda', dtype=lengths.dtype))
+            # These adjacent rows always use the full-width sample predicate.
+            lengths[probe:probe + 2] = width
+        if phase == 2:
+            assert torch.equal(ids[probe, 0, sampled_slots], ids[probe + 1, 0, sampled_slots])
+            assert ids[probe, 0, 1] != ids[probe + 1, 0, 1]
+        if trusted:
+            assert ((ids >= 0) & (ids < rows)).all()
+
+    def call():
+        return quantized_attention('prefill', q, kv, ids, topk_length=lengths,
+            trusted_full_topk=trusted, compute_aux=False, out=out)
+
+    def compare(result):
+        # Aux keeps the original N64 grouping; its staging/loader is unchanged.
+        expected = quantized_attention('prefill', q, kv, ids, topk_length=lengths,
+            trusted_full_topk=trusted, compute_aux=True, out=stats_out)
+        assert result[0].data_ptr() == out.data_ptr() and expected[0].data_ptr() == stats_out.data_ptr()
+        assert result[1].numel() == result[2].numel() == 0
+        torch.testing.assert_close(result[0], expected[0], rtol=0, atol=0)
+        assert torch.isfinite(result[0]).all()
+        if lengths is not None:
+            assert (result[0][lengths == 0] == 0).all()
+        if not trusted:
+            assert (result[0][-1] == 0).all()
+        # Use the existing FP64 oracle and its unchanged relative-L2 threshold.
+        sample = sorted({0, 1, 4, 7, probe, queries - 1})
+        selected_q = q.view(torch.uint8)[sample].view(q.dtype)
+        selected_lengths = lengths[sample] if lengths is not None else None
+        oracle = reference(selected_q, kv, ids[sample], lengths=selected_lengths)
+        check(tuple(value[sample] for value in expected), oracle)
+
+    refresh(0)
+    compare(call())
+    graph, result = capture(call)
+    for phase in (1, 2):
+        refresh(phase)
+        q.copy_((torch.randn_like(q.float()) * .3).to(q.dtype))
+        graph.replay()
+        compare(result)
+
+
+@pytest.mark.parametrize(
+    "heads,width,dim,trusted",
+    [
+        (64, 1024, 512, False), (128, 2048, 512, False), (64, 2176, 512, False),
+        (64, 1088, 576, False), (64, 2048, 576, True),
+    ],
+)
 @pytest.mark.parametrize("packed", [False, True])
-def test_flat_split_statistics_and_graph_replay(heads, width, packed):
+def test_flat_split_statistics_and_graph_replay(heads, width, dim, trusted, packed):
     """Split maxima, optional statistics and mutable masks retain the flat API contract."""
-    q = torch.ones(4, heads, 512, device="cuda").to(torch.float8_e4m3fn)
+    q = torch.ones(4, heads, dim, device="cuda").to(torch.float8_e4m3fn)
     kv = torch.linspace(-1, 1, 1025, device="cuda")[:, None, None]
-    kv = kv.expand(-1, 1, 512).contiguous().to(q.dtype)
+    kv = kv.expand(-1, 1, dim).contiguous().to(q.dtype)
     ids = torch.arange(width, device="cuda", dtype=torch.int32) % len(kv)
     ids = ids.repeat(4, 1).unsqueeze(1)
-    ids[1, :, 31::47] = torch.iinfo(torch.int32).max
     lengths = torch.tensor(
         [0, width - 1, width // 3, width], device="cuda", dtype=torch.int32
     )
+    if trusted:
+        ids.masked_fill_(torch.arange(width, device="cuda") >= lengths[:, None, None], -1)
+    else:
+        ids[1, :, 31::47] = torch.iinfo(torch.int32).max
     sink = torch.linspace(-3, 3, heads, device="cuda")
     sink[0], sink[-1] = -math.inf, math.inf
     out = torch.empty(4, heads, 512, device="cuda", dtype=torch.bfloat16)
@@ -1343,7 +1562,7 @@ def test_flat_split_statistics_and_graph_replay(heads, width, packed):
             q.view(torch.uint8) if packed else q,
             kv.view(torch.uint8) if packed else kv,
             ids,
-            sm_scale=1 / 512,
+            sm_scale=1 / dim,
             quantization=flash_mla.QuantizedAttentionConfig(
                 q_scale=0.5,
                 kv_scale=2.0,
@@ -1352,17 +1571,18 @@ def test_flat_split_statistics_and_graph_replay(heads, width, packed):
             attn_sink=sink,
             out=out if aux else None,
             compute_aux=aux,
+            trusted_full_topk=trusted,
         )
 
     def validate(result):
-        check(result, reference(q, kv, ids, 0.5, 2.0, lengths, sink, 1 / 512))
+        check(result, reference(q, kv, ids, 0.5, 2.0, lengths, sink, 1 / dim))
         assert result[0].data_ptr() == out.data_ptr()
         assert result[1].shape == (4, heads) and result[1].dtype == torch.float32
         for row in range(4):
             index = ids[row, 0, : lengths[row].item()]
             index = index[(index >= 0) & (index < len(kv))].long()
             if len(index):
-                scores = q[row].double() @ kv[index, 0].double().T / 512
+                scores = q[row].double() @ kv[index, 0].double().T / dim
                 maximum = torch.ceil(scores.max(-1).values / math.log(2))
                 torch.testing.assert_close(
                     result[1][row].double(), maximum, atol=1e-5, rtol=0
@@ -1378,6 +1598,9 @@ def test_flat_split_statistics_and_graph_replay(heads, width, packed):
     graph, result = capture(call)
     q.copy_(-q.float())
     lengths[0] = width
+    if trusted:
+        ids[0, 0].copy_(torch.arange(width, device="cuda", dtype=ids.dtype) % len(kv))
+        lengths[3] = 0
     ids[3].fill_(-1)
     graph.replay()
     validate(result)
@@ -1391,6 +1614,167 @@ def test_flat_split_statistics_and_graph_replay(heads, width, packed):
     active = counts > 0
     expected = counts[active].float().log2()[:, None].expand(-1, heads)
     torch.testing.assert_close(result[2][active], expected, atol=1e-4, rtol=0)
+
+
+def tokens_for(qpr=1):
+    cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return ((max(64, 2 * cu) + qpr - 1) // qpr) * qpr
+
+
+def random_fp8(shape):
+    return (torch.randn(shape, device='cuda') * 0.3).to(torch.float8_e4m3fn)
+
+
+def refresh(ids, lengths, rows, shift=0):
+    width = ids.shape[-1]
+    ids.copy_(torch.randint(rows, ids.shape, device='cuda', dtype=torch.int32))
+    ids[..., 13::47] = -1
+    ids[..., 31::71] = torch.iinfo(torch.int32).min
+    ids[..., 60::79] = rows
+    ids[..., 19::101] = torch.iinfo(torch.int32).max
+    bounds = [0, 1, 63, 64, 65, 127, 128, 129, width - 1, width]
+    bounds = bounds[shift:] + bounds[:shift]
+    values = (bounds * ((lengths.numel() + len(bounds) - 1) // len(bounds)))[:lengths.numel()]
+    lengths.copy_(torch.tensor(values, device='cuda', dtype=torch.int32).view_as(lengths))
+
+
+def sink_values():
+    sink = torch.linspace(-2, 2, 64, device='cuda')
+    sink[0], sink[-1] = -torch.inf, torch.inf
+    return sink
+
+
+def equal_score_lse(result, ids, lengths, rows, natural=False):
+    flat_ids = ids.reshape(lengths.numel(), -1)
+    valid = (flat_ids >= 0) & (flat_ids < rows)
+    valid &= torch.arange(flat_ids.shape[-1], device='cuda') < lengths.flatten()[:, None]
+    counts = valid.sum(-1)
+    lse = result[-1].transpose(1, 2).flatten(0, 1) if natural else result[-1]
+    live = counts > 0
+    expected = counts[live].float().log() if natural else counts[live].float().log2()
+    torch.testing.assert_close(lse[live], expected[:, None].expand(-1, 64), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize('width', [512, 2048])
+def test_d576_flat_decode_full_grid_graph(width):
+    torch.manual_seed(25100 + width)
+    tokens, rows = tokens_for(), 512
+    q, kv = random_fp8((tokens, 64, 576)), random_fp8((rows, 1, 576))
+    ids = torch.empty(tokens, 1, width, device='cuda', dtype=torch.int32)
+    lengths = torch.empty(tokens, device='cuda', dtype=torch.int32)
+    sink = sink_values()
+    out = torch.empty(tokens, 64, 512, device='cuda', dtype=torch.bfloat16)
+
+    def call():
+        return quantized_attention('decode', q, kv, ids, topk_length=lengths,
+                                   attn_sink=sink, out=out)
+
+    def validate(result):
+        assert result[0].data_ptr() == out.data_ptr()
+        check(result, reference(q, kv, ids, lengths=lengths, sink=sink))
+
+    refresh(ids, lengths, rows)
+    validate(call())
+    graph, result = capture(call)
+    q.copy_(random_fp8(q.shape))
+    kv.copy_(random_fp8(kv.shape))
+    refresh(ids, lengths, rows, 3)
+    graph.replay()
+    validate(result)
+    q.zero_()
+    graph.replay()
+    validate(result)
+    equal_score_lse(result, ids, lengths, rows)
+
+
+@pytest.mark.parametrize('qpr', [1, 4])
+def test_d576_paged_full_grid_lse_graph(qpr):
+    torch.manual_seed(25200 + qpr)
+    tokens, rows, width = tokens_for(qpr), 512, 2048 if qpr == 1 else 512
+    batch = tokens // qpr
+    q, kv = random_fp8((batch, qpr, 64, 576)), random_fp8((rows // 64, 64, 1, 576))
+    ids = torch.empty(batch, qpr, width, device='cuda', dtype=torch.int32)
+    lengths = torch.empty(batch, qpr, device='cuda', dtype=torch.int32)
+    sink, meta = sink_values(), flash_mla.get_mla_metadata()[0]
+    out = torch.empty(batch, qpr, 64, 512, device='cuda', dtype=torch.bfloat16)
+
+    def call():
+        return flash_mla.flash_mla_with_kvcache(
+            q=q, k_cache=kv, block_table=None, cache_seqlens=None, head_dim_v=512,
+            tile_scheduler_metadata=meta, indices=ids, is_fp8_kvcache=True,
+            softmax_scale=576**-0.5, attn_sink=sink, topk_length=lengths, out=out)
+
+    def validate(result):
+        assert result[0].data_ptr() == out.data_ptr()
+        check(result, reference(q.flatten(0, 1), kv, ids,
+                               lengths=lengths.flatten(), sink=sink), natural_lse=True)
+
+    refresh(ids, lengths, rows)
+    validate(call())
+    graph, result = capture(call)
+    q.copy_(random_fp8(q.shape))
+    kv.copy_(random_fp8(kv.shape))
+    refresh(ids, lengths, rows, 2)
+    graph.replay()
+    validate(result)
+    q.zero_()
+    graph.replay()
+    validate(result)
+    equal_score_lse(result, ids, lengths, rows, natural=True)
+    ids.fill_(-1)
+    lengths.fill_(width)
+    graph.replay()
+    assert (result[0] == 0).all() and torch.isposinf(result[-1]).all()
+
+
+def test_d576_two_pool_standard_merge_graph():
+    torch.manual_seed(25300)
+    qpr, rows, width, extra_width = 2, 512, 512, 768
+    batch = tokens_for(qpr) // qpr
+    q = random_fp8((batch, qpr, 64, 576))
+    kv, extra = random_fp8((8, 64, 1, 576)), random_fp8((8, 64, 1, 576))
+    ids = torch.empty(batch, qpr, width, device='cuda', dtype=torch.int32)
+    extra_ids = torch.empty(batch, qpr, extra_width, device='cuda', dtype=torch.int32)
+    lengths = torch.empty(batch, qpr, device='cuda', dtype=torch.int32)
+    extra_lengths = torch.empty_like(lengths)
+    sink, meta = sink_values(), flash_mla.get_mla_metadata()[0]
+    out = torch.empty(batch, qpr, 64, 512, device='cuda', dtype=torch.bfloat16)
+
+    def call():
+        return flash_mla.flash_mla_with_kvcache(
+            q=q, k_cache=kv, block_table=None, cache_seqlens=None, head_dim_v=512,
+            tile_scheduler_metadata=meta, indices=ids, is_fp8_kvcache=True,
+            softmax_scale=576**-0.5, attn_sink=sink, topk_length=lengths, out=out,
+            extra_k_cache=extra, extra_indices_in_kvcache=extra_ids,
+            extra_topk_length=extra_lengths)
+
+    def validate(result):
+        first = torch.where((ids >= 0) & (ids < rows), ids, -1)
+        first = first.masked_fill(torch.arange(width, device='cuda') >= lengths[..., None], -1)
+        second = extra_ids.masked_fill(
+            torch.arange(extra_width, device='cuda') >= extra_lengths[..., None], -1)
+        second = torch.where((second >= 0) & (second < rows), second + rows, -1)
+        keys = torch.cat((kv, extra), dim=0)
+        selected = torch.cat((first, second), dim=-1)
+        assert result[0].data_ptr() == out.data_ptr()
+        check(result, reference(q.flatten(0, 1), keys, selected, sink=sink), natural_lse=True)
+
+    refresh(ids, lengths, rows)
+    refresh(extra_ids, extra_lengths, rows, 2)
+    lengths.flatten()[0] = extra_lengths.flatten()[0] = 0
+    validate(call())
+    graph, result = capture(call)
+    q.copy_(random_fp8(q.shape))
+    kv.copy_(random_fp8(kv.shape))
+    extra.copy_(random_fp8(extra.shape))
+    refresh(ids, lengths, rows, 3)
+    refresh(extra_ids, extra_lengths, rows, 5)
+    graph.replay()
+    validate(result)
+    ids.fill_(-1)
+    extra_ids.fill_(-1)
+    graph.replay()
+    assert (result[0] == 0).all() and torch.isposinf(result[-1]).all()
 
 
 @pytest.mark.parametrize("kind", ["prefill", "decode"])

@@ -400,9 +400,13 @@ std::vector<at::Tensor> sparse_quantized_fwd(
     launch.kv = kv_fp8.data_ptr();
     launch.lengths = get_optional_tensor_ptr<int>(lengths);
     launch.trusted_full_topk = trusted_full_topk;
-    // Small full-head grids can amortize at least four key partitions and merge.
+    // On small grids, four or more key partitions pay for the final merge.
+    // The D576 decode loader supports packed H64 queries and up to 2048 keys.
+    const bool split_shape = (d_qk == 512 && h_q % 64 == 0) ||
+        (d_qk == 576 && h_q == 64 && launch.qst == h_q * d_qk &&
+         topk <= flashmla::sparse_native_fp8::MaxTopk);
     const bool split_prefill =
-        s_q > 0 && d_qk == 512 && h_q % 64 == 0 && !launch.qbf && !kv_is_bf16 &&
+        s_q > 0 && split_shape && !launch.qbf && !kv_is_bf16 &&
         flashmla::sparse_native_fp8::choose_splits(s_q, h_q, topk, launch.compute_units) >= 4;
     if (split_prefill)
         execute_decode(launch, request.output, request.lse,
