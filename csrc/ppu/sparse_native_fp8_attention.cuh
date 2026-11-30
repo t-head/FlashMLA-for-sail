@@ -277,6 +277,69 @@ struct ScoreRows {
     }
 };
 
+// Keep the existing WI paired-byte layout for the standard PV loader.
+struct StdPairedVLoad {
+    __device__ __forceinline__ static int column(int value) {
+        // Rotate bits [3:1] within each 16-column group. Bit 0 is preserved
+        // so adjacent FP8 probabilities and packed BF16 output pairs stay together.
+        return (value & ~14) | ((value & 6) << 1) | ((value & 8) >> 2);
+    }
+
+    template <int Half>
+    __device__ __forceinline__ static void unpack(uint32_t *dst,
+        const uint32_t (&lo)[4], const uint32_t (&hi)[4]) {
+        static_assert(Half == 0 || Half == 1);
+        // Separate even/odd bytes from the two transposed row blocks.
+        dst[0] = __byte_perm(lo[2 * Half], lo[2 * Half + 1], 0x6420u);
+        dst[1] = __byte_perm(hi[2 * Half], hi[2 * Half + 1], 0x6420u);
+        dst[2] = __byte_perm(lo[2 * Half], lo[2 * Half + 1], 0x7531u);
+        dst[3] = __byte_perm(hi[2 * Half], hi[2 * Half + 1], 0x7531u);
+    }
+
+    template <int KeyRows = 64, bool Raw = false>
+    __device__ __forceinline__ static void load(uint32_t *first, uint32_t *second,
+        const E4M3 *base, int col, int k) {
+        static_assert(KeyRows >= 64 && KeyRows % 64 == 0);
+        // Key rows use 8x64-byte swizzled atoms. Addresses are in
+        // 16-byte units; the two loads cover K32 x N32, shared by two N16
+        // fragments. col is a warp-uniform multiple of 32.
+        const int address = UNIF(int(reinterpret_cast<uintptr_t>(base) / 16) +
+            (col / 64) * KeyRows * 4 + (col % 64) / 16 + k * 128);
+        uint32_t lo[4], hi[4];
+        asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16.trans "
+                     "{%0,%1,%2,%3}, [%4], %5,%6,%7;"
+            : "=r"(lo[0]), "=r"(lo[1]), "=r"(lo[2]), "=r"(lo[3])
+            : "l"(address), "r"(1), "r"(32), "n"(1));
+        asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16.trans "
+                     "{%0,%1,%2,%3}, [%4], %5,%6,%7;"
+            : "=r"(hi[0]), "=r"(hi[1]), "=r"(hi[2]), "=r"(hi[3])
+            : "l"(address + 64), "r"(1), "r"(32), "n"(1));
+        if constexpr (Raw) {
+            CUTE_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                first[i] = lo[i];
+                second[i] = hi[i];
+            }
+        } else {
+            unpack<0>(first, lo, hi);
+            unpack<1>(second, lo, hi);
+        }
+    }
+
+    template <class Tensor>
+    __device__ __forceinline__ static void restore_output(Tensor &acc) {
+        // Restore adjacent output pairs before the packed BF16 stores.
+        CUTE_UNROLL
+        for (int i = 0; i < size(acc); i += 8) {
+            const float a = acc(i + 1), b = acc(i + 3);
+            acc(i + 1) = acc(i + 4);
+            acc(i + 4) = a;
+            acc(i + 3) = acc(i + 6);
+            acc(i + 6) = b;
+        }
+    }
+};
+
 // Shared arithmetic components for CTA attention. Callers retain their QK
 // participation scopes and barrier boundaries; these affect PPU code scheduling.
 // Q loading, gather, tile shape and epilogue remain compile-time kernel policies.
@@ -343,24 +406,60 @@ __device__ __forceinline__ void quantize_probability(const Scores &acc_s, float 
     }
 }
 
-template <class Traits, int BM, int ScoreValues, class Scores, class QKSlice, class PMatrix>
+template <class Traits, int BM, int ScoreValues, bool PairedV = false, bool WidePStore = PairedV,
+    bool PrivateDenominator = false, class Scores, class QKSlice, class PMatrix>
 __device__ __forceinline__ void quantize_probability(Scores &acc_s, const QKSlice &tqk, PMatrix &sPt,
-    float *sPsum, int lane, int wn, int r0, int r1, float mx0, float mx1, float qk_scale_log2) {
+    float *sPsum, int lane, int wn, int r0, int r1, float mx0, float mx1, float qk_scale_log2,
+    float *tile_partial = nullptr) {
     float sm[2] = {0.f, 0.f};
     Tensor cP = tqk.partition_C(sPt);
+    uint16_t low_pair[2];
     auto store_pair = [&](int e, uint16_t packed) {
-        // Adjacent probabilities share a 16-byte swizzle granule.
-        *reinterpret_cast<__hg_fp8x2_storage_t *>(&cP(e)) = packed;
+        if constexpr (WidePStore) {
+            static_assert(BM == 64 && Traits::QKWarpN == 2 &&
+                          (Traits::BN == 64 || Traits::BN == 128));
+            const auto coordinates = tqk.partition_C(
+                make_identity_tensor(Shape<Int<BM>, Int<Traits::BN>>{}));
+            const int row_slot = (e >> 1) & 1;
+            if ((e & 4) == 0) {
+                low_pair[row_slot] = packed;
+            } else {
+                // The paired layout maps logical columns c and c+8 to
+                // adjacent FP8 pairs belonging to this same thread.
+                const auto origin = coordinates(0);
+                const int first_col = StdPairedVLoad::column(int(get<1>(origin)));
+                const int base = int(sPt.layout()(int(get<0>(origin)), first_col));
+                // Within a 64-column slab the odd N fragment toggles
+                // physical bit 5. Adjacent 8-row blocks are 512B apart.
+                const int n = e / 8;
+                const int offset = (base ^ ((n & 1) * 32)) +
+                                   row_slot * 512 + (n / 2) * (BM * 64);
+                const uint32_t word = uint32_t(low_pair[row_slot]) | (uint32_t(packed) << 16);
+                *reinterpret_cast<uint32_t *>(&sPt(0, 0) + offset) = word;
+            }
+        } else if constexpr (PairedV) {
+            const auto coordinates = tqk.partition_C(make_identity_tensor(Shape<Int<BM>, _64>{}));
+            *reinterpret_cast<__hg_fp8x2_storage_t *>(&sPt(int(get<0>(coordinates(e))),
+                StdPairedVLoad::column(int(get<1>(coordinates(e)))))) = packed;
+        } else {
+            // Adjacent probabilities share a 16-byte swizzle granule.
+            *reinterpret_cast<__hg_fp8x2_storage_t *>(&cP(e)) = packed;
+        }
     };
     quantize_probability<Traits, ScoreValues>(acc_s, sm, mx0, mx1, qk_scale_log2, store_pair);
+    if constexpr (PrivateDenominator) {
+        tile_partial[0] = sm[0];
+        tile_partial[1] = sm[1];
+    } else {
 #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-        sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 1);
-        sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 2);
-    }
-    if ((lane & 3) == 0) {
-        sPsum[wn * BM + r0] = sm[0];
-        sPsum[wn * BM + r1] = sm[1];
+        for (int s = 0; s < 2; ++s) {
+            sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 1);
+            sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 2);
+        }
+        if ((lane & 3) == 0) {
+            sPsum[wn * BM + r0] = sm[0];
+            sPsum[wn * BM + r1] = sm[1];
+        }
     }
 }
 
@@ -384,7 +483,7 @@ __device__ __forceinline__ void update_running_sum(
     sRunSum[tid] = SingleTile ? tile_sum : sRunSum[tid] * sScale[tid] + tile_sum;
 }
 
-template <class Traits, int BM, int BN, class PVSlice, class PFragment, class PVMma, class Output>
+template <class Traits, int BM, int BN, bool PairedV = false, class PVSlice, class PFragment, class PVMma, class Output>
 __device__ __forceinline__ void accumulate_pv(const PVSlice &tpv, PFragment &rP, PVMma &mpv, Output &acc_o,
     E4M3 *pK, int ptsm0, int voff, int stage_offset = 0) {
     constexpr int NTHR = Traits::Threads, NK_PV = BN / 32;
@@ -393,19 +492,29 @@ __device__ __forceinline__ void accumulate_pv(const PVSlice &tpv, PFragment &rP,
         make_tensor(make_smem_ptr(pK), Layout<Shape<Int<DV>, Int<BN>>, Stride<_1, Int<DV>>>{}));
     CUTE_UNROLL
     for (int k = 0; k < NK_PV; ++k) {
-        CUTE_UNROLL
-        for (int n = 0; n < DV / (NTHR / 2); ++n) {
-            const int ub = UNIF(stage_offset + n * (NTHR / 2 * BN) + k * (4 * 512));
-            const auto *vb = reinterpret_cast<const uint8_t *>(pK) + ub;
-            uint32_t a = *(const uint32_t *)(vb + voff);
-            uint32_t b = *(const uint32_t *)(vb + voff + 1024);
-            uint32_t c = *(const uint32_t *)(vb + voff + 8);
-            uint32_t d = *(const uint32_t *)(vb + voff + 1032);
-            auto *rv = (uint32_t *)&rV(0, n, k);
-            rv[0] = ppu_mat_trans_b8(a);
-            rv[1] = ppu_mat_trans_b8(b);
-            rv[2] = ppu_mat_trans_b8(c);
-            rv[3] = ppu_mat_trans_b8(d);
+        if constexpr (PairedV) {
+            static_assert(BM == 64 && BN == 64 && NTHR == 256);
+            const int warp = UNIF(int(threadIdx.x) / 32);
+            CUTE_UNROLL
+            for (int n = 0; n < DV / (NTHR / 2); n += 2)
+                StdPairedVLoad::load<BN>(reinterpret_cast<uint32_t *>(&rV(0, n, k)),
+                    reinterpret_cast<uint32_t *>(&rV(0, n + 1, k)), pK + stage_offset,
+                    warp * 32 + (n / 2) * NTHR, k);
+        } else {
+            CUTE_UNROLL
+            for (int n = 0; n < DV / (NTHR / 2); ++n) {
+                const int ub = UNIF(stage_offset + n * (NTHR / 2 * BN) + k * (4 * 512));
+                const auto *vb = reinterpret_cast<const uint8_t *>(pK) + ub;
+                uint32_t a = *(const uint32_t *)(vb + voff);
+                uint32_t b = *(const uint32_t *)(vb + voff + 1024);
+                uint32_t c = *(const uint32_t *)(vb + voff + 8);
+                uint32_t d = *(const uint32_t *)(vb + voff + 1032);
+                auto *rv = (uint32_t *)&rV(0, n, k);
+                rv[0] = ppu_mat_trans_b8(a);
+                rv[1] = ppu_mat_trans_b8(b);
+                rv[2] = ppu_mat_trans_b8(c);
+                rv[3] = ppu_mat_trans_b8(d);
+            }
         }
         CUTE_UNROLL
         for (int m2 = 0; m2 < BM / 16; ++m2)
@@ -439,7 +548,7 @@ __device__ __forceinline__ void wait_next_kv(int tile, int tiles) {
     }
 }
 
-template <int BlockM, int DenseThreads, int BlockN = 64>
+template <int BlockM, int DenseThreads, int BlockN = 64, bool PairedV = false, bool WideScan = false>
 struct Fp8SparsePrefillTraits : ScoreRows {
     static constexpr int BN = BlockN;
     static_assert(BlockM == 16 || BlockM == 64, "unsupported head tile");
@@ -447,12 +556,15 @@ struct Fp8SparsePrefillTraits : ScoreRows {
     static constexpr int Threads = Compact ? 256 : DenseThreads;
     static constexpr int QKWarpN = Compact ? 4 : (DenseThreads == 256 ? 2 : 4);
     static constexpr int QKThreads = (BlockM / 16) * QKWarpN * 32;
-    static constexpr int MaxTopk = BlockN == 128 ? 128 : 2176;
+    static constexpr int MaxTopk = BlockN == 128 && !WideScan ? 128 : 2176;
     using MmaQK = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
         Layout<Shape<Int<BlockM / 16>, Int<QKWarpN>, _1>>,
         Tile<Int<BlockM>, Int<16 * QKWarpN>, _32>>;
     using MmaPV = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
-        Layout<Shape<_1, Int<Threads / 32>, _1>>, Tile<_16, Int<Threads / 2>, _32>>;
+        Layout<Shape<_1, Int<Threads / 32>, _1>>,
+        Tile<_16, std::conditional_t<PairedV,
+            Layout<Shape<_16, Int<Threads / 32>, _2>, Stride<_1, _32, _16>>,
+            Int<Threads / 2>>, _32>>;
     using LayoutP = decltype(tile_to_shape(AtomS8{}, Shape<Int<BlockM>, Int<BN>>{}));
 
     CUTE_HOST_DEVICE static constexpr int output_row(int e) {
@@ -460,10 +572,124 @@ struct Fp8SparsePrefillTraits : ScoreRows {
     }
 };
 
+// Isolated N128 QK geometry: two M warps, four N warps, with two
+// M fragments and two N fragments per warp. PV and shared layouts are inherited.
+struct ResidentQKReuseTraits : Fp8SparsePrefillTraits<64, 256, 128, true, true> {
+    static constexpr int QKWarpN = 4;
+    static constexpr int QKThreads = 256;
+    using MmaQK = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
+        Layout<Shape<_2, _4, _1>>, Tile<_32, _64, _32>>;
+    CUTE_HOST_DEVICE static constexpr int row_from_partial_slot(int slot) {
+        return ((slot >> 2) & 7) + (slot & 1) * 8 + ((slot >> 5) & 1) * 16 + ((slot >> 1) & 1) * 32;
+    }
+    CUTE_HOST_DEVICE static constexpr int score_row_group(int e) {
+        return ((e >> 1) & 1) + ((e >> 3) & 1) * 2;
+    }
+};
+
+// Each four-lane subgroup initially owns four rows per lane. Distribute
+// the pair reductions in the first butterfly, then route one final row per lane.
+// The lower-numbered lane supplies the first operand, matching the canonical tree.
+template <bool Maximum>
+__device__ __forceinline__ float reduce_four_rows_to_owners(const float (&values)[4], int lane) {
+    auto combine = [](float a, float b) {
+        if constexpr (Maximum) return fmaxf(a, b);
+        else return a + b;
+    };
+    const bool odd = (lane & 1) != 0, upper = (lane & 2) != 0;
+    float halves[2];
+    CUTE_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        const float mine = odd ? values[2 * i + 1] : values[2 * i];
+        const float outgoing = odd ? values[2 * i] : values[2 * i + 1];
+        const float peer = __shfl_xor_sync(0xffffffff, outgoing, 1);
+        halves[i] = odd ? combine(peer, mine) : combine(mine, peer);
+    }
+    const float mine = upper ? halves[1] : halves[0];
+    const float outgoing = upper ? halves[0] : halves[1];
+    const float peer = __shfl_xor_sync(0xffffffff, outgoing, 2);
+    return upper ? combine(peer, mine) : combine(mine, peer);
+}
+
+template <class Traits, int BM, int ScoreValues, class Scores>
+__device__ __forceinline__ float reduce_score_max_four_rows(
+    const Scores &scores, float *maxima, int lane, int wn, int row0) {
+    float mx[4] = {NEG_INF, NEG_INF, NEG_INF, NEG_INF};
+    CUTE_UNROLL
+    for (int e = 0; e < ScoreValues; ++e)
+        mx[Traits::score_row_group(e)] = fmaxf(mx[Traits::score_row_group(e)], scores(e));
+    const float local_max = reduce_four_rows_to_owners<true>(mx, lane);
+    if (wn != 0) {
+        const int slot = (row0 / 16) * 32 + lane;
+        maxima[wn * BM + slot] = local_max;
+    }
+    return local_max;
+}
+
+template <class Traits, int BM, int ScoreValues, class Scores, class QKSlice, class PMatrix>
+__device__ __forceinline__ float quantize_probability_four_rows(const Scores &scores,
+    const QKSlice &tqk, PMatrix &probability, float *sums, const float *running_max,
+    int lane, int wn, int row0, float qk_scale_log2) {
+    float mx[4], sm[4] = {0.f, 0.f, 0.f, 0.f};
+    uint16_t low_pair[4];
+    CUTE_UNROLL
+    for (int s = 0; s < 4; ++s)
+        mx[s] = running_max[row0 + (s & 1) * 8 + (s >> 1) * 32];
+    const auto coordinates = tqk.partition_C(
+        make_identity_tensor(Shape<Int<BM>, Int<Traits::BN>>{}));
+    const auto origin = coordinates(0);
+    const int first_col = StdPairedVLoad::column(int(get<1>(origin)));
+    const int base = int(probability.layout()(row0, first_col));
+    CUTE_UNROLL
+    for (int e = 0; e < ScoreValues; e += 2) {
+        const int s = Traits::score_row_group(e);
+        const float bias = LOG2_P_SCALE - mx[s];
+        const float v0 = exp2f(fmaf(scores(e), qk_scale_log2, bias));
+        const float v1 = exp2f(fmaf(scores(e + 1), qk_scale_log2, bias));
+        sm[s] += v0 + v1;
+        const auto packed = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v0, v1));
+        if ((e & 4) == 0) {
+            low_pair[s] = packed;
+        } else {
+            // Extra head fragments occupy 8- and 32-row strides. The second
+            // key fragment starts in the next 64-column swizzle slab.
+            const int offset = base + (s & 1) * 512 + (s >> 1) * 2048 + (e / 16) * BM * 64;
+            *reinterpret_cast<uint32_t *>(&probability(0, 0) + offset) =
+                uint32_t(low_pair[s]) | (uint32_t(packed) << 16);
+        }
+    }
+    const float sum = reduce_four_rows_to_owners<false>(sm, lane);
+    if (wn != 0) {
+        // Lanes enumerate the packed slots in shared-memory order. The
+        // first pair of warps already holds its partial for the row owner.
+        const int slot = (row0 / 16) * 32 + lane;
+        sums[wn * BM + slot] = sum;
+    }
+    return sum;
+}
+
+// An ordinary integral tile width selects immediate V unpack. The N128 tag
+// keeps the same logical tile shape and selects the deferred register schedule.
+enum class WideScanTile : int { DeferredVUnpack = 128, DeferredVUnpackResidentQ };
+
+template <auto Tile>
+struct KeyTilePolicy {
+    static constexpr int Width = static_cast<int>(Tile);
+    static constexpr bool DeferredV = false;
+    static constexpr bool ResidentQ = false;
+};
+
+template <WideScanTile Tile>
+struct KeyTilePolicy<Tile> {
+    static constexpr int Width = 128;
+    static constexpr bool DeferredV = true;
+    static constexpr bool ResidentQ = Tile == WideScanTile::DeferredVUnpackResidentQ;
+};
+
 template <int BM, int DQK, bool TRUSTED_FULL_TOPK,
     int DenseThreads = 512,
-    int Prefix = 0, bool GuardRequests = false, int LogicalHeads = BM, int BlockN = 64, bool Dual = false, int GatherLanes = 8, bool SharedRequests = false, bool GuardGatherReuse = false, bool QBF16 = false>
-__global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::Threads,
+    int Prefix = 0, bool GuardRequests = false, int LogicalHeads = BM, auto KeyTile = 64, bool Dual = false, int GatherLanes = 8, bool SharedRequests = false, bool GuardGatherReuse = false, bool QBF16 = false>
+__global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePolicy<KeyTile>::Width>::Threads,
     2) void flash_fwd_sparse_fp8_std_kernel(const void *__restrict__ gQRaw,
     const E4M3 *__restrict__ gKV, const int *__restrict__ gIdx, cutlass::bfloat16_t *__restrict__ gO,
     float qk_scale_log2, int n_tiles, int s_kv, float out_scale, int h_q, float *__restrict__ gMaxLogits, float *__restrict__ gLse,
@@ -472,9 +698,25 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     const int *extra_ids = nullptr, const int *extra_lengths = nullptr,
     int primary_width = 0, int primary_rows = 0, int request_queries = 1,
     int gather_cache_rows = 0) {
-    using Traits = Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>;
+    constexpr int BlockN = KeyTilePolicy<KeyTile>::Width;
+    constexpr bool DeferredVUnpack = KeyTilePolicy<KeyTile>::DeferredV;
+    constexpr bool ResidentQ = KeyTilePolicy<KeyTile>::ResidentQ;
+    constexpr bool WideScan = BM == 64 && DQK == 576 && DenseThreads == 256 &&
+        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual && !QBF16 &&
+        !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
+    static_assert(!DeferredVUnpack || WideScan);
+    constexpr bool PrivateDenominator = WideScan && !DeferredVUnpack;
+    constexpr bool UsePairedV = (BM == 64 && DQK == 576 && DenseThreads == 256 &&
+        BlockN == 64 && Prefix == 12 && GatherLanes == 4 && !Dual && !QBF16) || WideScan;
+    // Adaptive paired-PV and async startup use the owning thread's private sum.
+    constexpr bool UseAdaptivePairedV = BM == 64 && DQK == 576 && DenseThreads == 256 &&
+        BlockN == 64 && Prefix == 8 && GatherLanes == 0 && !Dual && !QBF16 &&
+        !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
+    constexpr bool PairedPV = UsePairedV || UseAdaptivePairedV;
+    using Traits = std::conditional_t<ResidentQ, ResidentQKReuseTraits,
+        Fp8SparsePrefillTraits<BM, DenseThreads, BlockN, PairedPV, WideScan>>;
     constexpr int BN = BlockN;
-    constexpr bool SingleTile = BlockN == 128;
+    constexpr bool SingleTile = BlockN == 128 && !WideScan;
     constexpr bool COMPACT = Traits::Compact;
     static_assert(LogicalHeads == BM || (BM == 16 && LogicalHeads == 8),
         "supported partial head tile");
@@ -484,7 +726,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     using LayoutP8 = typename Traits::LayoutP;
     static_assert(DQK == 512 || DQK == 576, "supported q8 sparse head dims are 512 and 576");
     static constexpr int NK_QK = DQK / 32;
-    static constexpr int NFrag = (BN / 16) / Traits::QKWarpN, ScoreValues = 8 * NFrag;
+    static constexpr int NFrag = (BN / 16) / Traits::QKWarpN;
+    static constexpr int ScoreValues = (ResidentQ ? 16 : 8) * NFrag;
     static constexpr int QTILE = BM * DQK, KTILE = BN * DQK;
     using LayoutQ8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BM>, Int<DQK>>{}));
     using LayoutK8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BN>, Int<DQK>>{}));
@@ -492,7 +735,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     extern __shared__ char smem[];
     E4M3 *pQ = reinterpret_cast<E4M3 *>(smem);
     E4M3 *pK = pQ + QTILE; // Two alternating swizzled KV stages.
-    E4M3 *pP = pK + (SingleTile ? 1 : 2) * KTILE;
+    E4M3 *pP = pK + ((SingleTile || WideScan) ? 1 : 2) * KTILE;
     int *sIdx = reinterpret_cast<int *>(pP + BM * BN);
     float *sf = reinterpret_cast<float *>(sIdx + Traits::MaxTopk);
     float *sPmax = sf, *sPsum = sf + 4 * BM, *sRunMax = sf + 8 * BM;
@@ -549,7 +792,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     // Match the BF16 kernel's dynamic work bound. Keep one all-invalid tile for
     // length zero so output/auxiliary behavior remains identical to the old path.
     const int active_tiles = SingleTile ? 1 : (topk_length > 0 ? (topk_length + BN - 1) / BN : 1);
-    const int wm = wp % (BM / 16), wn = (wp / (BM / 16)) % Traits::QKWarpN, mi = lane / 4;
+    const int wm = ResidentQ ? wp % 2 : wp % (BM / 16);
+    const int wn = ResidentQ ? wp / 2 : (wp / (BM / 16)) % Traits::QKWarpN, mi = lane / 4;
     const int r0 = wm * 16 + mi, r1 = r0 + 8;
 
     Tensor sQt = make_tensor(make_smem_ptr(pQ), LayoutQ8{});
@@ -585,14 +829,22 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
         Tensor gQt = make_tensor(make_gmem_ptr(gQ), Shape<Int<BM>, Int<DQK>>{}, GenRowMajor{});
         for (int i = tid; i < BM * (DQK / 16); i += NTHR) {
             int r = i / (DQK / 16), g = i % (DQK / 16);
-            cute::uint128_t packed{};
-            if (r < LogicalHeads) {
-                if constexpr (QBF16)
-                    packed = flashmla::sparse_native_fp8::load_bf16_as_fp8_16(&gQt(r, g * 16));
-                else
-                    packed = *reinterpret_cast<const cute::uint128_t *>(&gQt(r, g * 16));
+            if constexpr (PairedPV) {
+                static_assert(LogicalHeads == BM && !Dual && !QBF16);
+                // Q and full-width indices share one committed startup group.
+                cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    *reinterpret_cast<const cute::uint128_t *>(&gQt(r, g * 16)),
+                    *reinterpret_cast<cute::uint128_t *>(&sQt(r, g * 16)));
+            } else {
+                cute::uint128_t packed{};
+                if (r < LogicalHeads) {
+                    if constexpr (QBF16)
+                        packed = flashmla::sparse_native_fp8::load_bf16_as_fp8_16(&gQt(r, g * 16));
+                    else
+                        packed = *reinterpret_cast<const cute::uint128_t *>(&gQt(r, g * 16));
+                }
+                *reinterpret_cast<cute::uint128_t *>(&sQt(r, g * 16)) = packed;
             }
-            *reinterpret_cast<cute::uint128_t *>(&sQt(r, g * 16)) = packed;
         }
 
     }
@@ -603,24 +855,50 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     // The per-tile index load was a *dependent* gmem round-trip: the token id had
     // to arrive before any cp.async address could be formed, so nothing hid it.
     // Hoist only the prefix whose tiles can contain a valid index into smem once.
-    for (int i = tid; i < active_tiles * BN; i += NTHR) {
-        if constexpr (Dual) {
-            int token = -1;
-            if (i < primary_width) {
-                if (i < main_length) {
-                    const int value = gIdx[i];
-                    if ((unsigned)value < (unsigned)primary_rows) token = value;
+    if constexpr (PairedPV) {
+        auto stage_scalar_indices = [&] {
+            for (int i = tid; i < active_tiles * BN; i += NTHR) {
+                if constexpr (TRUSTED_FULL_TOPK) {
+                    // The final partial tile uses slot bounds rather than index validity.
+                    sIdx[i] = i < topk_length ? gIdx[i] : (COMPACT ? -1 : 0);
+                } else {
+                    sIdx[i] = i < topk_length ? gIdx[i] : -1;
                 }
-            } else if (i - primary_width < secondary_length) {
-                const int value = extra_ids[i - primary_width];
-                if ((unsigned)value < (unsigned)(s_kv - primary_rows)) token = value + primary_rows;
             }
-            sIdx[i] = token;
-        } else if constexpr (TRUSTED_FULL_TOPK) {
-            // The final partial tile uses slot bounds rather than index validity.
-            sIdx[i] = i < topk_length ? gIdx[i] : (COMPACT ? -1 : 0);
+        };
+        // Length masks and shifted int32 views keep their existing scalar path.
+        const bool vector_indices = !gTopkLength && (reinterpret_cast<uintptr_t>(gIdx) & 15u) == 0;
+        if (vector_indices) {
+            for (int i = tid * 4; i < active_tiles * BN; i += NTHR * 4)
+                cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    *reinterpret_cast<const cute::uint128_t *>(gIdx + i),
+                    *reinterpret_cast<cute::uint128_t *>(sIdx + i));
         } else {
-            sIdx[i] = i < topk_length ? gIdx[i] : -1;
+            stage_scalar_indices();
+        }
+        // Retire the whole startup group before any Q/index reader or KV group.
+        cute::cp_async_fence();
+        cute::cp_async_wait<0>();
+    } else {
+        for (int i = tid; i < active_tiles * BN; i += NTHR) {
+            if constexpr (Dual) {
+                int token = -1;
+                if (i < primary_width) {
+                    if (i < main_length) {
+                        const int value = gIdx[i];
+                        if ((unsigned)value < (unsigned)primary_rows) token = value;
+                    }
+                } else if (i - primary_width < secondary_length) {
+                    const int value = extra_ids[i - primary_width];
+                    if ((unsigned)value < (unsigned)(s_kv - primary_rows)) token = value + primary_rows;
+                }
+                sIdx[i] = token;
+            } else if constexpr (TRUSTED_FULL_TOPK) {
+                // The final partial tile uses slot bounds rather than index validity.
+                sIdx[i] = i < topk_length ? gIdx[i] : (COMPACT ? -1 : 0);
+            } else {
+                sIdx[i] = i < topk_length ? gIdx[i] : -1;
+            }
         }
     }
     __syncthreads();
@@ -666,13 +944,16 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
         constexpr int GATHER_REPEATS = BN / GATHER_ROWS;
         constexpr int GATHER_WIDTH = GATHER_LANES * 16;
         constexpr int KSEGS = (DQK + GATHER_WIDTH - 1) / GATHER_WIDTH;
-        const int grow = tid / GATHER_LANES, col0 = (tid % GATHER_LANES) * 16;
+        int grow = tid / GATHER_LANES;
+        const int col0 = (tid % GATHER_LANES) * 16;
+        if constexpr (PrivateDenominator || ResidentQ)
+            grow = (lane / GATHER_LANES) * (NTHR / 32) + wp;
         int gather_offsets[GATHER_REPEATS];
         CUTE_UNROLL
         for (int r = 0; r < GATHER_REPEATS; ++r)
             gather_offsets[r] = (int)(reinterpret_cast<const uint8_t *>(
                 &sKt0(grow + r * GATHER_ROWS, col0)) - reinterpret_cast<const uint8_t *>(pK));
-        uint8_t *kdst = reinterpret_cast<uint8_t *>(pK + (t & 1) * KTILE);
+        uint8_t *kdst = reinterpret_cast<uint8_t *>(pK + (WideScan ? 0 : (t & 1) * KTILE));
         CUTE_UNROLL
         for (int r = 0; r < GATHER_REPEATS; ++r) {
             const int row = grow + r * GATHER_ROWS;
@@ -742,19 +1023,116 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
             PPU_LDM((uint32_t *)&rQ(0, 0, k), qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2, qk_lbo_a,
                 qk_sbo_a);
     }
+    constexpr int ResidentQDepth = 2;
+    if constexpr (ResidentQ) {
+        CUTE_UNROLL
+        for (int k = 0; k < ResidentQDepth; ++k) {
+            const int qaddr = qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2;
+            PPU_LDM(reinterpret_cast<uint32_t *>(&rQ(0, 0, k)), qaddr, 1, 32);
+            PPU_LDM(reinterpret_cast<uint32_t *>(&rQ(0, 1, k)), qaddr + 128, 1, 32);
+        }
+    }
     flashmla_fp8_std::prime_kv_pipeline(issue_K);
 
+    float register_running_sum = 0.f;
+    float private_sum[2] = {0.f, 0.f};
     for (int t = 0; t < active_tiles; ++t) {
-        flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
+        float tile_partial[2] = {0.f, 0.f};
+        float owner_tile_max = 0.f;
+        if constexpr (!WideScan)
+            flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
 
+        bool all_columns_valid = false;
+        if constexpr (WideScan && !ResidentQ && !TRUSTED_FULL_TOPK) {
+            static_assert(BN == 128 && QK_THREADS == NTHR && Traits::QKWarpN == 2);
+            // An N128 QK warp covers four N16 stripes. The 32 lanes check
+            // all 64 keys as contiguous pairs while the score fragment is still empty.
+            const int pair_col = wn * 16 + (lane >> 3) * 32 + (lane & 7) * 2;
+            const int2 tokens = *reinterpret_cast<const int2 *>(sIdx + t * BN + pair_col);
+            all_columns_valid = __all_sync(0xffffffff,
+                static_cast<unsigned>(tokens.x) < static_cast<unsigned>(s_kv) &&
+                static_cast<unsigned>(tokens.y) < static_cast<unsigned>(s_kv));
+        }
         Tensor acc_s = tqk.partition_fragment_C(sPt);
         clear(acc_s);
         if (tid < QK_THREADS) {
 // Streamed QK: only a small window of Q/K fragments is live at once, so the
 // per-thread register footprint drops far enough to run 2 CTAs/CU.
 #define QADDR(kk) (qtsm0 + ((kk) >> 1) * (BM * 4) + ((kk) & 1) * 2)
-#define KADDR(kk) (ktsm0 + ((t & 1) * kstage) + ((kk) >> 1) * (BN * 4) + ((kk) & 1) * 2)
-            if constexpr (Prefix > 0) {
+#define KADDR(kk) (ktsm0 + (WideScan ? 0 : ((t & 1) * kstage)) + ((kk) >> 1) * (BN * 4) + ((kk) & 1) * 2)
+            if constexpr (WideScan) {
+                // These logical shapes only size the three-slot register rings.
+                // Loads retain the real D576 swizzled shared-memory addresses.
+                Tensor rQWindow = tqk.partition_fragment_A(make_tensor(make_smem_ptr(pQ),
+                    Shape<Int<BM>, _96>{}, GenRowMajor{}));
+                Tensor rKWindow = tqk.partition_fragment_B(make_tensor(make_smem_ptr(pK),
+                    Shape<Int<BN>, _96>{}, GenRowMajor{}));
+                static_assert(size(rQWindow) * sizeof(E4M3) == (ResidentQ ? 96 : 48));
+                static_assert(size(rKWindow) * sizeof(E4M3) == (ResidentQ ? 96 : 192));
+                if constexpr (ResidentQ) {
+                    // Reuse each K matrix load across two distinct head fragments.
+                    auto load = [&](auto step) {
+                        constexpr int k = decltype(step)::value, slot = k % 3;
+                        auto load_key = [&](auto fragment) {
+                            constexpr int n = decltype(fragment)::value;
+                            auto *dst = reinterpret_cast<uint32_t *>(&rKWindow(0, n, slot));
+                            const int address = KADDR(k) + n * Traits::QKWarpN * 64;
+                            PPU_LDM(dst, address, 32, 1);
+                        };
+                        auto load_query = [&](auto fragment) {
+                            constexpr int m = decltype(fragment)::value;
+                            auto *qdst = reinterpret_cast<uint32_t *>(&rQWindow(0, m, slot));
+                            const int qaddr = QADDR(k) + m * 128;
+                            PPU_LDM(qdst, qaddr, 1, 32);
+                        };
+                        if constexpr (k == 7) {
+                            load_key(Int<0>{});
+                            load_query(Int<0>{});
+                            load_query(Int<1>{});
+                            load_key(Int<1>{});
+                        } else {
+                            load_key(Int<0>{});
+                            load_key(Int<1>{});
+                            if constexpr (k >= ResidentQDepth) {
+                                load_query(Int<0>{});
+                                load_query(Int<1>{});
+                            }
+                        }
+                    };
+                    load(Int<0>{});
+                    load(Int<1>{});
+                    cute::for_each(make_int_sequence<NK_QK>{}, [&](auto step) {
+                        constexpr int k = decltype(step)::value, slot = k % 3;
+                        if constexpr (k + 2 < NK_QK)
+                            load(Int<k + 2>{});
+                        if constexpr (k < ResidentQDepth)
+                            cute::gemm(mqk, rQ(_, _, k), rKWindow(_, _, slot), acc_s);
+                        else
+                            cute::gemm(mqk, rQWindow(_, _, slot), rKWindow(_, _, slot), acc_s);
+                    });
+                } else {
+                    auto load = [&](auto step) {
+                        constexpr int k = decltype(step)::value, slot = k % 3;
+                        auto *qdst = reinterpret_cast<uint32_t *>(&rQWindow(0, 0, slot));
+                        const int qaddr = QADDR(k);
+                        PPU_LDM(qdst, qaddr, 1, 32);
+                        CUTE_UNROLL
+                        for (int n = 0; n < NFrag; ++n) {
+                            auto *kdst = reinterpret_cast<uint32_t *>(&rKWindow(0, n, slot));
+                            const int kaddr = KADDR(k) + n * Traits::QKWarpN * 64;
+                            PPU_LDM(kdst, kaddr, 32, 1);
+                        }
+                    };
+                    load(Int<0>{});
+                    load(Int<1>{});
+                    cute::for_each(make_int_sequence<NK_QK>{}, [&](auto step) {
+                        constexpr int k = decltype(step)::value, slot = k % 3;
+                        if constexpr (k + 2 < NK_QK)
+                            load(Int<k + 2>{});
+                        cute::gemm(mqk, rQWindow(_, _, slot), rKWindow(_, _, slot), acc_s);
+                    });
+                }
+            } else if constexpr (Prefix > 0) {
                 auto load = [&](int k) {
                     if (k >= Prefix)
                         PPU_LDM((uint32_t *)&rQ(0, 0, k), QADDR(k), qk_lbo_a, qk_sbo_a);
@@ -803,30 +1181,56 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
 
 #undef QADDR
 #undef KADDR
-            CUTE_UNROLL
-            for (int e = 0; e < ScoreValues; ++e) {
-                const int col = wn * 16 + (e / 8) * Traits::QKWarpN * 16 + (lane % 4) * 2 +
-                                ((e >> 2) & 1) * 8 + (e & 1);
-                const bool valid = TRUSTED_FULL_TOPK
-                                       ? t * BN + col < topk_length
-                                       : (unsigned)sIdx[t * BN + col] < (unsigned)s_kv;
+            if (!all_columns_valid) {
+                CUTE_UNROLL
+                for (int e = 0; e < ScoreValues; ++e) {
+                    const int col = wn * 16 + (e / (ResidentQ ? 16 : 8)) * Traits::QKWarpN * 16 + (lane % 4) * 2 +
+                                    ((e >> 2) & 1) * 8 + (e & 1);
+                    const bool valid = TRUSTED_FULL_TOPK
+                                           ? t * BN + col < topk_length
+                                           : (unsigned)sIdx[t * BN + col] < (unsigned)s_kv;
 
-                acc_s(e) = valid ? acc_s(e) : -INFINITY;
+                    acc_s(e) = valid ? acc_s(e) : -INFINITY;
+                }
             }
             if (tid == 0)
                 *sFlag = 0;
 
-            flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
+            if constexpr (ResidentQ) {
+                owner_tile_max = flashmla_fp8_std::reduce_score_max_four_rows<Traits, BM, ScoreValues>(
+                    acc_s, sPmax, lane, wn, r0);
+            } else {
+                flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
+            }
         } // All participating QK warps reconverge before the block barrier.
         __syncthreads();
         if constexpr (!SingleTile) {
-        if (tid < BM) {
-            flashmla_fp8_std::update_running_max<Traits, BM>(sPmax, sRunMax, sScale, sFlag, tid, qk_scale_log2);
+            if (tid < BM) {
+                if constexpr (ResidentQ) {
+                    const int row = Traits::row_from_partial_slot(tid);
+                    const float first = fmaxf(owner_tile_max, sPmax[BM + tid]);
+                    const float last = fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]);
+                    const float raw = fmaxf(first, last) * qk_scale_log2;
+                    const float prev = sRunMax[row];
+                    const float next = fmaxf(prev, ceilf(raw));
+                    sRunMax[row] = next;
+                    const float scale = prev == NEG_INF ? 1.f : exp2f(prev - next);
+                    sScale[row] = scale;
+                    if (scale != 1.f) *sFlag = 1;
+                } else {
+                    flashmla_fp8_std::update_running_max<Traits, BM>(sPmax, sRunMax, sScale, sFlag, tid, qk_scale_log2);
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
-
-        }
-        if (tid < QK_THREADS) {
+        // The max synchronization has already published this tile's rescale flag.
+        // Fetch it before probability work so the later branch has no TSM load.
+        const bool resident_rescale = ResidentQ && *static_cast<const volatile int *>(sFlag);
+        float owner_tile_sum = 0.f;
+        if constexpr (ResidentQ) {
+            owner_tile_sum = flashmla_fp8_std::quantize_probability_four_rows<Traits, BM, ScoreValues>(
+                acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0, qk_scale_log2);
+        } else if (tid < QK_THREADS) {
             float mx0, mx1;
             if constexpr (SingleTile) {
                 float m0 = fmaxf(sPmax[r0], sPmax[BM + r0]);
@@ -845,40 +1249,161 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
                 mx0 = sRunMax[r0];
                 mx1 = sRunMax[r1];
             }
-            flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues>(
-                acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2);
+            if constexpr (PrivateDenominator) {
+                static_assert(QK_THREADS == NTHR && Traits::QKWarpN == 2);
+                flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues, PairedPV, UsePairedV, true>(
+                    acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2, tile_partial);
+            } else {
+                flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues, PairedPV, UsePairedV>(
+                    acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2);
+            }
         }
 
-        if (!SingleTile && *sFlag) {
-            flashmla_fp8_std::rescale_output<Traits, BM>(acc_o, sScale, mi);
-        }
-        __syncthreads();
+        if constexpr (PrivateDenominator) {
+            if (*sFlag) {
+                private_sum[0] *= sScale[r0];
+                private_sum[1] *= sScale[r1];
+                flashmla_fp8_std::rescale_output<Traits, BM>(acc_o, sScale, mi);
+            }
+            private_sum[0] += tile_partial[0];
+            private_sum[1] += tile_partial[1];
+            // The KV release barrier also publishes the probability tile.
+        } else {
+            if (!SingleTile && (ResidentQ ? resident_rescale : *sFlag)) {
+                flashmla_fp8_std::rescale_output<Traits, BM>(acc_o, sScale, mi);
+            }
+            if constexpr (!ResidentQ)
+                __syncthreads();
 
-        if (tid < BM) {
-            flashmla_fp8_std::update_running_sum<Traits, BM, SingleTile>(sPsum, sRunSum, sScale, tid);
+            if (!ResidentQ && tid < BM) {
+                if constexpr (!ResidentQ && PairedPV) {
+                    static_assert(Traits::QKWarpN == 2 && !SingleTile);
+                    const float tile_sum = sPsum[tid] + sPsum[BM + tid];
+                    register_running_sum = register_running_sum * sScale[tid] + tile_sum;
+                } else {
+                    flashmla_fp8_std::update_running_sum<Traits, BM, SingleTile>(sPsum, sRunSum, sScale, tid);
+                }
+            }
         }
 
         // Accumulate PV directly in the running output fragment.
         // Fragment storage follows the logical PV operand shape. Actual loads
         // transpose four-byte pieces from the swizzled KV stage into that shape.
-        flashmla_fp8_std::accumulate_pv<Traits, BM, BN>(
-            tpv, rP, mpv, acc_o, pK + (t & 1) * KTILE, ptsm0, voff);
+        if constexpr (WideScan) {
+            // Both schedules retain all transposed V reads before releasing the KV slot.
+            constexpr int VFragments = DV / (NTHR / 2);
+            Tensor rV = tpv.partition_fragment_B(make_tensor(make_smem_ptr(pK),
+                Layout<Shape<Int<DV>, Int<BN>>, Stride<_1, Int<DV>>>{}));
+            uint32_t raw_v[BN / 32][VFragments][4];
+            static_assert(size(rV) * sizeof(E4M3) == sizeof(raw_v));
+            CUTE_UNROLL
+            for (int k = 0; k < BN / 32; ++k) {
+                CUTE_UNROLL
+                for (int n = 0; n < VFragments; n += 2) {
+                    if constexpr (DeferredVUnpack)
+                        StdPairedVLoad::load<BN, true>(raw_v[k][n], raw_v[k][n + 1], pK,
+                            wp * 32 + (n / 2) * NTHR, k);
+                    else
+                        StdPairedVLoad::load<BN>(reinterpret_cast<uint32_t *>(&rV(0, n, k)),
+                            reinterpret_cast<uint32_t *>(&rV(0, n + 1, k)), pK,
+                            wp * 32 + (n / 2) * NTHR, k);
+                }
+            }
+            // The explicit TSM wait completes every register read; the CTA barrier
+            // then releases the shared KV slot for all next-tile gather writers.
+            __ppu_sched_bound();
+            __ppu_wait_tsmcnt(0);
+            __syncthreads();
+            flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
+            if constexpr (ResidentQ) {
+                // The KV release barrier published this tile's probability sums.
+                if (tid < BM) {
+                    const int row = Traits::row_from_partial_slot(tid);
+                    const float tile_sum = (owner_tile_sum + sPsum[2 * BM + tid]) +
+                                           (sPsum[BM + tid] + sPsum[3 * BM + tid]);
+                    register_running_sum = register_running_sum * sScale[row] + tile_sum;
+                }
+            }
+            CUTE_UNROLL
+            for (int k = 0; k < BN / 32; ++k) {
+                // Unpack each K32 slice into its PV operands while the gather runs.
+                if constexpr (DeferredVUnpack) {
+                    CUTE_UNROLL
+                    for (int n = 0; n < VFragments; n += 2) {
+                        StdPairedVLoad::unpack<0>(reinterpret_cast<uint32_t *>(&rV(0, n, k)),
+                            raw_v[k][n], raw_v[k][n + 1]);
+                        StdPairedVLoad::unpack<1>(reinterpret_cast<uint32_t *>(&rV(0, n + 1, k)),
+                            raw_v[k][n], raw_v[k][n + 1]);
+                    }
+                }
+                CUTE_UNROLL
+                for (int m2 = 0; m2 < BM / 16; ++m2)
+                    PPU_LDM((uint32_t *)&rP(0, m2, k),
+                        ptsm0 + (k >> 1) * (BM * 4) + m2 * 64 + (k & 1) * 2,
+                        qk_lbo_a, qk_sbo_a);
+                __ppu_sched_bound();
+                cute::gemm(mpv, rP(_, _, k), rV(_, _, k), acc_o);
+            }
+        } else {
+            flashmla_fp8_std::accumulate_pv<Traits, BM, BN, PairedPV>(
+                tpv, rP, mpv, acc_o, pK + (t & 1) * KTILE, ptsm0, voff);
+        }
 
         flashmla_fp8_std::wait_next_kv(t, active_tiles);
     }
-    // Publish the final running sum before any PV warp consumes it.
-    __syncthreads();
-    float rs[BM / 8];
+    if constexpr (PrivateDenominator) {
+        // Each QK lane owns the same key subset of two rows across all tiles.
+        // The final 4-lane/2-warp reduction publishes each denominator once.
 #pragma unroll
-    for (int j = 0; j < BM / 8; ++j) {
-        float s = sRunSum[j * 8 + mi];
-        if (gAttnSink && j * 8 + mi < LogicalHeads) {
-            // s is P_SCALE * sum(exp2(logit - running_max)). attn_sink is in
-            // natural-log space, matching sparse_prefill_fwd's public contract.
-            const float sink_log2 = gAttnSink[j * 8 + mi] * 1.4426950408889634f;
-            s += exp2f(sink_log2 - sRunMax[j * 8 + mi] + LOG2_P_SCALE);
+        for (int j = 0; j < 2; ++j) {
+            private_sum[j] += __shfl_xor_sync(0xffffffff, private_sum[j], 1);
+            private_sum[j] += __shfl_xor_sync(0xffffffff, private_sum[j], 2);
         }
-        rs[j] = (s > 0.f && s == s) ? (out_scale / s) : 0.f;
+        if ((lane & 3) == 0) {
+            sPsum[wn * BM + r0] = private_sum[0];
+            sPsum[wn * BM + r1] = private_sum[1];
+        }
+        __syncthreads();
+        if (tid < BM)
+            register_running_sum = sPsum[tid] + sPsum[BM + tid];
+    }
+    float rs[BM / 8];
+    if constexpr (WideScan) {
+        // Each row owner has its final sum in a register and publishes the scale
+        // once for the output warps. Optional auxiliary output still reads the sum.
+        if (tid < BM) {
+            int row = tid;
+            if constexpr (ResidentQ) row = Traits::row_from_partial_slot(tid);
+            sRunSum[row] = register_running_sum;
+            float sum = register_running_sum;
+            if (gAttnSink && row < LogicalHeads) {
+                const float sink_log2 = gAttnSink[row] * 1.4426950408889634f;
+                sum += exp2f(sink_log2 - sRunMax[row] + LOG2_P_SCALE);
+            }
+            sScale[row] = (sum > 0.f && sum == sum) ? (out_scale / sum) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < BM / 8; ++j)
+            rs[j] = sScale[j * 8 + mi];
+    } else {
+        // Publish the final running sum before any PV warp consumes it.
+        if constexpr (PairedPV) {
+            if (tid < BM)
+                sRunSum[tid] = register_running_sum;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < BM / 8; ++j) {
+            float s = sRunSum[j * 8 + mi];
+            if (gAttnSink && j * 8 + mi < LogicalHeads) {
+                // s is P_SCALE * sum(exp2(logit - running_max)). attn_sink is in
+                // natural-log space, matching sparse_prefill_fwd's public contract.
+                const float sink_log2 = gAttnSink[j * 8 + mi] * 1.4426950408889634f;
+                s += exp2f(sink_log2 - sRunMax[j * 8 + mi] + LOG2_P_SCALE);
+            }
+            rs[j] = (s > 0.f && s == s) ? (out_scale / s) : 0.f;
+        }
     }
 
     // Optional statistics follow the FP8 interface: a ceil-quantized maximum
@@ -896,6 +1421,32 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
     Tensor gObf = make_tensor(make_gmem_ptr(gO),
         Shape<Int<BM>, Int<DV>>{}, GenRowMajor{});
     Tensor cO = tpv.partition_C(gObf);
+    if constexpr (PairedPV)
+        StdPairedVLoad::restore_output(acc_o);
+    if constexpr (PairedPV) {
+        static_assert(BM == 64 && NTHR == 256 && DV == 512);
+        if ((reinterpret_cast<uintptr_t>(gO) & 7u) == 0) {
+            // Each lane writes four contiguous BF16 values in its 32-column warp.
+            auto *lane_output = gO + mi * DV + wp * 32 + (lane & 3) * 4;
+            CUTE_UNROLL
+            for (int base = 0; base < size(acc_o); base += 8) {
+                CUTE_UNROLL
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int e = base + 2 * pair;
+                    const float sc = rs[Traits::output_row(e) >> 3];
+                    const cutlass::bfloat16_t a(acc_o(e) * sc), b(acc_o(e + 1) * sc);
+                    const cutlass::bfloat16_t c(acc_o(e + 4) * sc), d(acc_o(e + 5) * sc);
+                    const uint2 packed = make_uint2(
+                        uint32_t(a.raw()) | (uint32_t(b.raw()) << 16),
+                        uint32_t(c.raw()) | (uint32_t(d.raw()) << 16));
+                    const int column_offset = ((e >> 5) & 1) * 16 + (e >> 6) * NTHR;
+                    auto *dst = lane_output + Traits::output_row(e) * DV + column_offset;
+                    *reinterpret_cast<uint2 *>(dst) = packed;
+                }
+            }
+            return;
+        }
+    }
     // Pack adjacent BF16 elements into a single global store.
     CUTE_UNROLL
     for (int e = 0; e < size(acc_o); e += 2) {
@@ -908,12 +1459,42 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>::T
         const cutlass::bfloat16_t b0(acc_o(e) * sc), b1(acc_o(e + 1) * sc);
         const uint32_t packed = (uint32_t)reinterpret_cast<const uint16_t &>(b0) |
                                 ((uint32_t)reinterpret_cast<const uint16_t &>(b1) << 16);
-        *reinterpret_cast<uint32_t *>(&cO(e)) = packed;
+        if constexpr (PairedPV) {
+            const auto coordinates = tpv.partition_C(make_identity_tensor(Shape<Int<BM>, Int<DV>>{}));
+            *reinterpret_cast<uint32_t *>(gO + int(get<0>(coordinates(e))) * DV +
+                StdPairedVLoad::column(int(get<1>(coordinates(e))))) = packed;
+        } else {
+            *reinterpret_cast<uint32_t *>(&cO(e)) = packed;
+        }
     }
 
 }
 
 // ---------------------------------------------------------------------------
+
+// One-stage N128 scan. The resident-Q schedule reuses the same Q/K and PV
+// tiles across KV pool sizes and grid widths. Keep the legacy schedule when
+// the device does not report cache properties.
+template <bool Trusted>
+void launch_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params) {
+    constexpr int Shared = 64 * 576 + 128 * 576 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
+    static_assert(Shared == 130560);
+    const int64_t grid = int64_t(params.queries) * (params.heads / 64);
+    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
+                                                 WideScanTile::DeferredVUnpackResidentQ, false, 4>;
+    if (params.cache_bytes <= 0) {
+        kernel = grid <= 64LL * params.compute_units
+            ? flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
+                                             WideScanTile::DeferredVUnpack, false, 4>
+            : flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64, 128, false, 4>;
+    }
+    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
+    kernel<<<dim3(grid), 256, Shared, params.stream>>>(
+        params.q, static_cast<const E4M3 *>(params.kv), params.idx,
+        static_cast<cutlass::bfloat16_t *>(params.out), params.scale, params.width / 128,
+        params.kvrows, params.os, params.heads, params.maxima, params.lse, params.sink,
+        params.lengths, nullptr, params.lse_queries, nullptr, nullptr, nullptr, 0, 0, 1, 0);
+}
 
 template <int D, int Threads, bool Trusted, int Prefix = 0, int GatherLanes = 8,
           bool GuardGatherReuse = false, bool QBF16 = false>
