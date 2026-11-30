@@ -41,6 +41,7 @@ CASES = [
     Case("sparse_prefill_int32_overflow",   "sparse", dict(dtype="bf16", s_q=30220, s_kv=30220, topk=2048, h_q=128, h_kv=1, d_qk=576, d_v=512)),
     Case("v32_h64_decode_replay_sq1", "sparse_decode_replay", dict(b=1, s_q=1)),
     Case("v32_h64_decode_replay_sq3", "sparse_decode_replay", dict(b=4, s_q=3)),
+    Case("v32_h64_decode_replay_unsplit", "sparse_decode_replay", dict(b=4, s_q=8, expect_unsplit=True)),
 ]
 
 
@@ -162,9 +163,10 @@ def _check_sparse_prefill(*, dtype, s_q, s_kv, topk, h_q, h_kv, d_qk, d_v):
 
 
 @torch.inference_mode()
-def _check_v32_decode_replay(*, b, s_q):
-    if "M890" not in torch.cuda.get_device_name():
-        pytest.skip("Requires the M890 legacy packed V3.2 path")
+def _check_v32_decode_replay(*, b, s_q, expect_unsplit=False):
+    device_name = torch.cuda.get_device_name().upper()
+    if not any(device in device_name for device in ("M890", "810E")):
+        pytest.skip("Requires the M890 or 810E legacy packed V3.2 path")
 
     with _cuda_case(torch.bfloat16):
         p = _lib.RawTestParamForDecode(
@@ -178,6 +180,9 @@ def _check_v32_decode_replay(*, b, s_q):
             return _lib.run_flash_mla_decode(p, operands, schedule, splits)
 
         out, lse = decode()
+        if expect_unsplit:
+            # The default scheduler must assign every KV row to one partition.
+            assert torch.all(torch.diff(schedule.num_splits) == 1).item()
         expected_out, expected_lse = out.clone(), lse.clone()
         ref_out, ref_lse = _ref.ref_sparse_attn_decode(p, operands)
         assert kk.check_is_allclose(
