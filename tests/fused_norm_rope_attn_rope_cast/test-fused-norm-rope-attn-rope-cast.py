@@ -3,14 +3,17 @@ import sys
 import random
 import functools
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import argparse
+import pytest
 import torch
 import tile_kernels
 
-sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kernelkit as kk
+import lib as sparse_test_lib
 from fused_norm_rope_attn_rope_cast import lib, quant, ref
 from fused_norm_rope_attn_rope_cast.lib import TestParam, Testcase, RawTestParamForDecode, TestcaseForDecode
 from fused_norm_rope_attn_rope_cast.projection_reference import (
@@ -104,8 +107,8 @@ def ref_fused_norm_rope_attn_rope_cast_fwd(p: TestParam, t: Testcase, enable_q_n
     _, out, max_logits, lse = ref.ref_sparse_attn_fwd(p, t, rms_norm_scale_factor)
     t.q = old_q
 
-    # O RoPE
-    _rope_inplace(out, True, cos_sin_table, token_positions)
+    if p.d_qk == 512:
+        _rope_inplace(out, True, cos_sin_table, token_positions)
 
     return out, max_logits, lse
 
@@ -142,7 +145,8 @@ def ref_fused_norm_rope_attn_rope_cast_decode(
 
     # O RoPE
     out = out.float().reshape(b*s_q, h_q, p.d_v)
-    _rope_inplace(out, True, cos_sin_table, token_positions)
+    if d_qk == 512:
+        _rope_inplace(out, True, cos_sin_table, token_positions)
 
     return out.to(torch.bfloat16), lse.transpose(1, 2).reshape(b*s_q, h_q)
 
@@ -224,7 +228,7 @@ def bench_fused(fn, num_runs):
 
 
 @torch.inference_mode()
-def run_test(p: TestParam) -> bool:
+def run_test(p: TestParam, *, scale_gran=None) -> bool:
     if p.seed == -1:
         global _counter
         p.seed = _counter.next()
@@ -242,15 +246,14 @@ def run_test(p: TestParam) -> bool:
     q_b_proj, q_b_proj_permuted = get_q_b_weight(p.h_q, p.d_qk, q_lora_rank, q_b_proj_scale_gran)
     # TODO Make q weight non-contiguous
 
-    o_scale_gran = output_scale_gran
-    enable_q_norm = random.choice([False, True])
+    o_scale_gran = output_scale_gran if scale_gran is None else scale_gran
+    enable_q_norm = p.d_qk == 512 and random.choice([False, True])
     token_positions = torch.randint(0, max_token_position, (p.s_q, ), dtype=torch.int32)
 
     wv_group_size = 8
     n_wv_group = p.h_q // 8
     wv_proj_out_dim = random.choice([256, 512, 1024])
-    wv_proj_scale_gran = output_scale_gran
-    wv_proj, wv_proj_permuted = get_wb_weight(n_wv_group, wv_group_size, p.d_v, wv_proj_scale_gran, wv_proj_out_dim)
+    wv_proj, wv_proj_permuted = get_wb_weight(n_wv_group, wv_group_size, p.d_v, o_scale_gran, wv_proj_out_dim)
     
     def calculate_q_b_proj(weight) -> torch.Tensor:
         q = torch.empty((p.s_q, p.h_q*p.d_qk), dtype=torch.bfloat16)
@@ -332,8 +335,24 @@ def run_test(p: TestParam) -> bool:
         return True
 
 
+def check_native_decode_guards(call, q, kv, indices):
+    if q.size(-1) == 576:
+        with pytest.raises(RuntimeError, match=r"V3\.2 fused Decode does not support extra KV"):
+            call(extra_k_cache=kv, extra_indices_in_kvcache=indices)
+        return
+
+    admission = "requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
+    with pytest.raises(RuntimeError, match=admission):
+        call(q=q.new_empty((q.size(0), 128, q.size(-1))), n_wv_group=16)
+    with pytest.raises(RuntimeError, match=admission):
+        call(enable_q_norm=True)
+    with pytest.raises(RuntimeError, match=admission):
+        call(num_per_channels=32, use_tma_aligned_col_major_sf=True, round_sf=True,
+             use_packed_ue8m0=True)
+
+
 @torch.inference_mode()
-def run_decode_test(p: TestParam) -> bool:
+def run_decode_test(p: TestParam | sparse_test_lib.TestParam, *, padded=False) -> bool:
     assert p.decode is not None
     if p.seed == -1:
         global _counter
@@ -342,7 +361,9 @@ def run_decode_test(p: TestParam) -> bool:
     print("================")
     print(f"Running on {p}")
 
-    t = lib.generate_testcase_for_decode(p)
+    native = isinstance(p, sparse_test_lib.TestParam)
+    fixtures = sparse_test_lib if native else lib
+    t = fixtures.generate_testcase_for_decode(p)
     b = p.decode.b
     s_q = p.s_q
 
@@ -352,8 +373,8 @@ def run_decode_test(p: TestParam) -> bool:
     q_lora = tile_kernels.quant.per_token_cast(q_lora, 'e4m3', q_b_proj_scale_gran, None, use_tma_aligned_col_major_sf=True, round_sf=True, use_packed_ue8m0=True)
     q_b_proj, q_b_proj_permuted = get_q_b_weight(p.h_q, p.d_qk, q_lora_rank, q_b_proj_scale_gran)
 
-    o_scale_gran = output_scale_gran
-    enable_q_norm = random.choice([False, True])
+    o_scale_gran = 4096 if native else output_scale_gran
+    enable_q_norm = False if native else random.choice([False, True])
     wv_group_size = 8
     n_wv_group = p.h_q // 8
 
@@ -364,37 +385,53 @@ def run_decode_test(p: TestParam) -> bool:
     q_for_fused = calculate_q_b_proj(q_b_proj_permuted)
     token_positions = torch.randint(0, max_token_position, (b*s_q, ), dtype=torch.int32)
 
-    def run_fused_norm_rope_attn_rope_cast_decode():
-        # NOTE The kernel interface does not have the batch dimension (batch size is always 1),
-        # so we squeeze the batch dimension out of every per-request tensor here
-        return flash_mla.fused_norm_rope_attn_rope_cast.decode(
-            enable_q_norm=enable_q_norm,
-            rms_norm_eps=rms_norm_eps,
-            token_positions=token_positions,
-            is_rope_neox_style=False,
-            rope_dim=64,
-            cos_sin_cache=cos_sin_cache,
-            n_wv_group=n_wv_group,
-            num_per_channels=o_scale_gran,
-            use_tma_aligned_col_major_sf=o_scale_gran == 32,
-            round_sf=o_scale_gran == 32,
-            use_packed_ue8m0=o_scale_gran == 32,
-            q=q_for_fused,
-            k_cache=t.kv_scope.get_kvcache_for_flash_mla(),
-            indices_in_kvcache=t.kv_scope.indices_in_kvcache.reshape(b*s_q, p.topk),
-            sm_scale=t.sm_scale,
-            d_v=p.d_v,
-            attn_sink=t.attn_sink,
-            topk_length=t.kv_scope.topk_length.repeat_interleave(s_q, 0) if t.kv_scope.topk_length is not None else None,
-            extra_k_cache=t.extra_kv_scope.get_kvcache_for_flash_mla() if t.extra_kv_scope is not None else None,
-            extra_indices_in_kvcache=t.extra_kv_scope.indices_in_kvcache.reshape(b*s_q, p.decode.extra_topk) if t.extra_kv_scope is not None else None,
-            extra_topk_length=t.extra_kv_scope.topk_length.repeat_interleave(s_q, 0) if t.extra_kv_scope is not None and t.extra_kv_scope.topk_length is not None else None,
-        )
+    k_cache = t.kv_scope.get_kvcache_for_flash_mla()
+    if padded:
+        # Keep the bytes within each native page, including the V4 scale array, in order.
+        pitch = k_cache.stride(0) + 16
+        strides = (pitch, *k_cache.stride()[1:])
+        storage = torch.empty_strided(k_cache.shape, strides, dtype=torch.uint8, device=k_cache.device)
+        storage.copy_(k_cache.view(torch.uint8))
+        k_cache = storage
+
+    # The kernel interface expects flattened batch and query positions.
+    indices_in_kvcache = t.kv_scope.indices_in_kvcache.reshape(b*s_q, p.topk)
+    decode_args = dict(
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        token_positions=token_positions,
+        is_rope_neox_style=False,
+        rope_dim=64,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=n_wv_group,
+        num_per_channels=o_scale_gran,
+        use_tma_aligned_col_major_sf=o_scale_gran == 32,
+        round_sf=o_scale_gran == 32,
+        use_packed_ue8m0=o_scale_gran == 32,
+        q=q_for_fused,
+        k_cache=k_cache,
+        indices_in_kvcache=indices_in_kvcache,
+        sm_scale=t.sm_scale,
+        d_v=p.d_v,
+        attn_sink=t.attn_sink,
+        topk_length=t.kv_scope.topk_length.repeat_interleave(s_q, 0) if t.kv_scope.topk_length is not None else None,
+        extra_k_cache=t.extra_kv_scope.get_kvcache_for_flash_mla() if t.extra_kv_scope is not None else None,
+        extra_indices_in_kvcache=t.extra_kv_scope.indices_in_kvcache.reshape(b*s_q, p.decode.extra_topk) if t.extra_kv_scope is not None else None,
+        extra_topk_length=t.extra_kv_scope.topk_length.repeat_interleave(s_q, 0) if t.extra_kv_scope is not None and t.extra_kv_scope.topk_length is not None else None,
+    )
+
+    def run_fused_norm_rope_attn_rope_cast_decode(**overrides):
+        return flash_mla.fused_norm_rope_attn_rope_cast.decode(**(decode_args | overrides))
+
+    if native and p.h_q == 64 and b*s_q == 1:
+        check_native_decode_guards(run_fused_norm_rope_attn_rope_cast_decode, q_for_fused,
+                                   k_cache, indices_in_kvcache)
 
     lib.device_synchronize()
     ans_out_fp8, ans_out_sf, ans_lse = run_fused_norm_rope_attn_rope_cast_decode()
     lib.device_synchronize()
     if o_scale_gran == 4096:
+        assert ans_out_fp8.dtype == torch.float8_e4m3fn and ans_out_fp8.shape == (b*s_q, n_wv_group, 4096)
         assert ans_out_sf.dtype == torch.float32 and ans_out_sf.shape == (b*s_q, n_wv_group, 1)
         assert ans_out_sf.is_contiguous()
 
@@ -407,8 +444,9 @@ def run_decode_test(p: TestParam) -> bool:
 
     is_correct = True
     if p.check_correctness:
-        out_criteria = {'abs_tol': 1.1e-3, 'rel_tol': 1.01/8, 'cos_diff_tol': 1e-3} if p.k_amplifier_portion == 0.0 else {'abs_tol': 1.0, 'rel_tol': 1.0, 'cos_diff_tol': 1e-3}
-        lse_criteria = {'abs_tol': 1e-5, 'rel_tol': 4.01/65536} if p.k_amplifier_portion == 0 else {'abs_tol': 1e-5, 'rel_tol': 4.01/65536}
+        amplified_k = not native and p.k_amplifier_portion != 0.0
+        out_criteria = {'abs_tol': 1.0, 'rel_tol': 1.0, 'cos_diff_tol': 1e-3} if amplified_k else {'abs_tol': 1.1e-3, 'rel_tol': 1.01/8, 'cos_diff_tol': 1e-3}
+        lse_criteria = {'abs_tol': 1e-5, 'rel_tol': 4.01/65536}
 
         t.q = calculate_q_b_proj(q_b_proj).view(b, s_q, p.h_q, p.d_qk)
         ref_out, ref_lse = ref_fused_norm_rope_attn_rope_cast_decode(p, t, enable_q_norm, cos_sin_cache, token_positions)
@@ -428,8 +466,92 @@ def run_decode_test(p: TestParam) -> bool:
 
         is_correct &= kk.check_is_allclose("out", ans_wv_out_dequantized, ref_out.to(torch.float32), **out_criteria)
         is_correct &= kk.check_is_allclose("lse", ans_lse, ref_lse, **lse_criteria)
+        if native:
+            assert torch.isfinite(ans_out_sf).all() and (ans_out_sf > 0).all()
+            expected_sf = ref_out.float().reshape(b*s_q, n_wv_group, 4096).abs().amax(-1, keepdim=True)
+            expected_sf = expected_sf.clamp_min(1e-4) / 448.0
+            is_correct &= kk.check_is_allclose("scale", ans_out_sf, expected_sf,
+                                               abs_tol=1e-6, rel_tol=0.02, cos_diff_tol=1e-3)
 
     return is_correct
+
+
+def run_native_tests(run_to_finish):
+    raw = sparse_test_lib.RawTestParamForDecode
+    v32 = raw(1, 64, 1, 1, 1024, False, 640, d_qk=576, block_size=128,
+              enable_attn_sink=False, contiguous_inputs=True, num_runs=0)
+    v4 = raw(1, 64, 1, 1, 256, False, 128, d_qk=512, block_size=128,
+             extra_s_k=1024, extra_topk=512, extra_block_size=64,
+             enable_attn_sink=False, contiguous_inputs=True, num_runs=0)
+    decode_cases = [
+        (replace(p, b=b, s_q=sq), False)
+        for p in (v32, v4)
+        for b, sq in [(1, 1), (15, 1), (8, 2), (17, 1), (39, 1), (40, 1)]
+    ]
+    decode_cases.extend((replace(p, b=8, s_q=2, contiguous_inputs=False), True) for p in (v32, v4))
+    for p in (v32, v4):
+        swa = replace(p, b=128, topk=128, s_kv=128, extra_s_k=None,
+                      extra_topk=None, extra_block_size=None)
+        decode_cases.extend([(swa, False),
+                             (replace(swa, b=3, is_all_indices_invalid=True), False)])
+    decode_cases.extend([
+        (replace(v32, b=11, topk=143, block_size=61, have_topk_length=True,
+                 enable_attn_sink=True), False),
+        (replace(v4, b=11, topk=97, extra_topk=151, block_size=32, extra_block_size=64,
+                 have_topk_length=True, have_extra_topk_length=True, enable_attn_sink=True), False),
+        (replace(v32, b=16, s_q=4, block_size=64, enable_attn_sink=True), False),
+        (replace(v4, b=16, s_q=4, block_size=64, extra_block_size=128,
+                 enable_attn_sink=True), False),
+    ])
+    for p in (v32, v4):
+        h8 = replace(p, h_q=8)
+        swa = replace(h8, b=64, s_kv=128, topk=128, extra_s_k=None, extra_topk=None, extra_block_size=None)
+        decode_cases.extend([
+            (h8, False),
+            (replace(h8, b=8, s_q=2), False),
+            (replace(h8, b=128), False),
+            (replace(h8, b=11, topk=143, block_size=61, have_topk_length=True,
+                     have_extra_topk_length=h8.extra_topk is not None, enable_attn_sink=True), True),
+            (swa, False),
+            (replace(swa, b=3, is_all_indices_invalid=True), False),
+        ])
+
+    failed = []
+    prefill_cases = [
+        TestParam(16, 128, 128, 64, seed=300, num_runs=0),
+        TestParam(40, 256, 128, 64, seed=301, num_runs=0,
+                  have_attn_sink=True, have_topk_length=True),
+        TestParam(16, 640, 640, 8, seed=302, num_runs=0),
+        TestParam(16, 128, 128, 64, d_qk=576, seed=303, num_runs=0),
+        TestParam(40, 256, 128, 64, d_qk=576, seed=304, num_runs=0,
+                  have_attn_sink=True, have_topk_length=True),
+        TestParam(64, 640, 640, 8, d_qk=576, seed=305, num_runs=0),
+        TestParam(16, 640, 640, 8, d_qk=576, seed=306, num_runs=0,
+                  have_attn_sink=True, have_topk_length=True),
+        TestParam(512, 256, 128, 64, d_qk=576, seed=307, num_runs=0, have_topk_length=True),
+        TestParam(16, 640, 640, 8, d_qk=576, seed=308, num_runs=0),
+        TestParam(256, 640, 640, 8, d_qk=576, seed=309, num_runs=0),
+    ]
+    for i, (case, padded) in enumerate(decode_cases):
+        case = replace(case, seed=200 + i).to_test_param()
+        if not run_decode_test(case, padded=padded):
+            failed.append(case)
+            if not run_to_finish:
+                return failed
+    for case in prefill_cases:
+        if not run_test(case, scale_gran=4096):
+            failed.append(case)
+            if not run_to_finish:
+                return failed
+    with pytest.raises(RuntimeError, match="V3.2 fused Prefill requires SM89"):
+        flash_mla.fused_norm_rope_attn_rope_cast.prefill(
+            False, rms_norm_eps, torch.zeros(1, dtype=torch.int32), False, 64, cos_sin_cache,
+            8, 32, True, True, True, torch.zeros((1, 64, 576)), torch.zeros((1, 1, 576)),
+            torch.zeros((1, 1, 1), dtype=torch.int32), sm_scale=1.0,
+        )
+    total = len(decode_cases) + len(prefill_cases)
+    print(f"{total - len(failed)}/{total} extra numerical cases passed, plus 5 admission checks")
+    return failed
 
 
 if __name__ == '__main__':
@@ -445,8 +567,16 @@ if __name__ == '__main__':
                         help="Head counts to test")
     parser.add_argument("--output-scale", choices=("block32", "per-token"), default="block32",
                         help="Output FP8 scale format; per-token uses one FP32 scale per WV group")
+    parser.add_argument("--native-only", action="store_true",
+                        help="Run the SM89 native V3.2/V4 cases and shared FP8 channel4096 prefill cases")
     args = parser.parse_args()
     output_scale_gran = 4096 if args.output_scale == "per-token" else 32
+    sm89 = torch.cuda.get_device_capability(default_device) == (8, 9)
+    if args.native_only:
+        if not sm89:
+            print("Native V3.2/V4 fused tests require SM89")
+            sys.exit(0)
+        sys.exit(bool(run_native_tests(args.run_to_finish)))
 
     correctness_cases_prefill = []
     correctness_cases_decode = []
@@ -568,6 +698,8 @@ if __name__ == '__main__':
             failed_cases.append(test)
             if not args.run_to_finish:
                 sys.exit(1)
+    if sm89 and 64 in args.h_q:
+        failed_cases.extend(run_native_tests(args.run_to_finish))
     
     total = len(testcases)
     if len(failed_cases) > 0:

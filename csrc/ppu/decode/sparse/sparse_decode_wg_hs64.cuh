@@ -172,6 +172,20 @@ inline constexpr bool kHs64FusedDirectQueries = [] {
     return false;
 }();
 
+template<typename T, typename = void>
+inline constexpr bool kHs64SkipEmptyOddPrefill = false;
+
+template<typename T>
+inline constexpr bool kHs64SkipEmptyOddPrefill<T, std::void_t<decltype(T::kSkipEmptyOddPrefill)>> =
+    T::kSkipEmptyOddPrefill;
+
+template<typename T, typename = void>
+inline constexpr int kHs64SwaQueryStride = 0;
+
+template<typename T>
+inline constexpr int kHs64SwaQueryStride<T, std::void_t<decltype(T::kSwaQueryStride)>> =
+    T::kSwaQueryStride;
+
 template<typename T>
 inline constexpr bool kHs64FusedPackedFp4 = [] {
     if constexpr (Hs64HasFusedHooks<T>::value) return T::kFusedPackedFp4;
@@ -5856,7 +5870,14 @@ __forceinline__ __device__ void hs64_attention(
         }();
         if constexpr (kHs64PrefillGroupedQueries<T>) {
             if constexpr (!T::kMultiPrefillHeadTiles) {
-                if constexpr (kPersistentQueries) {
+                if constexpr (kHs64SwaQueryStride<T> != 0) {
+                    constexpr int stride = kHs64SwaQueryStride<T>;
+                    // Adjacent CTAs reuse overlapping SWA rows. The odd stride
+                    // alternates the two shared RoPE slots.
+                    static_assert(kPersistentQueries && kHs64SkipEmptyOddPrefill<T> && stride % 2 == 1);
+                    begin_idx = static_cast<int>(blockIdx.x);
+                    end_idx = begin_idx + ((params.b - 1 - begin_idx) / stride) * stride;
+                } else if constexpr (kPersistentQueries) {
                     // Balanced contiguous ranges keep the next-Q pipeline
                     // active across every row owned by the resident CTA.
                     const int grid = static_cast<int>(gridDim.x);
@@ -5962,12 +5983,15 @@ __forceinline__ __device__ void hs64_attention(
     }();
     static_assert(kFixedPrefillBlocks == 0 || (T::kIsPrefill && !ALLOW_EXTRA &&
                   (kFixedPrefillBlocks == 2 || kFixedPrefillBlocks == 4)));
+    static_assert(!kHs64SkipEmptyOddPrefill<T> || (T::kIsPrefill && T::kArch == 89 &&
+                  T::kHeadDim == 576 && kSkipNextKPrefetch && kFixedPrefillBlocks == 2));
     const bool next_wg0_high_active = !kSkipNextKPrefetch && kHs64PrefillGroupedQueries<T> &&
         T::kHeadDim == 512 &&
         params.topk == 2048 && params.topk_len_ptr == nullptr &&
         params.extra_topk < 0;
 
-    const int batch_step = kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z);
+    const int batch_step = kHs64SwaQueryStride<T> != 0 ? kHs64SwaQueryStride<T> :
+        (kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z));
 #pragma unroll 1
 #pragma clang loop licm(disable)
     for (int batch_idx = begin_idx; batch_idx <= end_idx; batch_idx += batch_step) {
@@ -5991,6 +6015,8 @@ __forceinline__ __device__ void hs64_attention(
         } else {
             seqlen_k = params.topk;
         }
+        // A short SWA row leaves the odd K stage and barrier phase untouched.
+        const bool with_odd = !kHs64SkipEmptyOddPrefill<T> || seqlen_k > kBlockN;
         if constexpr (kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles && !ALLOW_EXTRA && T::kHasExtraKTile) {
             // Amortize the suffix scan and CTA barrier over at least 16 paired KV tiles.
             constexpr int kMinTrimTopk = 16 * 2 * T::kBlockN;
@@ -6142,7 +6168,7 @@ __forceinline__ __device__ void hs64_attention(
             // WG1: prolog loads block1 (uses idx1), main loop first loads nxt_block1=block3, nxt_block0=block2
             // idx1: prefetch block1 (prolog), will be updated to block3 by prolog load
             // idx0: prefetch block2 (first main loop nxt_block0)
-            prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
+            if (with_odd) prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
             prefetch_tok(start_block_idx + 2, pre_token_idx0, batch_idx);
         }
 
@@ -6240,7 +6266,7 @@ __forceinline__ __device__ void hs64_attention(
 
                 }
             } else {
-                if (start_block_idx+1 < end_block_idx) {
+                if (with_odd && start_block_idx + 1 < end_block_idx) {
                     // wg1 loads block 1: stage 1 (tiles 0-3 → buf 1) + stage 2 (tiles 4-8 → buf 0)
 
                     auto vi_wg1 = smem_valid_indices(prolog_vi_wg1, _);
@@ -6648,14 +6674,18 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
             }
-            // Phase 3: last 2 blocks (no K load/prefetch/compute_addr)
-            LAUNCH_WG0_SUBROUTINE(T, false, true, false);
+            // Both warpgroups still compute their half of P0's PV for a short row.
+            if (with_odd) {
+                LAUNCH_WG0_SUBROUTINE(T, false, true, false);
+            } else if constexpr (kHs64SkipEmptyOddPrefill<T>) {
+                LAUNCH_WG0_SUBROUTINE(T, true, true, false);
+            }
         } else {
             // Warpgroup 1
             Tensor rP1 = partition_fragment_C(tiled_mma, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{});  // MMA, MMA_M, MMA_K
             const int wg_idx = __builtin_ppu_to_uniform_b32(idx_in_warpgroup / 32);
 
-            if (start_block_idx+1 < end_block_idx) {
+            if (with_odd && start_block_idx + 1 < end_block_idx) {
 
                 warpgroup_cooperative_qkt_gemm<T, 1, true>(sQ, cur_sK1, cur_sK1, rP1, rQ8, rQ6, rQ4, rQlow0, barriers_K1, cur_phase_K1, idx_in_warpgroup);
 
@@ -6718,8 +6748,10 @@ __forceinline__ __device__ void hs64_attention(
                 const unsigned warp_n = static_cast<unsigned>(idx_in_warpgroup / 32) /
                                         static_cast<unsigned>(T::kAtomLayoutM);
                 const unsigned first_word = warp_n * 4u + (lane4 >> 1);
-                preloaded_valid_words[0] = smem_valid_indices(first_vi, first_word);
-                preloaded_valid_words[1] = smem_valid_indices(first_vi, first_word + 2u);
+                if (with_odd) {
+                    preloaded_valid_words[0] = smem_valid_indices(first_vi, first_word);
+                    preloaded_valid_words[1] = smem_valid_indices(first_vi, first_word + 2u);
+                }
             }
 
             #define LAUNCH_WG1_SUBROUTINE(Step, IS_BLK0_LAST, IS_BLK1_LAST, NEXT_EXTRA)  \
@@ -6772,8 +6804,11 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
             }
-            // Phase 3: last 2 blocks
-            LAUNCH_WG1_SUBROUTINE(T, false, true, false);
+            if (with_odd) {
+                LAUNCH_WG1_SUBROUTINE(T, false, true, false);
+            } else if constexpr (kHs64SkipEmptyOddPrefill<T>) {
+                LAUNCH_WG1_SUBROUTINE(T, true, true, false);
+            }
         }
 
         // Reduce rL across threads within the same warp

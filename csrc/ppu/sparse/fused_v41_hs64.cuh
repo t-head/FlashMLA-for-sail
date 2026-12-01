@@ -99,6 +99,7 @@ template<bool Norm, typename Base, bool WideOutput = false, bool SkipNextKPrefet
 struct FusedHs64Traits : Base {
     using FusedParams = FusedHs64Params<PerTokenScale>;
     static constexpr bool kPerTokenScale = PerTokenScale;
+    static constexpr bool kV32Prefill = Base::kIsPrefill && Base::kHeadDim == 576;
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
     using SmemLayoutO_Half64x256 = typename Base::SmemLayoutO_Half;
     static constexpr bool kFusedHs64 = true;
@@ -132,23 +133,28 @@ struct FusedHs64Traits : Base {
     static constexpr size_t kNormEnd = kNormOffset + 64 * sizeof(float);
     static constexpr size_t kPrefillRopeOffset = kNormEnd;
     static constexpr size_t kPrefillSinkOffset = kPrefillRopeOffset + 128 * sizeof(float);
-    static_assert(sizeof(SharedMemoryPlan) == 262144);
+    static_assert(sizeof(SharedMemoryPlan) == (kV32Prefill ? 253952 : 262144));
     static_assert(!Base::kParkQ5Fragment || offsetof(SharedMemoryPlan, barriers_K1)
         + sizeof(((SharedMemoryPlan*)nullptr)->barriers_K1) <= kNormScratchOffset);
     static_assert(kNormEnd <= offsetof(SharedMemoryPlan, smem_sP));
     static_assert(!Base::kIsPrefill || kPrefillSinkOffset + 64 * sizeof(float)
                   <= offsetof(SharedMemoryPlan, smem_sP));
     static_assert(offsetof(SharedMemoryPlan, smem_sQ) == 0);
-    static_assert(offsetof(SharedMemoryPlan, smem_sK) == 65536);
+    static_assert(offsetof(SharedMemoryPlan, smem_sK) == (kV32Prefill ? 73728 : 65536));
     static_assert(!Base::kIsPrefill || offsetof(SharedMemoryPlan, smem_valid_indices) ==
-        (Base::kParkQ5Fragment ? 199168 : 221184));
-    static_assert(offsetof(SharedMemoryPlan, smem_sP) == 204800);
-    static_assert(offsetof(SharedMemoryPlan, smem_even_high) == 229376);
+        (kV32Prefill ? offsetof(SharedMemoryPlan, smem_sP) + sizeof(((SharedMemoryPlan*)nullptr)->smem_sP)
+                     : (Base::kParkQ5Fragment ? 199168 : 221184)));
+    static_assert(offsetof(SharedMemoryPlan, smem_sP) == (kV32Prefill ? 229376 : 204800));
+    static_assert(kV32Prefill || offsetof(SharedMemoryPlan, smem_even_high) == 229376);
     static_assert(cosize_v<SmemLayoutO_Half64x256> * sizeof(float) == 65536);
     static_assert(Base::kBlockM == 64 && Base::kBlockN == 64 && Base::NUM_THREADS == 512);
     static_assert(Base::kUsePairedCubes == (Base::kIsPrefill && Base::kArch == 89) && Base::kUsePv2x4);
 
     static __forceinline__ __device__ int q_offset(int row, int dim) {
+        if constexpr (kV32Prefill) {
+            // Only the first eight Q tiles belong to paired cubes.
+            if (dim >= 512) return native_offset<64>(row, dim);
+        }
         if constexpr (Base::kUsePairedCubes) return paired_q_offset<64>(row, dim);
         else return native_offset<64>(row, dim);
     }
@@ -205,6 +211,39 @@ struct FusedHs64Traits : Base {
         else return __ldg(rope + i);
     }
 
+    template<typename T>
+    static __forceinline__ __device__ void issue_v32_prefill_q(
+        const typename T::InputT* src, typename T::InputT* dst, int tidx) {
+        if constexpr (T::kQBarrierThreads == 512 && T::kUsePairedCubes) {
+            // Four paired cubes and the native Q8 cube.
+            constexpr int tile = 64 * 64;
+            const int row = tidx % 64;
+            const int col = (tidx / 64) * 8;
+            const auto* src0 = src + (col / 16) * (64 * 16) + row * 16 + col % 16;
+            auto* dst0 = dst + paired_q_offset<64>(row, col);
+            auto issue_atom = [](const typename T::InputT* source, typename T::InputT* destination) {
+                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    *reinterpret_cast<const cute::uint128_t*>(source),
+                    *reinterpret_cast<cute::uint128_t*>(destination));
+            };
+            cute::for_each(cute::make_seq<4>{}, [&](auto pair) {
+                constexpr int base = decltype(pair)::value * 2 * tile;
+                issue_atom(src0 + base, dst0 + base);
+                issue_atom(src0 + base + tile, dst0 + base + 512);
+            });
+            issue_atom(src0 + 8 * tile, dst + native_offset<64>(row, 512 + col));
+        } else {
+            #pragma unroll
+            for (int chunk = tidx; chunk < 64 * (T::kHeadDim / 8); chunk += T::kQBarrierThreads) {
+                const int row = chunk % 64;
+                const int dim = (chunk / 64) * 8;
+                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + row * 16 + dim % 16),
+                    *reinterpret_cast<cute::uint128_t*>(dst + q_offset(row, dim)));
+            }
+        }
+    }
+
     template<typename T, typename TensorQ>
     static __forceinline__ __device__ void load_fused_q(
         const Flash_fwd_mla_params& params, int batch_idx, int, int,
@@ -241,22 +280,26 @@ struct FusedHs64Traits : Base {
             // The barrier counts the Q loaders. RMS and RoPE follow its wait
             // in finish_fused_q, so raw Q copy overlaps other work.
             if(tidx < T::kQBarrierThreads) {
-                constexpr bool kCoalesceQ = WideOutput &&
-                    (flashmla::dsa::hs64::kHs64PrefillGroupedQueries<T> || T::kAlignedQWithSink) &&
-                    (!Norm || T::kPersistentPrefillQueries);
-                static_assert(!T::kPersistentPrefillQueries || kCoalesceQ);
-                constexpr int kCopyStep = T::kPersistentPrefillQueries ? 16 : 8;
-                const int head_pair = (tidx / 2) % 64;
-                // Pair the source halves. Even then odd heads preserve the eight-lane bank spread.
-                const int copy_row = kCoalesceQ
-                    ? ((head_pair & ~7) | ((head_pair & 3) << 1) | ((head_pair & 4) >> 2)) : row;
-                const int dim_begin = kCoalesceQ ? (tidx / 128) * 16 + (tidx % 2) * 8 : (tidx / 64) * 128;
-                #pragma unroll
-                for(int i = 0; i < 128; i += kCopyStep) {
-                    const int dim = dim_begin + (kCoalesceQ ? i * 4 : i);
-                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
-                        *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + copy_row * 16 + dim % 16),
-                        *reinterpret_cast<cute::uint128_t*>(dst + q_offset(copy_row, dim)));
+                if constexpr (kV32Prefill) {
+                    issue_v32_prefill_q<T>(src, dst, tidx);
+                } else {
+                    constexpr bool kCoalesceQ = WideOutput &&
+                        (flashmla::dsa::hs64::kHs64PrefillGroupedQueries<T> || T::kAlignedQWithSink) &&
+                        (!Norm || T::kPersistentPrefillQueries);
+                    static_assert(!T::kPersistentPrefillQueries || kCoalesceQ);
+                    constexpr int kCopyStep = T::kPersistentPrefillQueries ? 16 : 8;
+                    const int head_pair = (tidx / 2) % 64;
+                    // Pair the source halves. Even then odd heads preserve the eight-lane bank spread.
+                    const int copy_row = kCoalesceQ
+                        ? ((head_pair & ~7) | ((head_pair & 3) << 1) | ((head_pair & 4) >> 2)) : row;
+                    const int dim_begin = kCoalesceQ ? (tidx / 128) * 16 + (tidx % 2) * 8 : (tidx / 64) * 128;
+                    #pragma unroll
+                    for(int i = 0; i < 128; i += kCopyStep) {
+                        const int dim = dim_begin + (kCoalesceQ ? i * 4 : i);
+                        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                            *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + copy_row * 16 + dim % 16),
+                            *reinterpret_cast<cute::uint128_t*>(dst + q_offset(copy_row, dim)));
+                    }
                 }
                 prefetch_prefill_rope<T>(fused, batch_idx, tidx);
                 cutlass::arch::cpasync_barrier_arrive_noinc(barrier_Q);
@@ -268,8 +311,11 @@ struct FusedHs64Traits : Base {
         const bool aligned = (reinterpret_cast<uintptr_t>(src) & 15) == 0;
         float sum = 0.0f;
         #pragma unroll 1
-        for(int k = 0; k < 4; ++k) {
+        for (int k = 0; k < cute::ceil_div(Base::kHeadDim, 128); ++k) {
             const int dim = (part + k * 8) * 16;
+            if constexpr (kV32Prefill) {
+                if (dim >= Base::kHeadDim) break;
+            }
             const int offset = (dim / 16) * (64 * 16) + row * 16;
             uint4 raw[2]{};
             if(aligned) {
@@ -289,8 +335,9 @@ struct FusedHs64Traits : Base {
                     sum = fmaf(x.x, x.x, sum);
                     sum = fmaf(x.y, x.y, sum);
                 }
-                if(dim >= 448) {
-                    const int pair = (dim + j - 448) / 2;
+                constexpr int rope_start = Base::kHeadDim - 64;
+                if(dim >= rope_start) {
+                    const int pair = (dim + j - rope_start) / 2;
                     x = apply_rope(x, __ldg(rope + pair), __ldg(rope + 32 + pair));
                 }
                 packed[j] = typename T::InputT(x.x);
@@ -337,18 +384,19 @@ struct FusedHs64Traits : Base {
         const int row = tidx % 64;
         const int part = tidx / 64;
         const float* rope = q_rope<T>(fused, batch_idx);
-        if constexpr (!Norm && (flashmla::dsa::hs64::kHs64PrefillGroupedQueries<T> ||
+        if constexpr (!Norm && (kV32Prefill || flashmla::dsa::hs64::kHs64PrefillGroupedQueries<T> ||
                                 kFusedPackedFp4 || (Base::kIsPrefill && Base::kArch == 80) ||
                                 (PerTokenScale && T::kFusedDirectQueries))) {
             // Split the 64 RoPE dimensions across both warpgroups.
-            const int dim = 448 + part * 8;
+            constexpr int rope_start = Base::kHeadDim - 64;
+            const int dim = rope_start + part * 8;
             auto* chunk = reinterpret_cast<uint4*>(dst + q_offset(row, dim));
             const uint4 raw = *chunk;
             const auto* elements = reinterpret_cast<const typename T::InputT*>(&raw);
             alignas(16) typename T::InputT packed[8];
             #pragma unroll
             for (int j = 0; j < 8; j += 2) {
-                const int pair = (dim + j - 448) / 2;
+                const int pair = (dim + j - rope_start) / 2;
                 const float2 x = apply_rope(float2{float(elements[j]), float(elements[j + 1])},
                     rope_coeff<T>(rope, pair), rope_coeff<T>(rope, 32 + pair));
                 packed[j] = typename T::InputT(x.x);
@@ -515,7 +563,8 @@ struct FusedHs64Traits : Base {
         Tensor src = thr.retile_S(rO);
         const int item = kFusedPackedFp4 ? idx_in_warpgroup : threadIdx.x;
         const int head = item % 64;
-        const float* rope = q_rope<T>(fused, batch_idx);
+        const float* rope = nullptr;
+        if constexpr (!kV32Prefill) rope = q_rope<T>(fused, batch_idx);
         extern __shared__ char wksp_buf[];
         auto& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
         auto* sink_scales = reinterpret_cast<float*>(wksp_buf + kNormOffset);
@@ -691,7 +740,7 @@ struct FusedHs64Traits : Base {
                             }
                         }
                     }
-                    if constexpr (!kRegisterOutputRope) {
+                    if constexpr (!kV32Prefill && !kRegisterOutputRope) {
                         if(tile >= 14) {
                             #pragma unroll
                             for(int i = 0; i < 32; i += 2) {

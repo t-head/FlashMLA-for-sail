@@ -1,12 +1,13 @@
 #include <hggc.h>
+#include <cmath>
 
 #include "sparse/fused_v41_hs64.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
-template<bool Norm, bool Group, bool WideOutput, bool PerTokenScale>
+template<bool Norm, bool Group, bool WideOutput, bool PerTokenScale, int HeadDim = 512>
 using FusedHs64PrefillTraits =
-    FusedHs64Traits<Norm, flashmla::dsa::hs64::Hs64PrefillTraits<512, 89, Group, false>,
+    FusedHs64Traits<Norm, flashmla::dsa::hs64::Hs64PrefillTraits<HeadDim, 89, Group, false>,
                      WideOutput, !Norm && Group && WideOutput, PerTokenScale>;
 
 template<bool Norm, bool SkipNextKPrefetch, bool PerTokenScale>
@@ -32,6 +33,20 @@ struct FusedHs64Fixed256PrefillTraits : FusedHs64PersistentPrefillTraits<false, 
     static constexpr int kFixedPrefillBlocks = 4;
 };
 
+template<int FixedBlocks, bool Swa = false>
+struct FusedV32PersistentPrefillTraits
+    : FusedHs64PrefillTraits<false, true, true, true, 576> {
+    static_assert(!Swa || FixedBlocks == 2);
+    static constexpr bool kPersistentPrefillQueries = true;
+    static constexpr bool kSkipNextKPrefetch = true;
+    static constexpr bool kCachePrefillRope = true;
+    static constexpr bool kDeferPrefillSink = true;
+    static constexpr int kQBarrierThreads = 512;
+    static constexpr int kFixedPrefillBlocks = FixedBlocks;
+    static constexpr bool kSkipEmptyOddPrefill = Swa;
+    static constexpr int kSwaQueryStride = Swa ? 39 : 0;
+};
+
 template<typename T, bool Fixed128Body = false>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel(
@@ -49,7 +64,10 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel(
         fixed.page_block_size = 1;
         fixed.q_row_stride = fixed.k_row_stride = T::kHeadDim;
         fixed.o_batch_stride = fixed.o_row_stride = 0;
-        if constexpr (T::kFixedPrefillBlocks == 4) {
+        if constexpr (T::kHeadDim == 576 && T::kFixedPrefillBlocks == 2) {
+            fixed.topk = 128;
+            if constexpr (!T::kSkipEmptyOddPrefill) fixed.topk_len_ptr = nullptr;
+        } else if constexpr (T::kFixedPrefillBlocks == 4) {
             fixed.topk = 256;
             fixed.topk_len_ptr = nullptr;
         } else if constexpr (Fixed128Body) {
@@ -79,21 +97,27 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel(
 #endif
 }
 
-template<bool Norm, bool SkipNextKPrefetch, bool PerTokenScale>
-void launch_fused_prefill_hs64_persistent(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
-    using T = FusedHs64PersistentPrefillTraits<Norm, SkipNextKPrefetch, PerTokenScale>;
+template<typename T, bool Fixed128Body = false>
+void launch_fused_prefill_hs64_resident(const typename T::FusedParams& params, hggcStream_t stream) {
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
-    auto kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<T, !Norm && !SkipNextKPrefetch>;
+    auto kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<T, Fixed128Body>;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
     const int grid_q = std::min(params.b, get_num_sm(get_current_device()));
     kernel<<<dim3(grid_q, 1, 1), T::NUM_THREADS, bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
-template<bool Norm, bool Group, bool WideOutput = false, bool Isolated256 = false, bool PerTokenScale>
+template<bool Norm, bool SkipNextKPrefetch, bool PerTokenScale>
+void launch_fused_prefill_hs64_persistent(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
+    using T = FusedHs64PersistentPrefillTraits<Norm, SkipNextKPrefetch, PerTokenScale>;
+    launch_fused_prefill_hs64_resident<T, !Norm && !SkipNextKPrefetch>(params, stream);
+}
+
+template<bool Norm, bool Group, bool WideOutput = false, bool Isolated256 = false, bool PerTokenScale,
+         int HeadDim = 512>
 void launch_fused_prefill_hs64(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
     static_assert(!Isolated256 || (!Norm && Group && WideOutput));
-    using T = FusedHs64PrefillTraits<Norm, Group, WideOutput, PerTokenScale>;
+    using T = FusedHs64PrefillTraits<Norm, Group, WideOutput, PerTokenScale, HeadDim>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = [] {
         if constexpr (Isolated256) return &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<FusedHs64Fixed256PrefillTraits<PerTokenScale>>;
@@ -281,6 +305,41 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
+static void launch_fused_prefill_hs64_v32(const FusedHs64Params<true>& params, const Params& p) {
+    using namespace flashmla::dsa::hs64;
+    const bool use_resident_grid = get_num_sm(get_current_device()) == 39;
+    const bool narrow_offsets = flashmla::dsa::sparse_decode_hs64_kv_offsets_fit_u32(params);
+
+    if (use_resident_grid && p.s_q >= 512 && p.topk == 128 && p.topk_length &&
+        std::isfinite(params.scale_softmax_log2) && MAX_INIT_VAL * params.scale_softmax_log2 < MAX_INIT_VAL_SM) {
+        using T = FusedV32PersistentPrefillTraits<2, true>;
+        if (narrow_offsets)
+            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<T, uint32_t>>(params, p.stream);
+        else
+            launch_fused_prefill_hs64_resident<T>(params, p.stream);
+        return;
+    }
+    const bool medium_q = p.topk == 640 && p.s_q > 39 && p.s_q < 512;
+    const bool long_q = p.s_q >= 512 && p.topk >= 128 && p.topk <= 1024;
+    const bool aligned_q = (reinterpret_cast<uintptr_t>(p.q) & 15) == 0 && p.stride_q_s_q % 8 == 0;
+    if (use_resident_grid && (medium_q || long_q) && !p.topk_length && narrow_offsets && aligned_q) {
+        if (p.topk == 128)
+            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<2>, uint32_t>>(
+                params, p.stream);
+        else if (p.topk == 256)
+            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<4>, uint32_t>>(
+                params, p.stream);
+        else
+            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<0>, uint32_t>>(
+                params, p.stream);
+        return;
+    }
+    if (p.s_q >= 1024)
+        launch_fused_prefill_hs64<false, true, true, false, true, 576>(params, p.stream);
+    else
+        launch_fused_prefill_hs64<false, false, true, false, true, 576>(params, p.stream);
+}
+
 template<bool EnableNorm, bool PerTokenScale>
 static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) {
     TORCH_CHECK(p.mode == FwdMode::Prefill && (p.arch == 89 || (p.arch == 80 && !EnableNorm)) && p.h_q == 64);
@@ -293,7 +352,8 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.q_orig = 1;
     params.seqlen_q = params.h_q = params.ngroups = 64;
     params.h = params.h_h_k_ratio = 1;
-    params.d = params.d_v = 512;
+    params.d = p.d_qk;
+    params.d_v = 512;
     params.scale_softmax = p.sm_scale;
     params.scale_softmax_log2 = p.sm_scale_log2;
     params.q_ptr = const_cast<void*>(p.q);
@@ -309,9 +369,9 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.page_block_size = 1;
     params.num_blocks = params.seqlen_k = p.s_kv;
     params.q_batch_stride = p.stride_q_s_q;
-    params.q_row_stride = 512;
+    params.q_row_stride = p.d_qk;
     params.k_batch_stride = p.stride_kv_s_kv;
-    params.k_row_stride = 512;
+    params.k_row_stride = p.d_qk;
     params.indices_batch_stride = p.stride_indices_s_q;
     params.rms_norm_eps = p.rms_norm_eps;
     params.token_positions = p.token_positions;
@@ -324,6 +384,11 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.stride_out_sf_token = p.stride_out_sf_token;
     params.stride_out_sf_group = p.stride_out_sf_group;
     params.stride_out_sf_word = p.stride_out_sf_word;
+    if (p.d_qk == 576) {
+        TORCH_CHECK(p.arch == 89 && !EnableNorm && PerTokenScale && p.output_format == OutputFormat::FP8);
+        if constexpr (!EnableNorm && PerTokenScale) launch_fused_prefill_hs64_v32(params, p);
+        return;
+    }
     if (p.arch == 80) {
         if (p.output_format == OutputFormat::INT8)
             launch_fused_prefill_hs64_sm80<PerTokenScale, OutputFormat::INT8>(params, p.stream);
