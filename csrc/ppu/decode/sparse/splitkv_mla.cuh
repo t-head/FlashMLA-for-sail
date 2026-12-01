@@ -603,14 +603,17 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     softmax.template softmax_rescale_o(acc_o, smem_row_scale);
 
     // Epilogue
+    // Packed V3.2 uses the cross-cut Q layout on the legacy path too. The
+    // N-warps and lanes in each quad share an LSE row, so elect one writer.
+    constexpr bool kUniqueLseWriter = kFusedSplitKV || kHeadDim == 576;
     if (NoSplit) {
         if constexpr (kFusedSplitKV) {
             Params::template store_output<Kernel_traits>(params, batch_id, h_k_idx, smem_, acc_o, softmax);
         } else {
-            flash::store<Kernel_traits, false, true, true>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
+            flash::store<Kernel_traits, false, true, true, kUniqueLseWriter>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
         }
     } else {
-        flash::store<Kernel_traits, true, true, true, kFusedSplitKV, AbsoluteSplitIndex>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
+        flash::store<Kernel_traits, true, true, true, kUniqueLseWriter, AbsoluteSplitIndex>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
     }
 }
 
