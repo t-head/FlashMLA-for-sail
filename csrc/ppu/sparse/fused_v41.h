@@ -42,6 +42,8 @@ struct Params {
     float* lse;
     int64_t stride_out_sf_token, stride_out_sf_group, stride_out_sf_word;
     hggcStream_t stream;
+    int d_qk = 512;
+    int cache_bytes = 528;
 };
 
 // Keep output-format choices constant inside kernels while the host API selects

@@ -18,6 +18,7 @@ struct Params {
     uint32_t* out_sf;
     float* lse;
     bool per_token_scale;
+    bool apply_output_rope = true;
     core_attn::OutputFormat output_format = core_attn::OutputFormat::FP8;
     int64_t stride_out_sf_token;
     int64_t stride_out_sf_group, stride_out_sf_word;
@@ -25,5 +26,6 @@ struct Params {
 };
 
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params);
+void run_fused_decode_h64_pair_combine(const Params& params);
 
 }
