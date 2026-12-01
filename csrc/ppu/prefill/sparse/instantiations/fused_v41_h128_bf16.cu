@@ -104,7 +104,8 @@ struct FusedH128PrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {
         int warpgroup_idx, int idx_in_warpgroup) {
         const int m_block_idx = blockIdx.x;
         const TileParams tile = make_tile(params, m_block_idx);
-        FusedConfig::template store_output<FusedH128PrefillTraits, false, Bf16Output>(
+        FusedConfig::template store_output<FusedH128PrefillTraits, false,
+            Bf16Output ? OutputFormat::BF16 : OutputFormat::FP8>(
             tile, output, plan, warpgroup_idx, idx_in_warpgroup);
     }
 };
@@ -265,7 +266,7 @@ struct FusedH64SingleQueryPrefillParams : FusedSmallPrefillParams<PerTokenScale>
     static constexpr int32_t* topk_length = nullptr;
 };
 
-template<bool Norm, bool H8, bool Thin, bool SplitHeads, bool Channelwise, bool Sm89Bf16Output>
+template<bool Norm, bool H8, bool Thin, bool SplitHeads, bool Channelwise, OutputFormat Format>
 struct FusedSmallPrefillTraits
     : std::conditional_t<Thin, small_prefill::H8WideM8Traits, std::conditional_t<H8, small_prefill::H8BaseTraits, small_prefill::BaseTraits>> {
     using Base = std::conditional_t<Thin, small_prefill::H8WideM8Traits, std::conditional_t<H8, small_prefill::H8BaseTraits, small_prefill::BaseTraits>>;
@@ -436,8 +437,7 @@ struct FusedSmallPrefillTraits
         using namespace cute;
         const int64_t s_q_idx = SplitHeads ? 0 : query_idx;
         const auto& p = params.fused;
-        const auto format = ACOMPUTE_VERSION == 10000 ? p.output_format
-            : Sm89Bf16Output ? OutputFormat::BF16 : OutputFormat::FP8;
+        constexpr auto format = Format;
         const bool int8_output = format == OutputFormat::INT8;
         constexpr bool kRegisterOutput = H8 && !Norm && kPerTokenScale
             && ACOMPUTE_VERSION >= 10500;
@@ -719,7 +719,7 @@ struct FusedSmallPrefillTraits
     }
 };
 
-template<bool Norm, bool Channelwise, bool Sm89Bf16Output = false>
+template<bool Norm, bool Channelwise, OutputFormat Format = OutputFormat::FP8>
 static void launch_fused_prefill_small(const Params& p) {
     const bool split_h64 = !Norm && !Channelwise && p.arch == 80 && p.h_q == 64
         && p.s_q == 1 && p.topk == 640 && p.topk_length == nullptr;
@@ -774,7 +774,7 @@ static void launch_fused_prefill_small(const Params& p) {
 
     const auto launch = [&](auto h8, auto thin, auto split_heads) {
         using T = FusedSmallPrefillTraits<Norm, decltype(h8)::value, decltype(thin)::value,
-                                          decltype(split_heads)::value, Channelwise, Sm89Bf16Output>;
+                                          decltype(split_heads)::value, Channelwise, Format>;
         constexpr size_t bytes = T::kSmallSmemBytes;
         auto kernel = &flash::flash_sparse_prefill_fwd_kernel<T, true, false, true, false,
                                                              typename T::PrefillParams>;
@@ -819,7 +819,7 @@ static void launch_fused_prefill_small(const Params& p) {
             CHECK_CUDA_KERNEL_LAUNCH();
         }
     };
-    if constexpr (!Norm && !Channelwise && !Sm89Bf16Output) {
+    if constexpr (!Norm && !Channelwise) {
         if (split_h64) {
             launch(std::true_type{}, std::true_type{}, std::true_type{});
             return;
@@ -835,10 +835,13 @@ static void launch_fused_prefill_small(const Params& p) {
 
 template<bool Norm>
 void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& p) {
-    if (p.per_token_scale)
+    if (p.output_format == OutputFormat::BF16)
+        launch_fused_prefill_small<Norm, false, OutputFormat::BF16>(p);
+    else if (p.output_format == OutputFormat::INT8) {
+        if (p.per_token_scale) launch_fused_prefill_small<Norm, true, OutputFormat::INT8>(p);
+        else launch_fused_prefill_small<Norm, false, OutputFormat::INT8>(p);
+    } else if (p.per_token_scale)
         launch_fused_prefill_small<Norm, true>(p);
-    else if (p.arch == 89 && p.output_format == OutputFormat::BF16)
-        launch_fused_prefill_small<Norm, false, true>(p);
     else
         launch_fused_prefill_small<Norm, false>(p);
 }
