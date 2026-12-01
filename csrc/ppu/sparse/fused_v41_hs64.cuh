@@ -104,6 +104,8 @@ struct FusedHs64Traits : Base {
     static constexpr bool kFusedHs64 = true;
     static constexpr bool kFusedDirectQueries = false;
     static constexpr bool kSm89Bf16Output = false;
+    static constexpr bool kFixedOutputFormat = false;
+    static constexpr OutputFormat kOutputFormat = OutputFormat::FP8;
     static constexpr bool kSkipNextKPrefetch = SkipNextKPrefetch;
     static constexpr bool kPersistentPrefillQueries = false;
     static constexpr bool kSinglePrefillPair = false;
@@ -483,9 +485,10 @@ struct FusedHs64Traits : Base {
                 && Base::kHeadDim == 512 && Base::kV41FP8 && Base::kExtraFP4
                 && !Base::kHasExtraKTile && !Base::kParkQ5Fragment));
         const auto& fused = static_cast<const FusedParams&>(params);
+        const OutputFormat selected_format = T::kFixedOutputFormat ? T::kOutputFormat : fused.output_format;
         const bool bf16_output = !kPerTokenScale && (Base::kArch == 89 && T::kFusedDirectQueries
-            ? T::kSm89Bf16Output : fused.output_format == OutputFormat::BF16);
-        const OutputFormat output_format = Base::kArch == 80 ? fused.output_format : OutputFormat::FP8;
+            ? T::kSm89Bf16Output : selected_format == OutputFormat::BF16);
+        const OutputFormat output_format = Base::kArch == 80 ? selected_format : OutputFormat::FP8;
         const bool int8_output = output_format == OutputFormat::INT8;
         Tensor rowcol = make_tensor(rO.data(),
             flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<T>(rO.layout()));
