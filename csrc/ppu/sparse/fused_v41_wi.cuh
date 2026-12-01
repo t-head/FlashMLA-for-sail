@@ -111,7 +111,8 @@ struct Config : ::DSA_Traits<cutlass::bfloat16_t, 512, Arch_> {
     static __forceinline__ __device__ void finish_q(
         const TileParams& p, TensorQ& q, int tidx, int position);
 
-    template<typename T, bool DynamicBf16 = true, bool StaticBf16 = false, typename TensorO>
+    template<typename T, bool DynamicOutput = true,
+             OutputFormat Format = OutputFormat::FP8, typename TensorO>
     static __forceinline__ __device__ void store_output(
         const TileParams& p, TensorO& accum, typename T::SharedMemoryPlan& plan,
         int warpgroup_idx, int idx_in_warpgroup);
@@ -967,7 +968,7 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
 }
 
 template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4, int Arch, bool PerTokenScale>
-template<typename T, bool DynamicBf16, bool StaticBf16, typename TensorO>
+template<typename T, bool DynamicOutput, OutputFormat Format, typename TensorO>
 __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, PerTokenScale>::store_output(
     const TileParams& p, TensorO& accum, typename T::SharedMemoryPlan& plan,
     int warpgroup_idx, int idx_in_warpgroup) {
@@ -1017,9 +1018,10 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
     }
     __syncthreads();
 
-    const bool bf16_output = !PerTokenScale && (DynamicBf16
-        ? fused.output_format == OutputFormat::BF16 : StaticBf16);
-    const OutputFormat format = Arch == 80 ? fused.output_format : OutputFormat::FP8;
+    const bool bf16_output = !PerTokenScale && (DynamicOutput
+        ? fused.output_format == OutputFormat::BF16 : Format == OutputFormat::BF16);
+    const OutputFormat format = Arch == 80
+        ? (DynamicOutput ? fused.output_format : Format) : OutputFormat::FP8;
     const bool int8_output = format == OutputFormat::INT8;
     float group_scale_inv = 0.0f;
     if constexpr(PerTokenScale) {
@@ -1204,10 +1206,26 @@ fused_norm_rope_attn_rope_cast_wi_kernel(__grid_constant__ const typename T::Ker
     fused_wi::tile_body<T>(tile, 0);
 }
 
-template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4, int Arch, bool PerTokenScale>
+template<int Heads, bool EnableNorm, bool PerTokenScale, OutputFormat Format>
+struct Sm80PrefillOutputConfig : Config<FwdMode::Prefill, Heads, EnableNorm, false, 80, PerTokenScale> {
+    using Base = Config<FwdMode::Prefill, Heads, EnableNorm, false, 80, PerTokenScale>;
+
+    template<typename T, typename TensorO>
+    static __forceinline__ __device__ void store_output(
+        const TileParams& p, TensorO& accum, typename T::SharedMemoryPlan& plan,
+        int warpgroup_idx, int idx_in_warpgroup) {
+        Base::template store_output<T, false, Format>(
+            p, accum, plan, warpgroup_idx, idx_in_warpgroup);
+    }
+};
+
+template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4, int Arch, bool PerTokenScale,
+         OutputFormat Format = OutputFormat::FP8>
 void launch(const Params& params) {
     const OutputParams<PerTokenScale> kernel_params{params};
-    using T = Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, PerTokenScale>;
+    using T = std::conditional_t<Mode == FwdMode::Prefill && Arch == 80,
+        Sm80PrefillOutputConfig<Heads, EnableNorm, PerTokenScale, Format>,
+        Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, PerTokenScale>>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryOutPut);
     if constexpr(Mode == FwdMode::Prefill && Arch == 89) {
         if(params.topk_length == nullptr) {
@@ -1242,6 +1260,17 @@ void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const Params& params) {
     if constexpr(Mode == FwdMode::Decode) TORCH_CHECK(params.extra_fp4 == ExtraFP4);
     if(params.s_q == 0) return;
     if(params.arch == 80) {
+        if constexpr (Mode == FwdMode::Prefill) {
+            if (params.output_format == OutputFormat::BF16) {
+                launch<Mode, Heads, EnableNorm, ExtraFP4, 80, false, OutputFormat::BF16>(params);
+                return;
+            }
+            if (params.output_format == OutputFormat::INT8) {
+                if (params.per_token_scale) launch<Mode, Heads, EnableNorm, ExtraFP4, 80, true, OutputFormat::INT8>(params);
+                else launch<Mode, Heads, EnableNorm, ExtraFP4, 80, false, OutputFormat::INT8>(params);
+                return;
+            }
+        }
         if (params.per_token_scale) launch<Mode, Heads, EnableNorm, ExtraFP4, 80, true>(params);
         else launch<Mode, Heads, EnableNorm, ExtraFP4, 80, false>(params);
     } else {

@@ -177,56 +177,66 @@ __forceinline__ __device__ void run_hs64_sm80_prefill(const typename T::FusedPar
 }
 #endif
 
+template<typename T, OutputFormat Format>
+struct FusedHs64Sm80OutputTraits : T {
+    static constexpr bool kFixedOutputFormat = true;
+    static constexpr OutputFormat kOutputFormat = Format;
+};
+
+template<OutputFormat Format = OutputFormat::FP8>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_kernel(
     __grid_constant__ const FusedHs64Params<false> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80PrefillTraits<false>>(params);
+    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80PrefillTraits<false>, Format>>(params);
 #endif
 }
 
+template<OutputFormat Format = OutputFormat::FP8>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel(
     __grid_constant__ const FusedHs64Params<true> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80PrefillTraits<true>>(params);
+    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80PrefillTraits<true>, Format>>(params);
 #endif
 }
 
+template<OutputFormat Format = OutputFormat::FP8>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_aligned_kernel(
     __grid_constant__ const FusedHs64Params<false> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80AlignedPrefillTraits>(params);
+    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80AlignedPrefillTraits, Format>>(params);
 #endif
 }
 
+template<OutputFormat Format = OutputFormat::FP8>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_midq_layout_kernel(
     __grid_constant__ const FusedHs64Params<false> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80MidQPrefillTraits>(params);
+    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80MidQPrefillTraits, Format>>(params);
 #endif
 }
 
-template<bool AlignedQWithSink>
+template<bool AlignedQWithSink, OutputFormat Format = OutputFormat::FP8>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel(
     __grid_constant__ const FusedHs64Params<false> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80K128PrefillTraits<AlignedQWithSink>>(params);
+    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80K128PrefillTraits<AlignedQWithSink>, Format>>(params);
 #endif
 }
 
-template<bool Channelwise>
+template<bool Channelwise, OutputFormat Format = OutputFormat::FP8>
 void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, hggcStream_t stream) {
     using T = FusedHs64Sm80PrefillTraits<Channelwise>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = [] {
         if constexpr (Channelwise)
-            return &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel;
+            return &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel<Format>;
         else
-            return &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_kernel;
+            return &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_kernel<Format>;
     }();
     if constexpr (!Channelwise) {
         const bool aligned_q_with_sink = params.attn_sink_ptr != nullptr &&
@@ -234,11 +244,11 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
             params.stride_q_s_q % 8 == 0;
         if (params.topk == 128 && params.topk_len_ptr == nullptr) {
             kernel = aligned_q_with_sink
-                ? &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel<true>
-                : &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel<false>;
+                ? &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel<true, Format>
+                : &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel<false, Format>;
         } else if (aligned_q_with_sink && params.topk_len_ptr == nullptr) {
             if (params.topk == 640 && params.seqlen_k == 4096 && params.b >= 64 && params.b <= 512) {
-                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_midq_layout_kernel;
+                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_midq_layout_kernel<Format>;
                 struct ResolvedKernel {
                     unsigned long long context_id = 0;
                     HGfunction function = nullptr;
@@ -262,7 +272,7 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
                     bytes, stream, arguments, nullptr));
                 return;
             } else {
-                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_aligned_kernel;
+                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_aligned_kernel<Format>;
             }
         }
     }
@@ -315,7 +325,11 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.stride_out_sf_group = p.stride_out_sf_group;
     params.stride_out_sf_word = p.stride_out_sf_word;
     if (p.arch == 80) {
-        launch_fused_prefill_hs64_sm80(params, p.stream);
+        if (p.output_format == OutputFormat::INT8)
+            launch_fused_prefill_hs64_sm80<PerTokenScale, OutputFormat::INT8>(params, p.stream);
+        else if (p.output_format == OutputFormat::BF16)
+            launch_fused_prefill_hs64_sm80<PerTokenScale, OutputFormat::BF16>(params, p.stream);
+        else launch_fused_prefill_hs64_sm80(params, p.stream);
         return;
     }
     if constexpr (!EnableNorm) {
