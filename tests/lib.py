@@ -44,6 +44,7 @@ class TestParam:
     decode: Optional[ExtraTestParamForDecode] = None
     fp8_kvcache_layout: Optional[quant.FP8KVCacheLayout] = None
     extra_fp8_kvcache_layout: Optional[quant.FP8KVCacheLayout] = None
+    contiguous_inputs: bool = False
 
 @dataclasses.dataclass
 class RawTestParamForDecode:
@@ -76,6 +77,7 @@ class RawTestParamForDecode:
     seed: int = -1
     fp8_kvcache_layout: Optional[quant.FP8KVCacheLayout] = None
     extra_fp8_kvcache_layout: Optional[quant.FP8KVCacheLayout] = None
+    contiguous_inputs: bool = False
 
     def to_test_param(self) -> TestParam:
         return TestParam(
@@ -92,7 +94,8 @@ class RawTestParamForDecode:
                 self.block_size, self.extra_block_size, self.have_extra_topk_length
             ),
             fp8_kvcache_layout=self.fp8_kvcache_layout,
-            extra_fp8_kvcache_layout=self.extra_fp8_kvcache_layout
+            extra_fp8_kvcache_layout=self.extra_fp8_kvcache_layout,
+            contiguous_inputs=self.contiguous_inputs,
         )
 
 @dataclasses.dataclass
@@ -327,7 +330,10 @@ def generate_testcase_for_decode(t: TestParam) -> TestcaseForDecode:
 
         block_table = kk.non_contiguousify(block_table)
         abs_indices = kk.non_contiguousify(abs_indices)
-        indices_in_kvcache = kk.non_contiguousify(indices_in_kvcache)
+        if t.contiguous_inputs:
+            indices_in_kvcache = indices_in_kvcache.contiguous()
+        else:
+            indices_in_kvcache = kk.non_contiguousify(indices_in_kvcache)
         return KVScope(t, cache_seqlens, block_table, blocked_k, abs_indices, indices_in_kvcache, topk_length)
 
     kv_scope0 = generate_one_k_scope(t.s_kv, t.decode.block_size, t.topk, t.decode.is_varlen, t.decode.have_zero_seqlen_k, t.is_all_indices_invalid, t.have_topk_length)
@@ -345,7 +351,8 @@ def generate_testcase_for_decode(t: TestParam) -> TestcaseForDecode:
 
     sm_scale = t.d_qk ** -0.55
 
-    q = kk.non_contiguousify(q)
+    if not t.contiguous_inputs:
+        q = kk.non_contiguousify(q)
     return TestcaseForDecode(t, q, attn_sink, sm_scale, kv_scope0, kv_scope1)
 
 
