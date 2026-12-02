@@ -2,7 +2,8 @@
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
-template<bool Norm, bool ExtraFP4, int MainCapacity, flashmla::dsa::hs64::Hs64Worklist Worklist, int Arch, bool FloatKV, bool PerTokenScale>
+template<bool Norm, bool ExtraFP4, int MainCapacity, flashmla::dsa::hs64::Hs64Worklist Worklist,
+         int Arch, bool FloatKV, bool PerTokenScale, bool Generic = false, bool HasExtra = true>
 struct FusedHs64PackedTraits
     : FusedHs64Traits<Norm, std::conditional_t<ExtraFP4,
         flashmla::dsa::hs64::Hs64PackedDecode<MainCapacity, Worklist, Arch, FloatKV>,
@@ -10,9 +11,14 @@ struct FusedHs64PackedTraits
         ExtraFP4 || (!Norm && MainCapacity == 128 &&
             Worklist != flashmla::dsa::hs64::Hs64Worklist::Batch), false, PerTokenScale> {
     static_assert(Arch == 89 || (!Norm && ExtraFP4 && MainCapacity == 128 && !PerTokenScale));
+    static constexpr bool kGenericPacked = Generic;
+    static constexpr bool kPackedHasExtra = HasExtra;
+    static constexpr bool kPagedFixedRows =
+        !Generic && HasExtra && Arch == 89 && !Norm && ExtraFP4 && PerTokenScale &&
+        MainCapacity == 128 && Worklist == flashmla::dsa::hs64::Hs64Worklist::Flat;
     // Flat uses 39 CTAs, so its next query always selects the other RoPE slot.
     static constexpr bool kCachePrefillRope =
-        Arch == 89 && !Norm && ExtraFP4 && MainCapacity == 128 && PerTokenScale &&
+        Arch == 89 && !Norm && ExtraFP4 && (MainCapacity == 128 || !HasExtra) && PerTokenScale &&
         Worklist == flashmla::dsa::hs64::Hs64Worklist::Flat;
     static constexpr bool kFp8LeaderPrefetch =
         !Norm && !ExtraFP4 && MainCapacity == 128 && Worklist == flashmla::dsa::hs64::Hs64Worklist::Flat;
@@ -22,11 +28,13 @@ struct FusedHs64PackedTraits
 
 namespace flashmla::dsa::hs64 {
 
-template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist, int Arch, bool FloatKV, bool PerTokenScale>
-inline constexpr int kPackedMain<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale>> = MainCapacity;
+template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist,
+         int Arch, bool FloatKV, bool PerTokenScale, bool Generic, bool HasExtra>
+inline constexpr int kPackedMain<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale, Generic, HasExtra>> = MainCapacity;
 
-template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist, int Arch, bool FloatKV, bool PerTokenScale>
-inline constexpr Hs64Worklist kWorklist<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale>> = Worklist;
+template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist,
+         int Arch, bool FloatKV, bool PerTokenScale, bool Generic, bool HasExtra>
+inline constexpr Hs64Worklist kWorklist<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale, Generic, HasExtra>> = Worklist;
 
 }
 
@@ -39,14 +47,16 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
 #if ACOMPUTE_VERSION == 10000 || ACOMPUTE_VERSION >= 10500
     if constexpr (T::kArch == (ACOMPUTE_VERSION == 10000 ? 80 : 89)) {
         if constexpr (T::kFusedPackedFp4) {
-            // The packed launcher flattens queries and fixes these capacities.
+            // Query geometry is fixed, but index storage lengths remain runtime inputs.
             typename T::FusedParams fixed = params;
             fixed.q_orig = 1;
             fixed.seqlen_q = fixed.ngroups = T::kBlockM;
             fixed.h = 1;
-            fixed.topk = flashmla::dsa::hs64::kPackedMain<T>;
-            fixed.extra_topk = 512;
-            flashmla::dsa::hs64::hs64_attention<T, true>(fixed);
+            if constexpr (!T::kGenericPacked) {
+                fixed.topk = flashmla::dsa::hs64::kPackedMain<T>;
+                fixed.extra_topk = 512;
+            }
+            flashmla::dsa::hs64::hs64_attention<T, T::kPackedHasExtra>(fixed);
         } else {
             flashmla::dsa::hs64::hs64_attention<T, true>(params);
         }
@@ -68,11 +78,23 @@ template<int Arch>
 inline constexpr int kFusedHs64PackedSmCount = Arch == 80 ? 20 : 39;
 
 template<bool Norm, bool ExtraFP4, int MainCapacity, flashmla::dsa::hs64::Hs64Worklist Worklist,
-         int Arch, bool FloatKV, bool PerTokenScale>
+         int Arch, bool FloatKV, bool PerTokenScale, bool Generic = false, bool HasExtra = true>
 static void launch_fused_hs64_packed(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
-    using T = FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale>;
+    using T = FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist,
+                                  Arch, FloatKV, PerTokenScale, Generic, HasExtra>;
     const int grid_rows = Worklist == flashmla::dsa::hs64::Hs64Worklist::Single
-        ? params.b : kFusedHs64PackedSmCount<Arch>;
+        ? params.b : (Generic ? std::min(params.b, kFusedHs64PackedSmCount<Arch>) : kFusedHs64PackedSmCount<Arch>);
+    if constexpr (Generic && Arch == 89 && !Norm && PerTokenScale) {
+        if (!flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+                params.num_blocks, params.page_block_size, 528, 8, params.k_batch_stride) ||
+            (params.extra_topk > 0 && !flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+                params.extra_num_blocks, params.extra_page_block_size,
+                ExtraFP4 ? 288 : 528, ExtraFP4 ? 4 : 8, params.extra_k_batch_stride))) {
+            using Wide = flashmla::dsa::hs64::Hs64KvOffsetTraits<T, uint64_t>;
+            launch_fused_hs64_wi<Wide>(params, grid_rows, stream);
+            return;
+        }
+    }
     launch_fused_hs64_wi<T>(params, grid_rows, stream);
 }
 
@@ -165,13 +187,26 @@ static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, i
     launch_fused_hs64_wi<T>(params, grid_rows, p.stream);
 }
 
-template<bool Norm, bool ExtraFP4, int Arch, bool FloatKV, bool PerTokenScale>
+template<bool Norm, bool ExtraFP4, int Arch, bool FloatKV, bool PerTokenScale, bool Generic = false>
 static void run_fused_hs64_packed_output(const OutputParams<PerTokenScale>& p) {
     const FusedHs64Params<PerTokenScale> params = make_fused_hs64_decode_params<ExtraFP4>(p);
     using flashmla::dsa::hs64::Hs64Worklist;
+    if constexpr (Generic && Arch == 89) {
+        if (!p.extra_kv) {
+            // Pure SWA keeps the existing packed output/RoPE pipeline while
+            // removing the extra-cache loader at compile time.
+            if (p.topk > 128)
+                launch_fused_hs64_packed<Norm, true, 256, Hs64Worklist::Flat,
+                    Arch, FloatKV, PerTokenScale, true, false>(params, p.stream);
+            else
+                launch_fused_hs64_packed<Norm, true, 128, Hs64Worklist::Flat,
+                    Arch, FloatKV, PerTokenScale, true, false>(params, p.stream);
+            return;
+        }
+    }
     if constexpr (Arch == 89) {
-        if (p.topk == 256) {
-            launch_fused_hs64_packed<Norm, ExtraFP4, 256, Hs64Worklist::Batch, Arch, FloatKV>(
+        if (p.topk == 256 || (Generic && p.topk > 128)) {
+            launch_fused_hs64_packed<Norm, ExtraFP4, 256, Hs64Worklist::Batch, Arch, FloatKV, PerTokenScale, Generic>(
                 params, p.stream);
             return;
         }
@@ -179,10 +214,10 @@ static void run_fused_hs64_packed_output(const OutputParams<PerTokenScale>& p) {
     constexpr int flat_waves = ExtraFP4 && !Norm && PerTokenScale ? 2 :
         (ExtraFP4 && (Norm || PerTokenScale) ? 6 : 8);
     if (p.s_q >= flat_waves * kFusedHs64PackedSmCount<Arch>) {
-        launch_fused_hs64_packed<Norm, ExtraFP4, 128, Hs64Worklist::Flat, Arch, FloatKV>(
+        launch_fused_hs64_packed<Norm, ExtraFP4, 128, Hs64Worklist::Flat, Arch, FloatKV, PerTokenScale, Generic>(
             params, p.stream);
     } else {
-        launch_fused_hs64_packed<Norm, ExtraFP4, 128, Hs64Worklist::Single, Arch, FloatKV>(
+        launch_fused_hs64_packed<Norm, ExtraFP4, 128, Hs64Worklist::Single, Arch, FloatKV, PerTokenScale, Generic>(
             params, p.stream);
     }
 }
@@ -213,10 +248,29 @@ void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& p) {
             return;
         }
     }
-    if (p.per_token_scale)
-        run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true>(OutputParams<true>{p});
-    else
-        run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true>(OutputParams<false>{p});
+    const bool compact = (p.topk == 128 || p.topk == 256) && p.extra_topk == 512
+        && p.stride_kv_s_kv == int64_t(p.page_block_size) * 528
+        && p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * (ExtraFP4 ? 288 : 528);
+    const bool fixed_paged_rows = !Norm && ExtraFP4 && p.per_token_scale
+        && p.s_q >= 2 * kFusedHs64PackedSmCount<89>
+        && p.topk == 128 && p.extra_topk == 512 && !p.topk_length && !p.extra_topk_length;
+    const bool use_fixed = (compact || fixed_paged_rows)
+        && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+            p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv)
+        && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+            p.extra_num_blocks, p.extra_page_block_size, ExtraFP4 ? 288 : 528,
+            ExtraFP4 ? 4 : 8, p.stride_extra_kv_block);
+    if (p.per_token_scale) {
+        if (use_fixed)
+            run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true, true>(OutputParams<true>{p});
+        else
+            run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true, true, true>(OutputParams<true>{p});
+    } else {
+        if (use_fixed)
+            run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true, false>(OutputParams<false>{p});
+        else
+            run_fused_hs64_packed_output<Norm, ExtraFP4, 89, true, false, true>(OutputParams<false>{p});
+    }
 }
 
 template void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<false, false>(const Params&);

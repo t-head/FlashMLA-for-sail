@@ -551,6 +551,26 @@ if __name__ == '__main__':
 
     # Prefill testcases
     testcases = correctness_cases_prefill + correctness_cases_decode + performance_cases_prefill + performance_cases_decode
+    if 64 in args.h_q:
+        for topk, block_size, extra_topk, extra_block_size, extra_layout in [
+            (128, 130, None, None, None),
+            (192, 193, None, None, None),
+            (128, 130, 512, 64, quant.KVCacheLayout.V41_FP4Sparse),
+            (128, 128, 512, 65, quant.KVCacheLayout.V41_FP4Sparse),
+            (128, 130, 512, 65, quant.KVCacheLayout.V41_FP4Sparse),
+            (128, 130, 512, 65, quant.KVCacheLayout.V41_FP8Sparse),
+        ]:
+            testcases.append(RawTestParamForDecode(
+                64, 64, 1, 1, 512, False, topk,
+                have_topk_length=True,
+                extra_s_k=1024 if extra_topk is not None else None,
+                extra_topk=extra_topk,
+                block_size=block_size,
+                extra_block_size=extra_block_size,
+                have_extra_topk_length=extra_topk is not None,
+                kvcache_layout=quant.KVCacheLayout.V41_FP8Sparse,
+                extra_kvcache_layout=extra_layout,
+                num_runs=0))
     testcases = [
         (t.to_test_param() if isinstance(t, RawTestParamForDecode) else t)
         for t in testcases
