@@ -207,67 +207,78 @@ int logical_sm_count() {
     return std::string(props->name).find("810E") != std::string::npos ? 20 : props->multiProcessorCount;
 }
 
+template<bool EnableNorm, bool ExtraFP4>
+bool try_launch_hs64_decode_wi(const Params& p, int sm_count) {
+    const bool m890 = p.arch == 89 && sm_count == 39;
+    const bool sm80 = p.arch == 80 && !EnableNorm && ExtraFP4
+        && !p.per_token_scale && !p.topk_length && !p.extra_topk_length;
+    if ((!m890 && !sm80) || p.s_q > 65535) return false;
+
+    const bool has_extra = p.extra_topk > 0;
+    const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
+    constexpr int extra_bytes = ExtraFP4 ? 288 : 528;
+    constexpr int extra_unit = ExtraFP4 ? 4 : 8;
+    const auto cache_supported = [](int blocks, int page_size, int unit, int64_t stride) {
+        return blocks > 0 && page_size > 0 && stride >= 0 && stride % unit == 0
+            && int64_t(blocks) * page_size <= std::numeric_limits<int32_t>::max();
+    };
+    if (p.stride_q_s_q % 8 != 0 || !aligned(p.q) || !aligned(p.kv)
+        || !cache_supported(p.num_blocks, p.page_block_size, 8, p.stride_kv_s_kv)
+        || (has_extra && (!aligned(p.extra_kv) || !cache_supported(
+            p.extra_num_blocks, p.extra_page_block_size, extra_unit, p.stride_extra_kv_block)))) return false;
+
+    const auto offsets_fit = [&](int main_unit, int extra_cache_unit) {
+        using flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported;
+        return sparse_decode_hs64_v41_cache_range_supported(
+                   p.num_blocks, p.page_block_size, 528, main_unit, p.stride_kv_s_kv)
+            && (!has_extra || sparse_decode_hs64_v41_cache_range_supported(
+                    p.extra_num_blocks, p.extra_page_block_size, extra_bytes, extra_cache_unit,
+                    p.stride_extra_kv_block));
+    };
+    const bool narrow_offsets = offsets_fit(8, extra_unit);
+
+    if (sm80) {
+        if (!narrow_offsets || p.s_q < sm_count || p.topk != 128 || p.extra_topk != 512) return false;
+        const bool contiguous = p.stride_kv_s_kv == int64_t(p.page_block_size) * 528
+            && p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * extra_bytes;
+        if (sm_count == 20 && contiguous) {
+            fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<EnableNorm, ExtraFP4>(p);
+            return true;
+        }
+        const auto pow2 = [](int size) { return (size & (size - 1)) == 0; };
+        if (!pow2(p.page_block_size) || !pow2(p.extra_page_block_size)
+            || p.stride_kv_s_kv % 16 != 0 || p.stride_extra_kv_block % 16 != 0) return false;
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(p, sm_count);
+        return true;
+    }
+
+    // A query per SM keeps Packed busy. Below that, use the extra list per
+    // query to decide whether splitting KV across more SMs is worthwhile.
+    const bool use_packed = p.topk <= 256 && p.extra_topk <= 8192
+        && (narrow_offsets || (!EnableNorm && p.per_token_scale))
+        && (p.s_q >= sm_count
+            || (p.extra_topk <= std::max<int64_t>(512, int64_t(p.s_q) * 64)
+                && (!EnableNorm || p.s_q > 1 || p.extra_topk <= 256)));
+    const bool use_direct = !EnableNorm && ExtraFP4 && p.topk == 128 && p.extra_topk == 512
+        && p.s_q >= 8 && (narrow_offsets || offsets_fit(
+            flashmla::dsa::kHs64V41Fp8RowUnitBytes, flashmla::dsa::kHs64V41Fp4RowUnitBytes));
+    const bool prefer_direct = !narrow_offsets || (p.output_format == OutputFormat::BF16 && p.s_q < sm_count);
+    if (use_direct && (prefer_direct || !use_packed)) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(p, std::min(p.s_q, sm_count));
+        return true;
+    }
+    if (!use_packed) return false;
+
+    fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<EnableNorm, ExtraFP4>(p);
+    return true;
+}
+
 template<int Heads, bool EnableNorm, bool ExtraFP4>
 void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
     Params p = raw;
     const int sm_count = logical_sm_count();
     if constexpr (Heads == 64) {
-        constexpr int extra_bytes = ExtraFP4 ? 288 : 528;
-        const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
-        const bool packed_arch = (p.arch == 89 && sm_count == 39) ||
-            (p.arch == 80 && sm_count == 20 && !EnableNorm && ExtraFP4 &&
-             !p.per_token_scale && p.topk == 128 &&
-             !p.topk_length && !p.extra_topk_length);
-        const bool small_complete_query = p.arch == 89 && !EnableNorm && ExtraFP4
-            && p.per_token_scale && p.s_q > 0 && p.s_q < sm_count && p.topk == 128
-            && !p.topk_length && !p.extra_topk_length;
-        if (packed_arch && (p.s_q >= sm_count || small_complete_query) && p.s_q <= 65535
-            && (p.topk == 128 || p.topk == 256) && p.page_block_size == p.topk
-            && p.stride_kv_s_kv == int64_t(p.page_block_size) * 528
-            && p.extra_topk == 512 && p.extra_page_block_size == 64
-            && p.stride_extra_kv_block == 64 * extra_bytes
-            && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv)
-            && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.extra_num_blocks, p.extra_page_block_size, extra_bytes,
-                ExtraFP4 ? 4 : 8, p.stride_extra_kv_block)
-            && aligned(p.q) && p.stride_q_s_q % 8 == 0 && aligned(p.kv) && aligned(p.extra_kv)) {
-            // Packed kernels clamp both length arrays before using them.
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<EnableNorm, ExtraFP4>(p);
-            return;
-        }
-    }
-    if constexpr (Heads == 64 && !EnableNorm) {
-        const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
-        const auto pow2 = [](int size) { return size > 0 && (size & (size - 1)) == 0; };
-        const bool pure_swa = p.arch == 89 && p.per_token_scale && !p.extra_kv
-            && p.extra_topk == 0 && !p.extra_topk_length;
-        const bool direct_arch = (p.arch == 89 && sm_count == 39) ||
-            (p.arch == 80 && ExtraFP4 && !p.per_token_scale
-                && !p.topk_length && !p.extra_topk_length
-                && p.stride_kv_s_kv % 16 == 0 && p.stride_extra_kv_block % 16 == 0);
-        const bool legacy_units = flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-            p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv) &&
-            (pure_swa || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.extra_num_blocks, p.extra_page_block_size, 288, 4, p.stride_extra_kv_block));
-        const bool row_units = p.arch == 89 && !legacy_units;
-        if (direct_arch && p.s_q >= sm_count && p.s_q <= 65535
-            && p.topk == 128 && (pure_swa || (ExtraFP4 && p.extra_topk == 512))
-            && pow2(p.page_block_size) && (pure_swa || pow2(p.extra_page_block_size))
-            && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.num_blocks, p.page_block_size, 528,
-                row_units ? flashmla::dsa::kHs64V41Fp8RowUnitBytes : 8, p.stride_kv_s_kv)
-            && (pure_swa || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.extra_num_blocks, p.extra_page_block_size, 288,
-                row_units ? flashmla::dsa::kHs64V41Fp4RowUnitBytes : 4, p.stride_extra_kv_block))
-            && aligned(p.q) && p.stride_q_s_q % 8 == 0 && aligned(p.kv)
-            && (pure_swa || aligned(p.extra_kv))) {
-            // Reuse native H64 attention with complete-query tasks and generic
-            // cache addressing and in-kernel length clamps. The packed layout
-            // gate above keeps priority.
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(p, sm_count);
-            return;
-        }
+        if (try_launch_hs64_decode_wi<EnableNorm, ExtraFP4>(p, sm_count)) return;
     }
     // Split the uniform H8 workload into equal KV-block intervals, without metadata.
     const int h8_parts = p.s_q == 1 ? sm_count : 2 * sm_count;

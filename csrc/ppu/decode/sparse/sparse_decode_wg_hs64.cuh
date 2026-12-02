@@ -173,6 +173,18 @@ inline constexpr bool kHs64FusedDirectQueries = [] {
 }();
 
 template<typename T>
+inline constexpr bool kHs64FlexiblePacked = [] {
+    if constexpr (Hs64HasFusedHooks<T>::value && kPackedMain<T> != 0) return T::kGenericPacked;
+    return false;
+}();
+
+template<typename T, typename = void>
+inline constexpr bool kHs64PagedFixedRows = false;
+template<typename T>
+inline constexpr bool kHs64PagedFixedRows<T, std::void_t<decltype(T::kPagedFixedRows)>> =
+    T::kPagedFixedRows;
+
+template<typename T>
 inline constexpr bool kHs64FusedPackedFp4 = [] {
     if constexpr (Hs64HasFusedHooks<T>::value) return T::kFusedPackedFp4;
     return false;
@@ -2908,6 +2920,7 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         ? (USE_EXTRA && T::kExtraFP4 ? 288 : 528) : T::kBytesPerToken;
     constexpr int kAddressUnitBytes = T::kQuantizedCache
         ? (USE_EXTRA && T::kExtraFP4 ? 4 : 8) : 16;
+    constexpr bool kFlexiblePacked = kHs64FlexiblePacked<T> || kHs64PagedFixedRows<T>;
     // Coarser units are only valid for the narrow, row-aligned non-packed path.
     constexpr bool kUseRowUnits = [] {
         if constexpr (kHs64FusedDirectQueries<T>) return T::kUseRowUnits;
@@ -2956,13 +2969,10 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     const int token_id = warp * 4 + pair + (owns_pass1 ? 32 : 0);
     const int t_idx = (token_id < tile_valid) ? pre_token_idx[0] : -1;
     bool meta_valid;
-    if constexpr (kHs64FusedPackedFp4<T>) {
-        static_assert(!T::kIsPrefill && T::kExtraFP4 &&
-                      (kPackedMain<T> == 128 || kPackedMain<T> == 256));
-        // The packed cache range check keeps both token extents below 2^31.
-        constexpr int kPageShift = USE_EXTRA ? 6 : (kPackedMain<T> == 256 ? 8 : 7);
-        const unsigned int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
-        meta_valid = static_cast<unsigned int>(t_idx) < (page_count << kPageShift);
+    if constexpr (kHs64FusedDirectQueries<T> ||
+                  (Hs64HasFusedHooks<T>::value && kPackedMain<T> != 0)) {
+        const int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
+        meta_valid = static_cast<uint32_t>(t_idx) < uint32_t(page_count) * page_block_size;
     } else if constexpr (kHs64LegacyInt8<T>) {
         meta_valid = static_cast<unsigned>(t_idx) <
                      static_cast<unsigned>(params.num_blocks) * T::kLegacyInt8PageSize;
@@ -3006,7 +3016,25 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         const AtomOffset row_atom = static_cast<AtomOffset>(
             static_cast<size_t>(t_idx) * k_stride_elems / T::kGmemElemsPerLoad);
         meta_atom = row_atom | (AtomOffset{0} - static_cast<AtomOffset>(!meta_valid));
-    } else if constexpr (kPackedMain<T> != 0) {
+    } else if constexpr (kHs64PagedFixedRows<T>) {
+        static_assert(std::is_same_v<AtomOffset, uint32_t>);
+        constexpr uint32_t kTokenUnits = kBytesPerToken / kAddressUnitBytes;
+        const uint32_t token = static_cast<uint32_t>(t_idx);
+        const uint32_t page_size = static_cast<uint32_t>(page_block_size);
+        const uint32_t stride_units = static_cast<uint32_t>(
+            k_stride_elems / (kAddressUnitBytes / sizeof(InputT)));
+        const uint32_t page_delta = stride_units - page_size * kTokenUnits;
+        uint32_t row_atom = token * kTokenUnits;
+        // A compact page needs only the linear token offset. The page correction
+        // is uniform across the warp and uses each cache's actual layout.
+        if (page_delta != 0) {
+            const uint32_t page = (page_size & (page_size - 1u)) == 0
+                ? token >> __builtin_ctz(page_size) : token / page_size;
+            row_atom += page * page_delta;
+        }
+        // Unsigned offsets allow invalid rows to be masked after address math.
+        meta_atom = row_atom | (uint32_t{0} - static_cast<uint32_t>(!meta_valid));
+    } else if constexpr (kPackedMain<T> != 0 && !kFlexiblePacked) {
         if (meta_valid)
             meta_atom = static_cast<AtomOffset>(t_idx) * (kBytesPerToken / kAddressUnitBytes);
     } else if (meta_valid) {
@@ -3017,8 +3045,8 @@ __forceinline__ __device__ void compute_K_addr_bf16(
                 static_cast<size_t>(t_idx) * k_stride_elems * sizeof(InputT)
                 / kRowUnitBytes);
         } else {
-            const bool linear_pages = !T::kQuantizedCache && (page_block_size > 0)
-                & ((static_cast<unsigned>(page_block_size)
+            const bool linear_pages = (kFlexiblePacked || !T::kQuantizedCache) && (page_block_size > 0)
+                & (kFlexiblePacked || (static_cast<unsigned>(page_block_size)
                     & (static_cast<unsigned>(page_block_size) - 1u)) == 0)
                 & (k_stride_elems == static_cast<size_t>(page_block_size)
                     * (kBytesPerToken / sizeof(InputT)));
@@ -3026,13 +3054,43 @@ __forceinline__ __device__ void compute_K_addr_bf16(
                 meta_atom = static_cast<AtomOffset>(t_idx)
                     * (kBytesPerToken / kAddressUnitBytes);
             } else {
-                int page_idx    = t_idx >> __builtin_ctz(page_block_size);
-                int off_in_page = t_idx & ((page_block_size & (-page_block_size)) - 1);
-                size_t row_elem_offset =
-                    static_cast<size_t>(page_idx) * k_stride_elems
-                    + static_cast<size_t>(off_in_page) * (kBytesPerToken / sizeof(InputT));
-                meta_atom = static_cast<AtomOffset>(
-                    row_elem_offset * sizeof(InputT) / kRowUnitBytes);
+                constexpr bool kNarrowFusedFp4Extra = [] {
+                    if constexpr (kFlexiblePacked && T::kArch == 89 && T::kExtraFP4 &&
+                                  std::is_same_v<AtomOffset, uint32_t>)
+                        return T::kPackedHasExtra;
+                    return false;
+                }();
+                if constexpr (kNarrowFusedFp4Extra) {
+                    static_assert(kRowUnitBytes == kAddressUnitBytes);
+                    constexpr uint32_t kTokenUnits = kBytesPerToken / kRowUnitBytes;
+                    const uint32_t token = static_cast<uint32_t>(t_idx);
+                    const uint32_t page_size = static_cast<uint32_t>(page_block_size);
+                    const uint32_t page = (page_size & (page_size - 1u)) == 0
+                        ? token >> __builtin_ctz(page_size) : token / page_size;
+                    const uint32_t stride_units = static_cast<uint32_t>(
+                        k_stride_elems / (kRowUnitBytes / sizeof(InputT)));
+                    // Work in the same narrow units exchanged by XOR4. Unsigned
+                    // wrap also preserves zero/overlapping page strides: modulo
+                    // 2^32, token*U + page*(stride-P*U) == page*stride + offset*U.
+                    // The host range check keeps every valid start below the
+                    // invalid sentinel; meta_valid still masks invalid indices.
+                    const uint32_t padding_units = stride_units - page_size * kTokenUnits;
+                    meta_atom = token * kTokenUnits + page * padding_units;
+                } else {
+                    int page_idx = t_idx >> __builtin_ctz(page_block_size);
+                    int off_in_page = t_idx & ((page_block_size & (-page_block_size)) - 1);
+                    if constexpr ((kHs64FusedDirectQueries<T> || kFlexiblePacked) && T::kArch == 89) {
+                        if ((page_block_size & (page_block_size - 1)) != 0) {
+                            page_idx = t_idx / page_block_size;
+                            off_in_page = t_idx - page_idx * page_block_size;
+                        }
+                    }
+                    size_t row_elem_offset =
+                        static_cast<size_t>(page_idx) * k_stride_elems
+                        + static_cast<size_t>(off_in_page) * (kBytesPerToken / sizeof(InputT));
+                    meta_atom = static_cast<AtomOffset>(
+                        row_elem_offset * sizeof(InputT) / kRowUnitBytes);
+                }
             }
         }
     }
@@ -3105,12 +3163,8 @@ __forceinline__ __device__ void compute_K_addr_bf16(
             // Four lanes hold the same sparse token, so one lane hints
             // its 32-byte scale row early.
             if (meta_valid && (lane & 3) == 0) {
-                const int page_idx = t_idx >> __builtin_ctz(page_block_size);
-                const int off_in_page = t_idx & (page_block_size - 1);
                 const size_t scale_offset =
-                    static_cast<size_t>(page_idx) *
-                        static_cast<size_t>(params.extra_k_batch_stride)
-                    + static_cast<size_t>(off_in_page) * 288 + 256;
+                    static_cast<size_t>(meta_atom) * kRowUnitBytes + 256;
                 __ppu_prefetch_nonebulk_L2(
                     reinterpret_cast<char*>(params.extra_k_ptr) + scale_offset);
             }
@@ -6019,8 +6073,12 @@ __forceinline__ __device__ void hs64_attention(
                 seqlen_k = trim_scratch[0];
             }
         }
-        if constexpr (kPackedMain<T> != 0)
-            seqlen_k = min(max(seqlen_k, 0), kPackedMain<T>);
+        if constexpr (kPackedMain<T> != 0) {
+            if constexpr (kHs64FlexiblePacked<T>)
+                seqlen_k = min(max(seqlen_k, 0), min(params.topk, kPackedMain<T>));
+            else
+                seqlen_k = min(max(seqlen_k, 0), kPackedMain<T>);
+        }
         int seqlen_kpad = max(seqlen_k, 1);
         // Always round main cache up to kBlockN*2 (128) so that:
         //   - the main/extra cache boundary is on an even block, keeping
@@ -6041,8 +6099,12 @@ __forceinline__ __device__ void hs64_attention(
                 } else {
                     extra_seqlen_k = params.extra_topk;
                 }
-                if constexpr (kPackedMain<T> != 0)
-                    extra_seqlen_k = min(max(extra_seqlen_k, 0), 512);
+                if constexpr (kPackedMain<T> != 0) {
+                    if constexpr (kHs64FlexiblePacked<T>)
+                        extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
+                    else
+                        extra_seqlen_k = min(max(extra_seqlen_k, 0), 512);
+                }
                 else if constexpr (kHs64FusedDirectQueries<T> || kV40CompleteQueries<T>)
                     extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
                 ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
@@ -6615,7 +6677,7 @@ __forceinline__ __device__ void hs64_attention(
                 LAUNCH_WG0_SUBROUTINE(T, false, false, false);
                 block_idx = 2;
             } else {
-            if constexpr (kPackedMain<T> != 0) {
+            if constexpr (kPackedMain<T> != 0 && ALLOW_EXTRA) {
                 // +2/+3 is still FP8 only for the first pair of a long main row.
                 if constexpr (kPackedMain<T> == 256) {
                     if (ori_block_max == 4 && block_idx < end_block_idx - 2) {
@@ -6739,7 +6801,7 @@ __forceinline__ __device__ void hs64_attention(
                 LAUNCH_WG1_SUBROUTINE(T, false, false, false);
                 block_idx = 2;
             } else {
-            if constexpr (kPackedMain<T> != 0) {
+            if constexpr (kPackedMain<T> != 0 && ALLOW_EXTRA) {
                 // +2/+3 is still FP8 only for the first pair of a long main row.
                 if constexpr (kPackedMain<T> == 256) {
                     if (ori_block_max == 4 && block_idx < end_block_idx - 2) {
