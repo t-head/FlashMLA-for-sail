@@ -441,6 +441,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
             smem_row_via_warp, smem_row_scale, params.sm_scale, params.attn_sink,
             params.sm_scale_div_log2, m_block, kBlockM == 16 ? params.h_q : INT_MAX);
+        if constexpr (kFusedSmallPrefill) {
+            if constexpr (Kernel_traits::kPublishFusedOutputValidity)
+                Kernel_traits::publish_fused_output_validity(softmax, smem_, tidx);
+        }
     }
     __syncthreads();
 

@@ -1,6 +1,24 @@
 #include "sparse/fused_v41_hs64.cuh"
+#include <mutex>
+#include <set>
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+
+using V40Decode = flashmla::dsa::hs64::Hs64V40CompleteDecode<flashmla::dsa::hs64::Hs64Worklist::Single>;
+
+struct FusedHs64V40SparseTraits : FusedHs64Traits<false, V40Decode, true, false, true> {
+    // Each CTA owns a contiguous range, alternating the two RoPE slots.
+    static constexpr bool kFusedDirectQueries = true;
+    static constexpr bool kUseRowUnits = false;
+    static constexpr bool kCachePrefillRope = true;
+    static constexpr bool kV40PackedStaging = true;
+};
+
+struct FusedHs64V40SparseSinkTraits : FusedHs64V40SparseTraits {
+    static constexpr bool kV40SwappedPages = true;
+    static constexpr bool kDeferPrefillSink = true;
+    static_assert(kPrefillSinkOffset + 64 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
+};
 
 template<bool Norm, bool ExtraFP4, int MainCapacity, flashmla::dsa::hs64::Hs64Worklist Worklist,
          int Arch, bool FloatKV, bool PerTokenScale, bool Generic = false, bool HasExtra = true>
@@ -24,9 +42,29 @@ struct FusedHs64PackedTraits
         !Norm && !ExtraFP4 && MainCapacity == 128 && Worklist == flashmla::dsa::hs64::Hs64Worklist::Flat;
 };
 
+struct FusedHs64V4SwaK128Traits
+    : FusedHs64Traits<false, flashmla::dsa::hs64::Hs64V40Traits, true, false, true> {
+    using kv_offset_t = uint32_t;
+    static constexpr bool kFusedDirectQueries = true;
+    static constexpr bool kUseRowUnits = false;
+    static constexpr bool kCachePrefillRope = true;
+    static constexpr bool kV40FixedMain128 = true;
+    static_assert(kPrefillRopeOffset + 128 * sizeof(float) <=
+                  offsetof(SharedMemoryPlan, smem_sP));
+};
+
 }
 
 namespace flashmla::dsa::hs64 {
+
+template<>
+inline constexpr bool kV40CompleteQueries<
+    fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64V4SwaK128Traits> = true;
+
+template<>
+inline constexpr bool kV40CompleteQueries<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64V40SparseTraits> = true;
+template<>
+inline constexpr bool kV40CompleteQueries<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64V40SparseSinkTraits> = true;
 
 template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist,
          int Arch, bool FloatKV, bool PerTokenScale, bool Generic, bool HasExtra>
@@ -57,19 +95,43 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
                 fixed.extra_topk = 512;
             }
             flashmla::dsa::hs64::hs64_attention<T, T::kPackedHasExtra>(fixed);
+        } else if constexpr (flashmla::dsa::hs64::kV40PackedStaging<T>) {
+            auto fixed = params;
+            fixed.topk = 128;
+            fixed.extra_topk = 512;
+            fixed.page_block_size = flashmla::dsa::hs64::kV40PackedPageSize<T, false>;
+            fixed.extra_page_block_size = flashmla::dsa::hs64::kV40PackedPageSize<T, true>;
+            fixed.k_batch_stride = flashmla::dsa::hs64::kV40PackedPageSize<T, false> * 585;
+            fixed.extra_k_batch_stride = flashmla::dsa::hs64::kV40PackedPageSize<T, true> * 585;
+            fixed.topk_len_ptr = fixed.extra_topk_len_ptr = nullptr;
+            if constexpr (!flashmla::dsa::hs64::kV40SwappedPages<T>)
+                fixed.attn_sink_ptr = nullptr;
+            flashmla::dsa::hs64::hs64_attention<T, true>(fixed);
         } else {
-            flashmla::dsa::hs64::hs64_attention<T, true>(params);
+            flashmla::dsa::hs64::hs64_attention<T, T::kHeadDim == 512>(params);
         }
     }
 #endif
 }
 
-template<typename T>
+template<typename T, auto Kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T>,
+         bool CacheSmemAttribute = false>
 static void launch_fused_hs64_wi(
     const typename T::FusedParams& params, int grid_rows, hggcStream_t stream) {
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
-    auto kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T>;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    auto kernel = Kernel;
+    if constexpr (CacheSmemAttribute) {
+        static std::mutex attr_mutex;
+        static std::set<int> configured_devices;
+        const int device = get_current_device();
+        std::lock_guard<std::mutex> lock(attr_mutex);
+        if (configured_devices.find(device) == configured_devices.end()) {
+            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            configured_devices.insert(device);
+        }
+    } else {
+        C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    }
     kernel<<<dim3(1, 1, grid_rows), T::NUM_THREADS, bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
@@ -149,6 +211,129 @@ static FusedHs64Params<PerTokenScale> make_fused_hs64_decode_params(const Output
     params.stride_out_sf_group = p.stride_out_sf_group;
     params.stride_out_sf_word = p.stride_out_sf_word;
     return params;
+}
+
+__global__ void __launch_bounds__(512, 1, 1)
+fused_norm_rope_attn_rope_cast_decode_hs64_v4_swa_k128_kernel(
+    __grid_constant__ const FusedHs64Params<true> params) {
+#if ACOMPUTE_VERSION >= 10500
+    auto fixed = params;
+    fixed.b = 128;
+    fixed.q_orig = fixed.h = fixed.h_h_k_ratio = 1;
+    fixed.seqlen_q = fixed.h_q = fixed.ngroups = 64;
+    fixed.d = fixed.d_v = fixed.q_row_stride = 512;
+    fixed.topk = 128;
+    fixed.page_block_size = 128;
+    fixed.k_row_stride = 584;
+    fixed.k_batch_stride = 74880;
+    fixed.extra_topk = -1;
+    fixed.extra_k_ptr = nullptr;
+    fixed.topk_len_ptr = fixed.extra_topk_len_ptr = nullptr;
+    fixed.attn_sink_ptr = nullptr;
+    fixed.output_format = OutputFormat::FP8;
+    fixed.o_row_stride = 256;
+    fixed.o_batch_stride = 64 * 256;
+    flashmla::dsa::hs64::hs64_attention<FusedHs64V4SwaK128Traits, false>(fixed);
+#endif
+}
+
+struct Hs64V32NativeSwa : flashmla::dsa::hs64::Hs64Traits<576, true, 89> {
+    using kv_offset_t = uint32_t;
+    static constexpr bool kV32NativeSwa = true;
+    static constexpr int kBytesPerToken = 656;
+};
+
+struct FusedHs64V32SwaK128Traits : FusedHs64Traits<false, Hs64V32NativeSwa, true, false, true> {
+    static constexpr bool kFusedDirectQueries = true;
+    static constexpr bool kUseRowUnits = false;
+    static constexpr bool kCachePrefillRope = true;
+    static_assert(kPrefillRopeOffset + 128 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
+};
+
+__global__ void __launch_bounds__(512, 1, 1)
+fused_norm_rope_attn_rope_cast_decode_hs64_v32_swa_k128_kernel(
+    __grid_constant__ const FusedHs64Params<true> params) {
+#if ACOMPUTE_VERSION >= 10500
+    auto fixed = params;
+    fixed.b = 128;
+    fixed.q_orig = fixed.h = fixed.h_h_k_ratio = 1;
+    fixed.seqlen_q = fixed.h_q = fixed.ngroups = 64;
+    fixed.d = fixed.q_row_stride = 576;
+    fixed.d_v = 512;
+    fixed.topk = 128;
+    fixed.page_block_size = 128;
+    fixed.k_row_stride = 656;
+    fixed.k_batch_stride = 129 * 656;
+    fixed.extra_topk = -1;
+    fixed.extra_k_ptr = nullptr;
+    fixed.topk_len_ptr = fixed.extra_topk_len_ptr = nullptr;
+    fixed.attn_sink_ptr = nullptr;
+    fixed.output_format = OutputFormat::FP8;
+    fixed.o_row_stride = 256;
+    fixed.o_batch_stride = 64 * 256;
+    flashmla::dsa::hs64::hs64_attention<FusedHs64V32SwaK128Traits, false>(fixed);
+#endif
+}
+
+void run_fused_decode_hs64_native_swa_k128(const Params& p, int grid_rows) {
+    const auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
+    if (p.cache_bytes == 656) {
+        launch_fused_hs64_wi<FusedHs64V32SwaK128Traits,
+            &fused_norm_rope_attn_rope_cast_decode_hs64_v32_swa_k128_kernel>(params, grid_rows, p.stream);
+    } else {
+        launch_fused_hs64_wi<FusedHs64V4SwaK128Traits,
+            &fused_norm_rope_attn_rope_cast_decode_hs64_v4_swa_k128_kernel, true>(params, grid_rows, p.stream);
+    }
+}
+
+struct FusedHs64V32MidTraits : FusedHs64V32SwaK128Traits {
+    static constexpr bool kV32PackedEven = true;
+    static constexpr auto kV32OddPolicy = flashmla::dsa::hs64::Hs64V32OddPolicy::CacheAll;
+};
+
+template<bool SyncEvenK8>
+struct FusedHs64V32Page64SinkTraits : FusedHs64V32SwaK128Traits {
+    static constexpr bool kV32PackedEven = true;
+    static constexpr int kV32PaddedPageShift = 6;
+    static constexpr bool kV32SyncEvenK8 = SyncEvenK8;
+    static constexpr bool kDeferPrefillSink = true;
+    static_assert(kPrefillSinkOffset + 64 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
+};
+
+template<typename T>
+static void launch_fused_decode_hs64_v32_k640(const Params& p, int grid_rows) {
+    auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
+    params.d = params.q_row_stride = p.d_qk;
+    params.k_row_stride = p.cache_bytes;
+    params.extra_topk = -1;
+    launch_fused_hs64_wi<T>(params, grid_rows, p.stream);
+}
+
+void run_fused_decode_hs64_v32_k640(const Params& p, int grid_rows) {
+    if (!p.attn_sink)
+        launch_fused_decode_hs64_v32_k640<FusedHs64V32MidTraits>(p, grid_rows);
+    else if (p.s_q == 256 || p.s_q == 512)
+        launch_fused_decode_hs64_v32_k640<FusedHs64V32Page64SinkTraits<true>>(p, grid_rows);
+    else
+        launch_fused_decode_hs64_v32_k640<FusedHs64V32Page64SinkTraits<false>>(p, grid_rows);
+}
+
+bool try_fused_decode_hs64_v40(const Params& p, int grid_rows) {
+    auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
+    params.k_row_stride = params.extra_k_row_stride = p.cache_bytes;
+    params.num_sm_parts = grid_rows;
+    if (!flashmla::dsa::sparse_decode_hs64_v40_supported(params) ||
+        !flashmla::dsa::sparse_decode_hs64_v40_kv_offsets_fit_u32(params)) {
+        return false;
+    }
+    if (p.attn_sink) {
+        using Sink = flashmla::dsa::hs64::Hs64KvOffsetTraits<FusedHs64V40SparseSinkTraits, uint32_t>;
+        launch_fused_hs64_wi<Sink>(params, grid_rows, p.stream);
+        return true;
+    }
+    using T = flashmla::dsa::hs64::Hs64KvOffsetTraits<FusedHs64V40SparseTraits, uint32_t>;
+    launch_fused_hs64_wi<T>(params, grid_rows, p.stream);
+    return true;
 }
 
 // Keep generic KV addressing (kPackedMain == 0); only query ownership differs.

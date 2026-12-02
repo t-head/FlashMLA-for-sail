@@ -47,7 +47,7 @@ struct OutputParams : Params {
     static constexpr bool per_token_scale = PerTokenScale;
 };
 
-template<int kMaxSplits, bool PerTokenScale, bool Sm89Bf16Output = false>
+template<int kMaxSplits, bool PerTokenScale, bool Sm89Bf16Output = false, bool OutputRoPE = true>
 __global__ void __launch_bounds__(kNumThreads)
 fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> params) {
     __shared__ float lse_scale[kBlockM][kMaxSplits + 1];
@@ -130,16 +130,18 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
         for (int i = 0; i < kElemsPerLane; ++i) result[i] *= factor;
     }
 
-    const int position = __ldg(params.token_positions + token);
-    const float* rope = params.cos_sin_cache + int64_t(position) * 64;
-    const bool even = (lane & 1) == 0;
-    #pragma unroll
-    for (int i = 14; i < kElemsPerLane; ++i) {
-        const float other = __shfl_xor_sync(uint32_t(-1), result[i], 1);
-        const int pair = (i - 14) * 16 + lane / 2;
-        const float2 x = even ? float2{result[i], other} : float2{other, result[i]};
-        const float2 rotated = apply_rope(x, __ldg(rope + pair), -__ldg(rope + 32 + pair));
-        result[i] = even ? rotated.x : rotated.y;
+    if constexpr (OutputRoPE) {
+        const int position = __ldg(params.token_positions + token);
+        const float* rope = params.cos_sin_cache + int64_t(position) * 64;
+        const bool even = (lane & 1) == 0;
+        #pragma unroll
+        for (int i = 14; i < kElemsPerLane; ++i) {
+            const float other = __shfl_xor_sync(uint32_t(-1), result[i], 1);
+            const int pair = (i - 14) * 16 + lane / 2;
+            const float2 x = even ? float2{result[i], other} : float2{other, result[i]};
+            const float2 rotated = apply_rope(x, __ldg(rope + pair), -__ldg(rope + 32 + pair));
+            result[i] = even ? rotated.x : rotated.y;
+        }
     }
 
     const int group = head / 8;
@@ -334,7 +336,142 @@ fused_norm_rope_attn_rope_cast_combine_block32_sm80_kernel(const Params params) 
     }
 }
 
-template<bool PerTokenScale>
+__global__ void __launch_bounds__(kNumThreads)
+fused_decode_h64_pair_combine(__grid_constant__ const Params params) {
+    constexpr int heads = 64;
+    constexpr int split_stride = heads * kHeadDimV;
+    const int token = blockIdx.x;
+    const int group = blockIdx.y;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int head = group * kBlockM + warp;
+    const int col = lane * kElemsPerLane;
+    const int lse_offset = 2 * token * heads + head;
+
+    float w0 = 0.f, w1 = 0.f;
+    if (lane == 0) {
+        const float lse0 = __ldg(params.lse_accum + lse_offset) * float(M_LOG2E);
+        const float lse1 = __ldg(params.lse_accum + lse_offset + heads) * float(M_LOG2E);
+        const float largest = max(max(-INFINITY, lse0), max(-INFINITY, lse1));
+        const float center = largest == -INFINITY ? 0.f : largest;
+        const float sum = exp2f(lse0 - center) + exp2f(lse1 - center);
+        const float lse = (sum == 0.f || sum != sum) ? INFINITY : log2f(sum) + center;
+        params.lse[token * heads + head] = lse / float(M_LOG2E);
+        w0 = exp2f(lse0 - lse);
+        w1 = exp2f(lse1 - lse);
+    }
+    const float weights[2] = {__shfl_sync(0xffffffffu, w0, 0), __shfl_sync(0xffffffffu, w1, 0)};
+
+    // Each lane owns 16 consecutive channels in each FP32 partial.
+    const float* first = params.o_accum + lse_offset * kHeadDimV + col;
+    float values[kElemsPerLane]{};
+    #pragma unroll
+    for (int split = 0; split < 2; ++split) {
+        const float weight = weights[split];
+        if (weight != 0.f) {
+            const float* src = first + split * split_stride;
+            #pragma unroll
+            for (int i = 0; i < kElemsPerLane; i += 4) {
+                const float4 x = __ldg(reinterpret_cast<const float4*>(src + i));
+                values[i + 0] = fmaf(weight, x.x, values[i + 0]);
+                values[i + 1] = fmaf(weight, x.y, values[i + 1]);
+                values[i + 2] = fmaf(weight, x.z, values[i + 2]);
+                values[i + 3] = fmaf(weight, x.w, values[i + 3]);
+            }
+        }
+    }
+    constexpr int rope_start = kHeadDimV - 64;
+    if (col >= rope_start) {
+        const int position = __ldg(params.token_positions + token);
+        const float* rope = params.cos_sin_cache + int64_t(position) * 64 + (col - rope_start) / 2;
+#if ACOMPUTE_VERSION >= 10500
+        alignas(16) float cosines[kElemsPerLane / 2];
+        alignas(16) float sines[kElemsPerLane / 2];
+        if ((reinterpret_cast<uintptr_t>(rope) & 15u) == 0) {
+            *reinterpret_cast<float4*>(cosines) = __ldg(reinterpret_cast<const float4*>(rope));
+            *reinterpret_cast<float4*>(cosines + 4) = __ldg(reinterpret_cast<const float4*>(rope + 4));
+            *reinterpret_cast<float4*>(sines) = __ldg(reinterpret_cast<const float4*>(rope + 32));
+            *reinterpret_cast<float4*>(sines + 4) = __ldg(reinterpret_cast<const float4*>(rope + 36));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < kElemsPerLane / 2; ++i) {
+                cosines[i] = __ldg(rope + i);
+                sines[i] = __ldg(rope + 32 + i);
+            }
+        }
+#endif
+        #pragma unroll
+        for (int i = 0; i < kElemsPerLane; i += 2) {
+#if ACOMPUTE_VERSION >= 10500
+            const float c = cosines[i / 2];
+            const float s = -sines[i / 2];
+#else
+            const float c = __ldg(rope + i / 2);
+            const float s = -__ldg(rope + 32 + i / 2);
+#endif
+            const auto rotated = apply_rope({values[i], values[i + 1]}, c, s);
+            values[i] = rotated.x;
+            values[i + 1] = rotated.y;
+        }
+    }
+
+    float amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < kElemsPerLane; ++i) amax = fmaxf(amax, fabsf(values[i]));
+#if ACOMPUTE_VERSION >= 10500
+    amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(amax)));
+#else
+    #pragma unroll
+    for (int step = 16; step >= 1; step /= 2)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, step));
+#endif
+    __shared__ float head_max[kBlockM];
+    if (lane == 0) head_max[warp] = amax;
+    __syncthreads();
+#if ACOMPUTE_VERSION >= 10500
+    const float warp_head_max = lane < kBlockM ? head_max[lane] : 0.f;
+    amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(warp_head_max)));
+#else
+    amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < kBlockM; ++i) amax = fmaxf(amax, head_max[i]);
+#endif
+    const float scale = output::quant_scale(fmaxf(1e-4f, amax), OutputFormat::FP8);
+    const float inv = __fdividef(1.f, scale);
+    if (threadIdx.x == 0)
+        reinterpret_cast<float*>(params.out_sf)[int64_t(token) * params.stride_out_sf_token +
+            int64_t(group) * params.stride_out_sf_group] = scale;
+
+    uint32_t words[4]{};
+#if ACOMPUTE_VERSION >= 10500
+    #pragma unroll
+    for (int i = 0; i < kElemsPerLane; i += 2) {
+        uint16_t pair;
+        asm volatile("ppu.cvt.rtte.satfinite.e4m3x2.f32 %0, %1, %2;"
+            : "=h"(pair) : "f"(values[i + 1] * inv), "f"(values[i] * inv));
+        words[i / 4] |= uint32_t(pair) << (8 * (i % 4));
+    }
+#else
+    #pragma unroll
+    for (int i = 0; i < kElemsPerLane; ++i)
+        words[i / 4] |= uint32_t(pack_output(OutputFormat::FP8, values[i] * inv)) << (8 * (i % 4));
+#endif
+    const int offset = token * split_stride + group * kBlockM * kHeadDimV
+        + (col / 32 * kBlockM + warp) * 32 + col % 32;
+    *reinterpret_cast<uint4*>(params.out_fp8 + offset) =
+        make_uint4(words[0], words[1], words[2], words[3]);
+}
+
+void run_fused_decode_h64_pair_combine(const Params& params) {
+    TORCH_CHECK(params.arch == 89 && params.per_token_scale && params.apply_output_rope &&
+                params.output_format == OutputFormat::FP8 && params.s_q == 16 &&
+                params.h_q == 64 && params.num_sm_parts == 2 * params.s_q && !params.attn_sink);
+    fused_decode_h64_pair_combine<<<dim3(params.s_q, params.h_q / kBlockM),
+        kNumThreads, 0, params.stream>>>(params);
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
+
+template<bool PerTokenScale, bool OutputRoPE = true>
 void launch_fused_combine(const Params& params) {
     if (params.s_q == 0) return;
     const OutputParams<PerTokenScale> kernel_params{params};
@@ -351,15 +488,20 @@ void launch_fused_combine(const Params& params) {
                 return;
             }
         }
-        fused_norm_rope_attn_rope_cast_combine_kernel<kMaxSplits, PerTokenScale>
+        fused_norm_rope_attn_rope_cast_combine_kernel<kMaxSplits, PerTokenScale, false, OutputRoPE>
             <<<dim3(params.s_q, (params.h_q + kBlockM - 1) / kBlockM), kNumThreads, 0, params.stream>>>(kernel_params);
     });
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params) {
-    if (params.per_token_scale) launch_fused_combine<true>(params);
-    else launch_fused_combine<false>(params);
+    if (!params.per_token_scale) {
+        launch_fused_combine<false>(params);
+    } else if (params.apply_output_rope) {
+        launch_fused_combine<true>(params);
+    } else {
+        launch_fused_combine<true, false>(params);
+    }
 }
 
 }

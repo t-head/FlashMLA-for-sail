@@ -42,6 +42,12 @@ template<typename P>
 struct is_fused_splitkv_norm<P, std::void_t<decltype(P::kEnableNorm)>>
     : std::bool_constant<is_fused_splitkv<P>::value && P::kEnableNorm> {};
 
+template<typename KT, typename = void>
+inline constexpr bool kNativeWideDequant = false;
+template<typename KT>
+inline constexpr bool kNativeWideDequant<KT, std::void_t<decltype(KT::kNativeWideDequant)>> =
+    KT::kNativeWideDequant;
+
 template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, bool CheckKvCapacity = false,
          bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv, typename Params>
 __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
@@ -486,7 +492,8 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 fp4load_gmem.template cvt_fp4_store<FloatKV && kFusedSplitKV && kBlockM == 64, FloatKV>(sK_cvt);
             }
         } else {
-            kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4, FloatKV>(
+            kvload_gmem.template cvt_fp8_store<
+                !IsExtraFP4 || RegisterFP4, FloatKV, kNativeWideDequant<Kernel_traits>>(
                 sK_cvt, sK_cvt, tKrScale);
         }
         __syncthreads();
