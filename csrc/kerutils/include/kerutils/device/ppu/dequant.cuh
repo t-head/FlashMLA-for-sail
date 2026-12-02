@@ -684,7 +684,8 @@ struct KVCacheG2SFP8 {
         cute::cp_async_fence();
     }
 
-    template <bool RegisterV41Scale, bool FloatKV, typename Tensor0, typename Tensor1, typename Tensor2>
+    template <bool RegisterV41Scale, bool FloatKV, bool NativeWideDequant = false,
+              typename Tensor0, typename Tensor1, typename Tensor2>
     __forceinline__ __device__ void
     cvt_fp8_store(Tensor0& Tsr_org, Tensor1& Tsr_bf16, Tensor2& scale) {
         auto addr_fp8 = make_smem_ptr(reinterpret_cast<ElementKVCache*>(Tsr_org.data().get()));
@@ -739,6 +740,37 @@ struct KVCacheG2SFP8 {
                         cute::copy(r2s_wide, tKrK_bf16_w(_, _, w), tKsK_bf16_w(_, _, w));
                     }
                 }
+            } else if constexpr (NativeWideDequant) {
+                static_assert(!IsV41FP8 && FloatKV);
+                static_assert((kBlockN == 32 && kNThreads == 256)
+                           || (kBlockN == 64 && kNThreads == 512));
+                static_assert(kHeadDimNope == 448 && kSmemThreadsPerRowNope == 8);
+                auto sources = s2r_wide.get_thread_slice(tidx).partition_D(sK_fp8);
+                auto destinations = r2s_wide.get_thread_slice(tidx).partition_D(sK_bf16);
+                auto raw = make_fragment_like(sources);
+                auto expanded = make_fragment_like(destinations);
+                static_assert(size<2>(raw) == 4 && size<2>(expanded) == 4);
+                const int lane_in_row = tidx % kSmemThreadsPerRowNope;
+                cute::for_each(make_seq<4>{}, [&](auto step) {
+                    constexpr int w = 3 - decltype(step)::value;
+                    // Tile 3 contains 64 FP8 columns and a separate BF16 RoPE tail.
+                    if (w != 3 || lane_in_row < 4)
+                        cute::copy(s2r_wide, sources(_, _, w), raw(_, _, w));
+                });
+                // FP8 and BF16 share each token's row bands. Complete all warp
+                // reads before expanding in place across the eight lane owners.
+                __syncwarp();
+                const uint64_t scales = static_cast<uint64_t>(scale(0));
+                cute::for_each(make_seq<4>{}, [&](auto step) {
+                    constexpr int w = 3 - decltype(step)::value;
+                    if (w != 3 || lane_in_row < 4) {
+                        fp8_e8m0 value;
+                        const int scale_idx = 2 * w + lane_in_row / 4;
+                        value.__x = static_cast<uint8_t>(scales >> (8 * scale_idx));
+                        fp8_to_bf16(raw(_, _, w), expanded(_, _, w), float(value));
+                        cute::copy(r2s_wide, expanded(_, _, w), destinations(_, _, w));
+                    }
+                });
             } else {
                 fp8_e8m0* fp8_scale = (fp8_e8m0*)(scale.data());
                 #pragma unroll
@@ -751,6 +783,30 @@ struct KVCacheG2SFP8 {
                     }
                     cute::copy(r2s_tile_copy_K_nope, tKrK_bf16(_, _, k), tKsK_bf16(_, _, k));
                 }
+            }
+        } else if constexpr (NativeWideDequant) {
+            static_assert(kHeadDim == 576 && FloatKV && kGroupNope == 128 && NUM_SCALES == 4);
+            static_assert((kBlockN == 32 && kNThreads == 256)
+                       || (kBlockN == 64 && kNThreads == 512));
+            static_assert(kSmemThreadsPerRowNope == 8);
+            // Reuse the V4.1 NOPE copy layout with V3.2's FP32 scale per 128 channels.
+            using Ref = KVCacheG2SFP8<kBlockN, kNThreads, 512, true>;
+            static_assert(std::is_same_v<SmemLayoutKNopeFP8, typename Ref::SmemLayoutKNopeFP8>);
+            static_assert(std::is_same_v<SmemLayoutKNopeBF16, typename Ref::SmemLayoutKNopeBF16>);
+            Tensor s2r = s2r_wide.get_thread_slice(tidx).partition_D(sK_fp8);
+            Tensor r2s = r2s_wide.get_thread_slice(tidx).partition_D(sK_bf16);
+            Tensor raw = make_fragment_like(s2r);
+            Tensor expanded = make_fragment_like(r2s);
+            constexpr int kTiles = size<2>(raw);
+            static_assert(kTiles == 4 && size<2>(expanded) == kTiles);
+            #pragma unroll
+            for (int tile = kTiles - 1; tile >= 0; --tile) {
+                cute::copy(s2r_wide, s2r(_, _, tile), raw(_, _, tile));
+            }
+            #pragma unroll
+            for (int tile = kTiles - 1; tile >= 0; --tile) {
+                fp8_to_bf16(raw(_, _, tile), expanded(_, _, tile), scale[tile]);
+                cute::copy(r2s_wide, expanded(_, _, tile), r2s(_, _, tile));
             }
         } else {
             #pragma unroll

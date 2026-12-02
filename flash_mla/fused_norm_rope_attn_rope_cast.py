@@ -28,9 +28,13 @@ def prefill(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
-    Fused Q Norm + Q RoPE + sparse attention + O RoPE + output cast for DeepSeek-V4.1.
-    Only supports PPU SM80 and SM89.
+    Fused Q Norm + Q RoPE + sparse attention + output cast.
+    D512 for V4/V4.1 supports SM80 and SM89.
+    D576 for V3.2 supports SM89 with 8 or 64 query heads, Q norm disabled,
+    FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
+    D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
+    D576 H64 requires positive topk divisible by 128.
 
     Args (Norm):
         enable_q_norm: bool, whether to apply Q RMSNorm
@@ -51,8 +55,8 @@ def prefill(
             all False for ±4096, and ignored for BF16.
 
     Args (Core Attn):
-        q: [s_q, h_q, d_qk], bfloat16
-        kv: [s_kv, h_kv, d_qk], bfloat16
+        q: [s_q, h_q, d_qk], bfloat16, with d_qk=512 or 576
+        kv: [s_kv, h_kv, d_qk], bfloat16, with the same d_qk as Q
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to < 0, or >= s_kv
         sm_scale: float, scaling factor for attention scores
         d_v: value dimension, must be 512
@@ -108,7 +112,7 @@ def decode(
     extra_topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """
-    Fused decoding: Q Norm + Q RoPE + paged attention + O RoPE + output cast for DeepSeek-V4.1.
+    Fused Q Norm + Q RoPE + paged attention + output cast for V3.2, V4, and V4.1.
     Only support PPU sm80 / sm89 architectures.
 
     Flatten batch and query positions into the leading s_q token dimension.
@@ -137,9 +141,11 @@ def decode(
             For num_per_channels == 0, all three scale flags are ignored. Pass False for each.
 
     Args (Core Attn):
-        q: [s_q, h_q, 512], torch.bfloat16. Produced by the Q projection using weights prepared
-            with permute_q_b_proj.
-        k_cache: [num_blocks, page_block_size, 1, 528]. Paged V4.1 KV cache with data followed by scales.
+        q: [s_q, h_q, d_qk], torch.bfloat16. Produced by the Q projection using weights prepared
+            with permute_q_b_proj. The head dimension is 576 for V3.2 and 512 for V4/V4.1.
+        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 and V4 use native FP8 rows
+            of 656 and 584 bytes respectively. Both require SM89, 8 or 64 query heads, disabled Q norm,
+            and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.
             The page size is read from this tensor's second dimension, independently of topk.
             On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
             A torch.uint8 main cache uses FP8/FP4 when extra_k_cache has dtype torch.float8_e4m3fn,
@@ -150,15 +156,16 @@ def decode(
         attn_sink: optional, [h_q], float32. Per-head attention sink bias
         topk_length: optional, [s_q], int32. Actual valid topk count of the request
         extra_k_cache: optional, [extra_num_blocks, extra_page_block_size, 1, bytes_per_token].
+            V4 uses 584-byte native FP8 rows. V4.1 supports 528-byte 8-bit or 288-byte packed 4-bit rows.
+            V3.2 uses only the main cache. Raw uint8 storage inherits the main cache's encoding.
+            Pass extra_indices_in_kvcache with an extra cache.
             The extra cache has its own page size and page stride.
-            Uses the main cache's encoding family, with 528 bytes per token for 8-bit data or 288 for packed 4-bit data.
-            Raw uint8 storage inherits the main cache's encoding. Pass extra_indices_in_kvcache with it.
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
 
     Returns:
         - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
-          Contains the attention result after output RoPE and before WV projection.
+          Contains the attention result before WV projection, with output RoPE applied for V4 and V4.1.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, or contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.
         - lse: [s_q, h_q], torch.float32.

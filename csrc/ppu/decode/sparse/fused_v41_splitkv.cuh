@@ -6,6 +6,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include <cutlass/float8.h>
 
 #include "sparse/fused_v41.h"
@@ -19,15 +20,38 @@ namespace splitkv {
 
 using namespace cute;
 
-template<int Heads, bool PagePow2, bool ThinH8 = false, bool WideThinH8 = false>
+template<int Heads, bool PagePow2, bool ThinH8 = false, bool WideThinH8 = false, int HeadDim = 512>
 using Traits = Flash_fwd_kernel_traits<
-    512, Heads == 8 ? (ThinH8 ? 8 : 16) : 64, Heads == 8 && !WideThinH8 ? 32 : 64,
+    HeadDim, Heads == 8 ? (ThinH8 ? 8 : 16) : 64, Heads == 8 && !WideThinH8 ? 32 : 64,
     Heads == 8 && !WideThinH8 ? 8 : 16,
     /*Is_Q_in_regs=*/true, /*Share_Q_K_smem=*/false,
     cutlass::bfloat16_t, 512, /*CrossCut=*/true, /*USE_MMA_M8=*/Heads == 8 && ThinH8,
     /*AtomLayoutQ=*/Heads == 8 ? 1 : 4, /*AtomLayoutP=*/Heads == 8 ? 1 : 2,
     Heads == 8 && !WideThinH8 ? 32 : 64, 2,
     /*kNWarps0=*/Heads == 8 ? (WideThinH8 ? 4 : 2) : 16, PagePow2>;
+
+struct NativeH64V4AsyncQ : Traits<64, true> {
+    static constexpr bool kNativeWideDequant = true;
+};
+
+template<typename KT>
+inline constexpr bool kNativeWideH8 = KT::kBlockM == 16 && KT::kBlockN == 64
+    && KT::kNThreads == 512;
+
+template<typename KT>
+struct NativeH8V32WideDequant : KT {
+    static constexpr bool kNativeWideDequant = true;
+};
+
+template<typename KT>
+struct NativeH8V4WideDequant : KT {
+    static constexpr bool kNativeWideDequant = true;
+};
+
+template<typename KT>
+struct NativeH64V32WideDequant : KT {
+    static constexpr bool kNativeWideDequant = true;
+};
 
 template<typename KT, bool ExtraFP4>
 constexpr size_t scratch_offset() {
@@ -77,30 +101,41 @@ __forceinline__ __device__ void load_q(
     constexpr int kQThreads = kWideThinH8 ? 256 : KT::kNThreads;
     constexpr int kParts = kQThreads / kBlockM;
     constexpr int kChunks = KT::kHeadDim / 16;
+    constexpr int kRopeStart = KT::kHeadDim - 64;
     // Only this helper returns: all 512 threads still reach the caller's Q/K barriers.
     if constexpr (kWideThinH8) { if (tidx >= kQThreads) return; }
-    static_assert(KT::kHeadDim == 512 && kChunks % kParts == 0 && (kParts & (kParts - 1)) == 0);
-    static_assert(KT::Is_Q_in_regs && !KT::Share_Q_K_smem);
+    static_assert((KT::kHeadDim == 512 || KT::kHeadDim == 576) && (kParts & (kParts - 1)) == 0);
+    static_assert(kBlockM * KT::kHeadDim * sizeof(Element) <= KT::kSmemQSize);
+    static_assert(!KT::Share_Q_K_smem);
     constexpr bool h8 = kBlockM == 16;
+    constexpr bool fixed_h64_q = std::is_same_v<KT, NativeH64V4AsyncQ>;
+    static_assert(!fixed_h64_q || (kBlockM == 64 && KT::kHeadDim == 512 &&
+        KT::Is_Q_in_regs && !P::kEnableNorm && !ExtraFP4 && P::per_token_scale));
     const int row = h8 ? (tidx % 8) + (tidx / (8 * kParts)) * 8 : tidx % kBlockM;
     const int part = h8 ? (tidx / 8) % kParts : tidx / kBlockM;
     const int head = h_k_idx * kBlockM + row;
-    const bool live = head < p.real_heads;
+    const int real_heads = fixed_h64_q ? 64 : p.real_heads;
+    const bool live = fixed_h64_q || head < real_heads;
     const Element* src = reinterpret_cast<const Element*>(p.q_ptr)
         + int64_t(token) * p.stride_q_token + head * 16;
     Element* dst = reinterpret_cast<Element*>(smem);
     float sum = 0.0f;
     #pragma unroll
-    for (int k = 0; k < kChunks / kParts; ++k) {
+    for (int k = 0; k < (kChunks + kParts - 1) / kParts; ++k) {
         const int chunk = part + k * kParts;
-        if constexpr (h8 && !P::kEnableNorm && ExtraFP4 && P::per_token_scale
+        // The 576-dim tail must not write past Q into the adjacent KV storage.
+        if constexpr (kChunks % kParts != 0) {
+            if (chunk >= kChunks) continue;
+        }
+        if constexpr ((fixed_h64_q ||
+                       (h8 && !P::kEnableNorm && (ExtraFP4 || kNativeWideH8<KT>) && P::per_token_scale))
                       && ACOMPUTE_VERSION >= 10500) {
-            if (!p.tile_scheduler_metadata_ptr && chunk < 28) {
+            if ((fixed_h64_q || !p.tile_scheduler_metadata_ptr) && chunk < kRopeStart / 16) {
                 // The existing Q commit and wait_group<1> in compute_attn
                 // retire these copies before the Q register load.
                 const Element* source = reinterpret_cast<const Element*>(p.q_ptr)
                     + int64_t(token) * p.stride_q_token + (live ? head : 0) * 16
-                    + int64_t(chunk) * (p.real_heads * 16);
+                    + int64_t(chunk) * (real_heads * 16);
                 const auto* g = reinterpret_cast<const cute::uint128_t*>(source);
                 PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
                     g[0], *reinterpret_cast<cute::uint128_t*>(
@@ -114,12 +149,12 @@ __forceinline__ __device__ void load_q(
         uint4 raw[2]{};
         if (live) {
             const uint4* g = reinterpret_cast<const uint4*>(
-                src + int64_t(chunk) * (p.real_heads * 16));
+                src + int64_t(chunk) * (real_heads * 16));
             raw[0] = __ldg(g);
             raw[1] = __ldg(g + 1);
         }
         if constexpr (!P::kEnableNorm && (h8 || ACOMPUTE_VERSION == 10000)) {
-            if (chunk < 28 || !live) {
+            if (chunk < kRopeStart / 16 || !live) {
                 *reinterpret_cast<uint4*>(dst + native_offset<kBlockM>(row, chunk * 16)) = raw[0];
                 *reinterpret_cast<uint4*>(dst + native_offset<kBlockM>(row, chunk * 16 + 8)) = raw[1];
                 continue;
@@ -133,12 +168,12 @@ __forceinline__ __device__ void load_q(
             #pragma unroll
             for (int i = 0; i < 16; ++i) sum = fmaf(x[i], x[i], sum);
         }
-        if (chunk >= 28 && live) {
+        if (chunk >= kRopeStart / 16 && live) {
             const int position = __ldg(p.token_positions + token);
             const float* rope = p.cos_sin_cache + int64_t(position) * 64;
             #pragma unroll
             for (int i = 0; i < 16; i += 2) {
-                const int pair = (chunk * 16 + i - 448) / 2;
+                const int pair = (chunk * 16 + i - kRopeStart) / 2;
                 const float2 rotated = apply_rope(float2{x[i], x[i + 1]},
                     __ldg(rope + pair), __ldg(rope + 32 + pair));
                 x[i] = rotated.x;
@@ -175,8 +210,9 @@ __forceinline__ __device__ void load_q(
             if constexpr (kParts == 16) {
                 sqr = __fadd_rn(sums[0], sums[1]);
             }
+            // Apply this FP32 factor to QK scores, not to a second BF16 Q image.
             norm[tidx] = h_k_idx * kBlockM + tidx < p.real_heads
-                ? rsqrtf(sqr / 512.0f + p.rms_norm_eps) : 1.0f;
+                ? rsqrtf(sqr / float(KT::kHeadDim) + p.rms_norm_eps) : 1.0f;
         }
         __syncthreads();
     }
@@ -525,8 +561,11 @@ __forceinline__ __device__ void store_per_token_output(
     const int group = tidx / kThreadsPerGroup;
     const int group_lane = tidx % kThreadsPerGroup;
     const int global_group = first_head / 8 + group;
-    const int position = __ldg(p.token_positions + token);
-    const float* rope = p.cos_sin_cache + int64_t(position) * 64;
+    const float* rope = nullptr;
+    if constexpr (KT::kHeadDim == 512) {
+        const int position = __ldg(p.token_positions + token);
+        rope = p.cos_sin_cache + int64_t(position) * 64;
+    }
 
     auto publish_inverse = [&](float amax) {
         if constexpr (!EnableNorm) {
@@ -538,7 +577,7 @@ __forceinline__ __device__ void store_per_token_output(
                 __syncthreads();
             }
             if constexpr (kCooperativeScale) {
-                static_assert(H8 && kWarpsPerGroup == 8);
+                static_assert(H8 && kWarpsPerGroup <= 32);
                 const int lane = tidx % 32;
                 const float partial = lane < kWarpsPerGroup
                     ? fmaxf(1e-4f, partials[group * kWarpsPerGroup + lane]) : 1e-4f;
@@ -598,14 +637,16 @@ __forceinline__ __device__ void store_per_token_output(
                 *reinterpret_cast<float4*>(values) = *reinterpret_cast<const float4*>(&sO(row, col));
                 *reinterpret_cast<float4*>(values + 4) = *reinterpret_cast<const float4*>(&sO(row, col + 4));
             }
-            if (col >= 448) {
-                #pragma unroll
-                for (int i = 0; i < 8; i += 2) {
-                    const int pair = (col - 448 + i) / 2;
-                    const float2 x = apply_rope(float2{values[i], values[i + 1]},
-                        __ldg(rope + pair), -__ldg(rope + 32 + pair));
-                    values[i] = x.x;
-                    values[i + 1] = x.y;
+            if constexpr (KT::kHeadDim == 512) {
+                if (col >= 448) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; i += 2) {
+                        const int pair = (col - 448 + i) / 2;
+                        const float2 x = apply_rope(float2{values[i], values[i + 1]},
+                            __ldg(rope + pair), -__ldg(rope + 32 + pair));
+                        values[i] = x.x;
+                        values[i + 1] = x.y;
+                    }
                 }
             }
             if constexpr (!EnableNorm) {
@@ -675,14 +716,16 @@ __forceinline__ __device__ void store_per_token_output(
             *reinterpret_cast<float4*>(values) = *reinterpret_cast<const float4*>(&sO(row, col));
             *reinterpret_cast<float4*>(values + 4) = *reinterpret_cast<const float4*>(&sO(row, col + 4));
         }
-        if (col >= 448) {
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                const int pair = (col - 448 + i) / 2;
-                const float2 x = apply_rope(float2{values[i], values[i + 1]},
-                    __ldg(rope + pair), -__ldg(rope + 32 + pair));
-                values[i] = x.x;
-                values[i + 1] = x.y;
+        if constexpr (KT::kHeadDim == 512) {
+            if (col >= 448) {
+                #pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    const int pair = (col - 448 + i) / 2;
+                    const float2 x = apply_rope(float2{values[i], values[i + 1]},
+                        __ldg(rope + pair), -__ldg(rope + 32 + pair));
+                    values[i] = x.x;
+                    values[i + 1] = x.y;
+                }
             }
         }
         if constexpr (!EnableNorm) {
@@ -746,14 +789,16 @@ __forceinline__ __device__ void store_per_token_output(
             *reinterpret_cast<float4*>(values) = *reinterpret_cast<const float4*>(&sO(row, col));
             *reinterpret_cast<float4*>(values + 4) = *reinterpret_cast<const float4*>(&sO(row, col + 4));
         }
-        if (col >= 448) {
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                const int pair = (col - 448 + i) / 2;
-                const float2 x = apply_rope(float2{values[i], values[i + 1]},
-                    __ldg(rope + pair), -__ldg(rope + 32 + pair));
-                values[i] = x.x;
-                values[i + 1] = x.y;
+        if constexpr (KT::kHeadDim == 512) {
+            if (col >= 448) {
+                #pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    const int pair = (col - 448 + i) / 2;
+                    const float2 x = apply_rope(float2{values[i], values[i + 1]},
+                        __ldg(rope + pair), -__ldg(rope + 32 + pair));
+                    values[i] = x.x;
+                    values[i + 1] = x.y;
+                }
             }
         }
         #pragma unroll
@@ -834,16 +879,18 @@ __forceinline__ __device__ void store_h8_output(const P& p, int token, int tidx,
         const float4 values4 = *reinterpret_cast<const float4*>(&sO(head, col + i));
         *reinterpret_cast<float4*>(values + i) = values4;
     }
-    if (col >= 448) {
-        const int position = __ldg(p.token_positions + token);
-        const float* rope = p.cos_sin_cache + int64_t(position) * 64;
-        #pragma unroll
-        for (int i = 0; i < kChannelsPerLane; i += 2) {
-            const int pair = (col - 448 + i) / 2;
-            const float2 rotated = apply_rope(float2{values[i], values[i + 1]},
-                __ldg(rope + pair), -__ldg(rope + 32 + pair));
-            values[i] = rotated.x;
-            values[i + 1] = rotated.y;
+    if constexpr (KT::kHeadDim == 512) {
+        if (col >= 448) {
+            const int position = __ldg(p.token_positions + token);
+            const float* rope = p.cos_sin_cache + int64_t(position) * 64;
+            #pragma unroll
+            for (int i = 0; i < kChannelsPerLane; i += 2) {
+                const int pair = (col - 448 + i) / 2;
+                const float2 rotated = apply_rope(float2{values[i], values[i + 1]},
+                    __ldg(rope + pair), -__ldg(rope + 32 + pair));
+                values[i] = rotated.x;
+                values[i + 1] = rotated.y;
+            }
         }
     }
 
@@ -934,13 +981,16 @@ __forceinline__ __device__ void store_output(
         if constexpr (kDeferredLSE) publish_lse(cute::false_type{});
         return;
     }
-    if constexpr (kBlockM == 8 || kBlockM == 16) {
+    if constexpr (!P::per_token_scale && (kBlockM == 8 || kBlockM == 16)) {
         store_h8_output<KT>(p, token, tidx, sO);
         return;
     }
 
-    const int position = __ldg(p.token_positions + token);
-    const float* rope = p.cos_sin_cache + int64_t(position) * 64;
+    const float* rope = nullptr;
+    if constexpr (KT::kHeadDim == 512) {
+        const int position = __ldg(p.token_positions + token);
+        rope = p.cos_sin_cache + int64_t(position) * 64;
+    }
     #pragma unroll 1
     for (int item = tidx; item < kBlockM * kChunks; item += KT::kNThreads) {
         const int row = item % kBlockM;
@@ -956,14 +1006,16 @@ __forceinline__ __device__ void store_output(
             #pragma unroll
             for (int i = 0; i < 32; ++i) values[i] = sO(row, chunk * 32 + i);
         }
-        if (chunk >= 14) {
-            #pragma unroll
-            for (int i = 0; i < 32; i += 2) {
-                const int pair = (chunk - 14) * 16 + i / 2;
-                const float2 rotated = apply_rope(float2{values[i], values[i + 1]},
-                    __ldg(rope + pair), -__ldg(rope + 32 + pair));
-                values[i] = rotated.x;
-                values[i + 1] = rotated.y;
+        if constexpr (KT::kHeadDim == 512) {
+            if (chunk >= 14) {
+                #pragma unroll
+                for (int i = 0; i < 32; i += 2) {
+                    const int pair = (chunk - 14) * 16 + i / 2;
+                    const float2 rotated = apply_rope(float2{values[i], values[i + 1]},
+                        __ldg(rope + pair), -__ldg(rope + 32 + pair));
+                    values[i] = rotated.x;
+                    values[i + 1] = rotated.y;
+                }
             }
         }
         const int group = head / 8;
@@ -1058,11 +1110,11 @@ struct FusedSplitKVParams : Flash_fwd_params {
 };
 
 template<typename KT, bool EnableNorm, bool ExtraFP4, bool Direct, bool TailSplit, bool FloatKV,
-         bool PerTokenScale, bool Sm89Bf16Output>
+         bool PerTokenScale, bool Sm89Bf16Output, bool IsV41>
 __global__ void __launch_bounds__(KT::kNThreads, 1, 1)
 fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
     __grid_constant__ const FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> params) {
-    if constexpr ((!Sm89Bf16Output || ACOMPUTE_VERSION >= 10500) &&
+    if constexpr (((IsV41 && !Sm89Bf16Output) || ACOMPUTE_VERSION >= 10500) &&
                   (KT::kBlockM != 8 || ACOMPUTE_VERSION == 10000)) {
         constexpr int kBlockN = KT::kBlockN;
         constexpr int kMetadataBlockN = 64;
@@ -1070,7 +1122,70 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
         const int bidh = blockIdx.y;
         const int partition_idx = blockIdx.z;
 
-        if constexpr (KT::kBlockM == 8 && TailSplit) {
+        if constexpr (!IsV41) {
+            if constexpr (Direct) {
+                static_assert(KT::kBlockM == 16 && !EnableNorm && !ExtraFP4 && !TailSplit
+                    && FloatKV && PerTokenScale && !Sm89Bf16Output);
+                constexpr bool has_extra = KT::kHeadDim == 512;
+                constexpr int main_topk = has_extra ? 128 : 640;
+                constexpr int extra_topk = has_extra ? 512 : 0;
+                static_assert(main_topk % kBlockN == 0 && extra_topk % kBlockN == 0);
+                if constexpr (splitkv::kNativeWideH8<KT>) {
+                    // The wide launch assigns exactly one complete query to each CTA.
+                    flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, false, FloatKV>(
+                        params, partition_idx, 0, 0, 0, 0, (main_topk + extra_topk) / kBlockN,
+                        true, main_topk, main_topk / kBlockN, extra_topk);
+                    __syncthreads();
+                    return;
+                }
+                const int rows = params.b / params.num_sm_parts;
+                const int remainder = params.b % params.num_sm_parts;
+                const int begin = partition_idx * rows + cute::min(partition_idx, remainder);
+                const int end = begin + rows + int(partition_idx < remainder);
+
+                auto fixed = params;
+                fixed.q_orig = fixed.h = fixed.h_h_k_ratio = 1;
+                fixed.seqlen_q = fixed.h_q = fixed.ngroups = fixed.real_heads = 8;
+                fixed.d = fixed.q_row_stride = KT::kHeadDim;
+                fixed.d_v = 512;
+                fixed.k_row_stride = has_extra ? 584 : 656;
+                fixed.extra_k_row_stride = has_extra ? 584 : 0;
+                fixed.topk = main_topk;
+                fixed.extra_topk = has_extra ? extra_topk : -1;
+                fixed.topk_len_ptr = nullptr;
+                fixed.extra_topk_len_ptr = nullptr;
+                fixed.attn_sink_ptr = nullptr;
+                #pragma unroll 1
+                for (int token = begin; token < end; ++token) {
+                    flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, false, FloatKV>(
+                        fixed, token, 0, 0, 0, 0, (main_topk + extra_topk) / kBlockN,
+                        true, main_topk, main_topk / kBlockN, extra_topk);
+                    __syncthreads();
+                }
+                return;
+            } else if (!params.tile_scheduler_metadata_ptr) {
+                for (int64_t query = partition_idx; query < params.b; query += params.num_sm_parts) {
+                    const int token = static_cast<int>(query);
+                    const int main_length = params.topk_len_ptr
+                        ? min(max(__ldg(params.topk_len_ptr + token), 0), params.topk) : params.topk;
+                    const int extra_length = params.extra_topk > 0
+                        ? (params.extra_topk_len_ptr
+                            ? min(max(__ldg(params.extra_topk_len_ptr + token), 0), params.extra_topk)
+                            : params.extra_topk) : 0;
+                    const int main_padded = params.extra_topk > 0
+                        ? cute::round_up(max(main_length, 1), kMetadataBlockN) : max(main_length, 1);
+                    const int main_blocks = cute::ceil_div(main_padded, kBlockN);
+                    const int total_blocks = cute::ceil_div(main_padded + extra_length, kBlockN);
+                    flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, false, FloatKV>(
+                        params, token, bidh, m_block, 0, 0, total_blocks, true,
+                        main_length, main_blocks, extra_length);
+                    __syncthreads();
+                }
+                return;
+            }
+        }
+
+        if constexpr (IsV41 && KT::kBlockM == 8 && TailSplit) {
             // Uniform fixed-length rows can be partitioned without a metadata kernel.
             constexpr int main_topk = 128;
             constexpr int extra_topk = 512;
@@ -1112,7 +1227,7 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
             return;
         }
 
-        if constexpr (KT::kBlockM == 16 || Direct) {
+        if constexpr (IsV41 && (KT::kBlockM == 16 || Direct)) {
             if (Direct || !params.tile_scheduler_metadata_ptr) {
                 // The direct dispatch guarantees full 128 + 512 index rows.
                 constexpr int kMainTopk = 128;
@@ -1204,7 +1319,7 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
                 ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
             const bool no_split = n_block_min == 0 && n_block_max == cute::ceil_div(total_k, kBlockN);
             const int ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
-            flash::compute_attn_fp8_sparse_splitkv<KT, true, ExtraFP4, false, false, FloatKV>(
+            flash::compute_attn_fp8_sparse_splitkv<KT, IsV41, ExtraFP4, false, false, FloatKV>(
                 params, batch_id, bidh, m_block, n_split_idx,
                 n_block_min, n_block_max, no_split, seqlen_k,
                 ori_block_max, extra_seqlen_k);
@@ -1213,21 +1328,110 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
     }
 }
 
+// Canonical native KV uses ten 64-token tiles per complete query.
+template<typename KT, int HeadDim>
+__global__ void __launch_bounds__(KT::kNThreads, 1, 1)
+fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
+    __grid_constant__ const FusedSplitKVParams<false, true, false> params) {
+    if constexpr (ACOMPUTE_VERSION >= 10500) {
+        static_assert(KT::kHeadDim == HeadDim && KT::kBlockM == 64 && KT::kBlockN == 64);
+        constexpr bool has_extra = HeadDim == 512;
+        constexpr int main_topk = has_extra ? 128 : 640;
+        constexpr int extra_topk = has_extra ? 512 : 0;
+        auto fixed = params;
+        fixed.topk = main_topk;
+        fixed.extra_topk = has_extra ? extra_topk : -1;
+        fixed.page_block_size = 128;
+        fixed.k_row_stride = has_extra ? 584 : 656;
+        fixed.k_batch_stride = has_extra ? 74880 : 129 * 656;
+        if constexpr (has_extra) {
+            fixed.extra_page_block_size = 64;
+            fixed.extra_k_row_stride = 584;
+            fixed.extra_k_batch_stride = 37440;
+        }
+        for (int64_t query = blockIdx.z; query < params.b; query += params.num_sm_parts) {
+            flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, false, true>(
+                fixed, static_cast<int>(query), 0, 0, 0, 0, 640 / KT::kBlockN,
+                true, main_topk, main_topk / KT::kBlockN, extra_topk);
+            __syncthreads();
+        }
+    }
+}
+
+// Use the same complete-query computation for the packed sink pages.
+template<typename KT, int HeadDim, int MainPage>
+__global__ void __launch_bounds__(KT::kNThreads, 1, 1)
+fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
+    __grid_constant__ const FusedSplitKVParams<false, true, false> params) {
+    if constexpr (ACOMPUTE_VERSION >= 10500) {
+        static_assert(MainPage == 64 && KT::kHeadDim == HeadDim && KT::kBlockM == 64 && KT::kBlockN == 64);
+        constexpr bool has_extra = HeadDim == 512;
+        constexpr int main_topk = has_extra ? 128 : 640;
+        constexpr int extra_topk = has_extra ? 512 : 0;
+        auto fixed = params;
+        fixed.topk = main_topk;
+        fixed.extra_topk = has_extra ? extra_topk : -1;
+        fixed.page_block_size = MainPage;
+        fixed.k_row_stride = has_extra ? 584 : 656;
+        fixed.k_batch_stride = has_extra ? 37440 : (MainPage + 1) * 656;
+        if constexpr (has_extra) {
+            fixed.extra_page_block_size = 128;
+            fixed.extra_k_row_stride = 584;
+            fixed.extra_k_batch_stride = 74880;
+        }
+        for (int64_t query = blockIdx.z; query < params.b; query += params.num_sm_parts) {
+            flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, false, true>(
+                fixed, static_cast<int>(query), 0, 0, 0, 0, 640 / KT::kBlockN,
+                true, main_topk, main_topk / KT::kBlockN, extra_topk);
+            __syncthreads();
+        }
+    }
+}
+
+template<typename KT, bool HasExtra, int PartsPerQuery>
+__global__ void __launch_bounds__(KT::kNThreads, 1, 1)
+fused_decode_h64_fixed_split(
+    __grid_constant__ const FusedSplitKVParams<false, true, false> params) {
+    if constexpr (ACOMPUTE_VERSION >= 10500) {
+        constexpr int main_topk = HasExtra ? 128 : 640;
+        constexpr int extra_topk = HasExtra ? 512 : 0;
+        constexpr int tiles = (main_topk + extra_topk) / KT::kBlockN;
+        static_assert(KT::kBlockM == 64 && KT::kBlockN == 64 && tiles % PartsPerQuery == 0);
+        constexpr int tiles_per_part = tiles / PartsPerQuery;
+        const int slot = blockIdx.z;
+        const int query = slot / PartsPerQuery;
+        const int part = slot % PartsPerQuery;
+        if (part == 0 && threadIdx.x == 0) {
+            params.num_splits_ptr[query] = slot;
+            if (query + 1 == params.b) params.num_splits_ptr[params.b] = slot + PartsPerQuery;
+        }
+        // Each CTA writes its own partial slot without reading a prefix from another CTA.
+        flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, true, true>(
+            params, query, 0, 0, slot, part * tiles_per_part, (part + 1) * tiles_per_part,
+            false, main_topk, main_topk / KT::kBlockN, extra_topk);
+    }
+}
+
 template<typename KT, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Direct = false,
-         bool TailSplit = false, bool Sm89Bf16Output = false>
+         bool TailSplit = false, bool Sm89Bf16Output = false, bool IsV41 = true>
 auto fused_decode_splitkv_kernels() {
+    static_assert(IsV41 || (!Direct && !TailSplit && !ExtraFP4));
     return std::array{
         &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
-            Sm89Bf16Output, PerTokenScale, Sm89Bf16Output>,
+            Sm89Bf16Output || !IsV41, PerTokenScale, Sm89Bf16Output, IsV41>,
         &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
-            true, PerTokenScale, Sm89Bf16Output>,
+            true, PerTokenScale, Sm89Bf16Output, IsV41>,
     };
 }
 
-template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Sm89Bf16Output = false>
+template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Sm89Bf16Output = false,
+         int HeadDim = 512, bool IsV41 = true>
 void launch_fused_decode_splitkv(
     const Params& params, const SplitKVParams& split) {
     static_assert(Heads == 8 || Heads == 64 || Heads == 128);
+    static_assert(HeadDim == 512 || HeadDim == 576);
+    static_assert(!IsV41 || HeadDim == 512);
+    static_assert(IsV41 || !ExtraFP4);
     TORCH_CHECK(params.mode == FwdMode::Decode && params.h_q == Heads
         && params.enable_q_norm == EnableNorm && params.extra_fp4 == ExtraFP4);
     TORCH_CHECK(params.wv_group_size == 8 && params.n_wv_group == Heads / 8);
@@ -1236,13 +1440,27 @@ void launch_fused_decode_splitkv(
     TORCH_CHECK(reinterpret_cast<uintptr_t>(params.out_fp8) % 16 == 0);
     if (params.s_q == 0) return;
     const bool has_extra = params.extra_kv != nullptr && params.extra_topk > 0;
+    const bool fixed_split = !IsV41 && Heads == 64 && !split.tile_scheduler_metadata && split.num_splits;
     if (has_extra) TORCH_CHECK(params.extra_page_block_size > 0);
+    if constexpr (!IsV41) {
+        static_assert((Heads == 8 || Heads == 64) && !EnableNorm && PerTokenScale && !Sm89Bf16Output);
+        TORCH_CHECK((split.tile_scheduler_metadata && split.num_splits) ||
+                    (!split.tile_scheduler_metadata && !split.num_splits && !split.lse_accum && !split.o_accum) ||
+                    (fixed_split && split.lse_accum && split.o_accum));
+        TORCH_CHECK(params.d_qk == HeadDim && params.cache_bytes == (HeadDim == 576 ? 656 : 584));
+        TORCH_CHECK(HeadDim == 512 || !has_extra, "V32 fused decode does not support extra KV");
+        if (fixed_split) {
+            TORCH_CHECK((params.s_q == 1 && split.num_sm_parts == 10) ||
+                        (params.s_q == 16 && split.num_sm_parts == 32));
+            TORCH_CHECK(HeadDim == 576 ? params.topk == 640 : (params.topk == 128 && params.extra_topk == 512));
+        }
+    }
 
     FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> p{};
     p.b = params.s_q;
     p.q_orig = 1;
     p.seqlen_q = Heads;
-    p.d = 512;
+    p.d = HeadDim;
     p.d_v = 512;
     p.h = 1;
     p.h_q = Heads;
@@ -1256,9 +1474,9 @@ void launch_fused_decode_splitkv(
     p.topk_len_ptr = const_cast<int*>(params.topk_length);
     p.attn_sink_ptr = const_cast<float*>(params.attn_sink);
     p.q_batch_stride = params.stride_q_s_q;
-    p.q_row_stride = 512;
+    p.q_row_stride = HeadDim;
     p.k_batch_stride = params.stride_kv_s_kv;
-    p.k_row_stride = 528;
+    p.k_row_stride = IsV41 ? 528 : (HeadDim == 576 ? 656 : 584);
     p.indices_batch_stride = params.stride_indices_s_q;
     p.page_block_size = params.page_block_size;
     p.num_blocks = params.num_blocks;
@@ -1268,7 +1486,7 @@ void launch_fused_decode_splitkv(
         p.extra_indices_ptr = const_cast<int*>(params.extra_indices);
         p.extra_topk_len_ptr = const_cast<int*>(params.extra_topk_length);
         p.extra_k_batch_stride = params.stride_extra_kv_block;
-        p.extra_k_row_stride = ExtraFP4 ? 288 : 528;
+        p.extra_k_row_stride = IsV41 ? (ExtraFP4 ? 288 : 528) : 584;
         p.extra_indices_batch_stride = params.stride_extra_indices_s_q;
         p.extra_num_blocks = params.extra_num_blocks;
         p.extra_page_block_size = params.extra_page_block_size;
@@ -1296,14 +1514,14 @@ void launch_fused_decode_splitkv(
     p.real_heads = Heads;
 
     IS_PAGE_POWER2(p.page_block_size, p.extra_page_block_size, [&] {
-        using KT = splitkv::Traits<Heads, kPagePow2>;
+        using KT = splitkv::Traits<Heads, kPagePow2, false, false, HeadDim>;
         constexpr size_t smem_size = splitkv::scratch_offset<KT, ExtraFP4>() + splitkv::scratch_bytes<KT>();
         static_assert(smem_size <= 256 * 1024);
         auto kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
-            false, false, Sm89Bf16Output>();
+            false, false, Sm89Bf16Output, IsV41>();
         size_t launch_smem_size = smem_size;
         int launch_threads = KT::kNThreads;
-        if constexpr (Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale && !Sm89Bf16Output) {
+        if constexpr (IsV41 && Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale && !Sm89Bf16Output) {
             if (params.arch == 80 && !split.tile_scheduler_metadata) {
                 using ThinKT = splitkv::Traits<Heads, kPagePow2, true>;
                 constexpr size_t thin_smem_size = splitkv::scratch_offset<ThinKT, ExtraFP4>()
@@ -1330,7 +1548,7 @@ void launch_fused_decode_splitkv(
                 }
             }
         }
-        if constexpr (Heads == 64 && !EnableNorm && ExtraFP4) {
+        if constexpr (IsV41 && Heads == 64 && !EnableNorm && ExtraFP4) {
             if (!split.tile_scheduler_metadata) {
                 if (split.num_splits)
                     kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
@@ -1341,6 +1559,117 @@ void launch_fused_decode_splitkv(
             }
         }
         auto kernel = kernels[params.v41_float_kv];
+        if constexpr (!IsV41 && Heads == 8 && kPagePow2) {
+            const bool fixed_sparse = params.page_block_size == 128 && (HeadDim == 576
+                ? !has_extra && params.topk == 640
+                : has_extra && params.topk == 128 && params.extra_topk == 512
+                    && params.extra_page_block_size == 64);
+            if (!split.tile_scheduler_metadata && !split.num_splits
+                && !params.attn_sink && !params.topk_length && !params.extra_topk_length
+                && fixed_sparse) {
+                if (params.arch == 89 && params.s_q == 16 && split.num_sm_parts == params.s_q) {
+                    using WideKT = splitkv::Traits<8, true, false, true, HeadDim>;
+                    static_assert(splitkv::kNativeWideH8<WideKT> && WideKT::kNWarps0 == 4);
+                    constexpr size_t wide_smem_size = splitkv::scratch_offset<WideKT, false>()
+                        + splitkv::scratch_bytes<WideKT>();
+                    static_assert(wide_smem_size <= 256 * 1024);
+                    kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<
+                        WideKT, EnableNorm, false, true, false, true, PerTokenScale, false, false>;
+                    launch_smem_size = wide_smem_size;
+                    launch_threads = WideKT::kNThreads;
+                } else {
+                    kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<
+                        KT, EnableNorm, false, true, false, true, PerTokenScale, false, false>;
+                    const bool wide_dequant_pages = HeadDim == 576
+                        ? !params.extra_kv && params.extra_topk == 0 && params.num_blocks == 2304
+                            && params.stride_kv_s_kv == 129 * 656
+                        : params.num_blocks == 256 && params.extra_num_blocks == 4096
+                            && params.stride_kv_s_kv == 74880 && params.stride_extra_kv_block == 37440
+                            && reinterpret_cast<uintptr_t>(params.extra_kv) % 16 == 0;
+                    if (params.arch == 89 && params.s_q == 64 && split.num_sm_parts == params.s_q
+                        && wide_dequant_pages && reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
+                        && at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 39) {
+                        using WideDequantKT = std::conditional_t<HeadDim == 576,
+                            splitkv::NativeH8V32WideDequant<KT>, splitkv::NativeH8V4WideDequant<KT>>;
+                        kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<
+                            WideDequantKT, EnableNorm, false, true, false, true,
+                            PerTokenScale, false, false>;
+                    }
+                }
+            }
+        } else if constexpr (!IsV41 && Heads == 64) {
+            const bool canonical_k640 = !split.tile_scheduler_metadata && !split.num_splits
+                && params.s_q >= 39 && !params.topk_length && !params.extra_topk_length
+                && params.page_block_size == 128
+                && (HeadDim == 576
+                    ? !has_extra && params.topk == 640 && params.stride_kv_s_kv == 129 * 656
+                    : has_extra && params.topk == 128 && params.extra_topk == 512
+                        && params.stride_kv_s_kv == 74880 && params.extra_page_block_size == 64
+                        && params.stride_extra_kv_block == 37440);
+            const bool canonical_sink_k640 = !split.tile_scheduler_metadata && !split.num_splits
+                && params.s_q >= 39 && params.attn_sink && !params.topk_length && !params.extra_topk_length
+                && params.page_block_size == 64
+                && (HeadDim == 576
+                    ? !has_extra && params.topk == 640 && params.stride_kv_s_kv == 65 * 656
+                    : has_extra && params.topk == 128 && params.extra_topk == 512
+                        && params.stride_kv_s_kv == 37440 && params.extra_page_block_size == 128
+                        && params.stride_extra_kv_block == 74880);
+            if (fixed_split) {
+                kernel = params.s_q == 1
+                    ? &fused_decode_h64_fixed_split<KT, HeadDim == 512, 10>
+                    : &fused_decode_h64_fixed_split<KT, HeadDim == 512, 2>;
+                if constexpr (HeadDim == 576 && kPagePow2) {
+                    if (params.arch == 89 && params.s_q == 16 && params.num_blocks == 288
+                        && params.page_block_size == 128 && params.stride_kv_s_kv == 129 * 656
+                        && !params.extra_kv && params.extra_topk == 0
+                        && !params.attn_sink && !params.topk_length && !params.extra_topk_length
+                        && reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
+                        && at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 39) {
+                        using WideDequantKT = splitkv::NativeH64V32WideDequant<KT>;
+                        kernel = &fused_decode_h64_fixed_split<WideDequantKT, false, 2>;
+                    }
+                } else if constexpr (HeadDim == 512 && kPagePow2 && PerTokenScale) {
+                    if (params.arch == 89 && params.s_q == 16 && split.num_sm_parts == 32 && has_extra
+                        && !params.attn_sink && !params.topk_length && !params.extra_topk_length
+                        && params.page_block_size == 128 && params.extra_page_block_size == 64
+                        && params.num_blocks == 32 && params.extra_num_blocks == 512
+                        && params.topk == 128 && params.extra_topk == 512
+                        && params.stride_kv_s_kv == 74880 && params.stride_extra_kv_block == 37440
+                        && params.output_format == OutputFormat::FP8 && params.stride_q_s_q % 8 == 0
+                        && reinterpret_cast<uintptr_t>(params.q) % 16 == 0
+                        && reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
+                        && reinterpret_cast<uintptr_t>(params.extra_kv) % 16 == 0
+                        && reinterpret_cast<uintptr_t>(params.out_fp8) % 16 == 0) {
+                        kernel = &fused_decode_h64_fixed_split<splitkv::NativeH64V4AsyncQ, true, 2>;
+                    }
+                }
+            } else if constexpr (kPagePow2) {
+                const auto use_wide_v32_dequant = [&] {
+                    return params.arch == 89 && split.num_sm_parts == params.s_q
+                        && !params.extra_kv && params.extra_topk == 0
+                        && params.per_token_scale && params.output_format == OutputFormat::FP8
+                        && reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
+                        && at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 39;
+                };
+                if (canonical_k640) {
+                    kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, HeadDim>;
+                    if constexpr (HeadDim == 576) {
+                        if (!params.attn_sink && use_wide_v32_dequant()) {
+                            using WideDequantKT = splitkv::NativeH64V32WideDequant<KT>;
+                            kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<WideDequantKT, HeadDim>;
+                        }
+                    }
+                } else if (canonical_sink_k640) {
+                    kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, HeadDim, 64>;
+                    if constexpr (HeadDim == 576) {
+                        if (use_wide_v32_dequant()) {
+                            using WideDequantKT = splitkv::NativeH64V32WideDequant<KT>;
+                            kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<WideDequantKT, HeadDim, 64>;
+                        }
+                    }
+                }
+            }
+        }
         if (launch_smem_size >= 48 * 1024) {
             static std::mutex attr_mutex;
             static std::set<std::tuple<const void*, int, size_t>> attr_configured;
@@ -1359,7 +1688,7 @@ void launch_fused_decode_splitkv(
         CHECK_CUDA_KERNEL_LAUNCH();
     });
 
-    if constexpr (Heads == 8 || Heads == 64) {
+    if constexpr (!IsV41 || Heads == 8 || Heads == 64) {
         if (!split.tile_scheduler_metadata && !split.num_splits) return;
     }
     combine::Params c{};
@@ -1368,6 +1697,7 @@ void launch_fused_decode_splitkv(
     c.num_sm_parts = split.num_sm_parts;
     c.arch = params.arch;
     c.per_token_scale = PerTokenScale;
+    c.apply_output_rope = HeadDim == 512;
     c.output_format = params.output_format;
     c.num_splits = split.num_splits;
     c.lse_accum = split.lse_accum;
@@ -1382,15 +1712,23 @@ void launch_fused_decode_splitkv(
     c.stride_out_sf_word = params.stride_out_sf_word;
     c.stride_out_sf_token = params.stride_out_sf_token;
     c.stream = params.stream;
-    if (!split.tile_scheduler_metadata && Heads != 8) {
-        const int leading_rows = params.s_q / split.num_sm_parts * split.num_sm_parts;
-        c.s_q -= leading_rows;
-        c.num_splits += leading_rows;
-        c.token_positions += leading_rows;
-        const int bytes_per_element = params.output_format == OutputFormat::BF16 ? 2 : 1;
-        c.out_fp8 += int64_t(leading_rows) * Heads * 512 * bytes_per_element;
-        if (c.out_sf) c.out_sf += int64_t(leading_rows) * params.stride_out_sf_token;
-        c.lse += int64_t(leading_rows) * Heads;
+    if constexpr (IsV41) {
+        if (!split.tile_scheduler_metadata && Heads != 8) {
+            const int leading_rows = params.s_q / split.num_sm_parts * split.num_sm_parts;
+            c.s_q -= leading_rows;
+            c.num_splits += leading_rows;
+            c.token_positions += leading_rows;
+            const int bytes_per_element = params.output_format == OutputFormat::BF16 ? 2 : 1;
+            c.out_fp8 += int64_t(leading_rows) * Heads * 512 * bytes_per_element;
+            if (c.out_sf) c.out_sf += int64_t(leading_rows) * params.stride_out_sf_token;
+            c.lse += int64_t(leading_rows) * Heads;
+        }
+    }
+    if constexpr (!IsV41 && Heads == 64 && HeadDim == 512) {
+        if (fixed_split && params.s_q == 16) {
+            combine::run_fused_decode_h64_pair_combine(c);
+            return;
+        }
     }
     combine::run_fused_norm_rope_attn_rope_cast_combine_kernel(c);
 }
@@ -1398,6 +1736,20 @@ void launch_fused_decode_splitkv(
 template<int Heads, bool EnableNorm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
     const Params& params, const SplitKVParams& split) {
+    if (params.cache_bytes != 528) {
+        if constexpr ((Heads == 8 || Heads == 64) && !EnableNorm && !ExtraFP4) {
+            TORCH_CHECK(params.arch == 89 && params.per_token_scale
+                        && params.output_format == OutputFormat::FP8,
+                        "Legacy fused SplitKV requires SM89 and per-token FP8 output");
+            if (params.d_qk == 576) {
+                launch_fused_decode_splitkv<Heads, false, false, true, false, 576, false>(params, split);
+            } else {
+                launch_fused_decode_splitkv<Heads, false, false, true, false, 512, false>(params, split);
+            }
+            return;
+        }
+        TORCH_CHECK(false, "Legacy fused SplitKV requires 8 or 64 heads and no Q normalization or FP4 cache");
+    }
     if (params.per_token_scale)
         launch_fused_decode_splitkv<Heads, EnableNorm, ExtraFP4, true>(params, split);
     else if (params.arch == 89 && params.output_format == OutputFormat::BF16)
