@@ -102,6 +102,7 @@ struct FusedHs64Traits : Base {
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
     using SmemLayoutO_Half64x256 = typename Base::SmemLayoutO_Half;
     static constexpr bool kFusedHs64 = true;
+    static constexpr bool kGenericPacked = false;
     static constexpr bool kFusedDirectQueries = false;
     static constexpr bool kSm89Bf16Output = false;
     static constexpr bool kFixedOutputFormat = false;
