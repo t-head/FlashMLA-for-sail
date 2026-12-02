@@ -262,7 +262,20 @@ def gen_v41_testcase() -> List[RawTestParam]:
         ]
     ]
 
-    testcases = correctness_cases + corner_cases + partial_extra_block_cases + performance_cases + performance_cases_prefill_as_decode
+    fixed_small_batches = [
+        RawTestParam(
+            b, 64, sq, 1, 256, False, topk=128, d_qk=512, enable_attn_sink=False,
+            extra_s_k=4096, extra_topk=512, block_size=128, extra_block_size=64,
+            fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+            extra_fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP4Sparse,
+            check_correctness=True, num_runs=0, contiguous_inputs=True,
+        )
+        for b, sq in [(8, 2), (64, 1)]
+    ]
+    testcases = (
+        correctness_cases + corner_cases + partial_extra_block_cases
+        + performance_cases + performance_cases_prefill_as_decode + fixed_small_batches
+    )
     for idx, raw in enumerate(testcases):
         if raw.seed == -1:
             raw.seed = idx

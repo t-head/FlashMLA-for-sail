@@ -115,6 +115,24 @@ struct Hs64V40CompleteDecode : Hs64V40Traits {};
 template<typename T> inline constexpr bool kV40CompleteQueries = false;
 template<Hs64Worklist W>
 inline constexpr bool kV40CompleteQueries<Hs64V40CompleteDecode<W>> = true;
+template<typename T, typename = void> inline constexpr bool kV40PackedStaging = false;
+template<typename T>
+inline constexpr bool kV40PackedStaging<T, std::void_t<decltype(T::kV40PackedStaging)>> = T::kV40PackedStaging;
+template<typename T, typename = void> inline constexpr bool kV40SwappedPages = false;
+template<typename T>
+inline constexpr bool kV40SwappedPages<T, std::void_t<decltype(T::kV40SwappedPages)>> = T::kV40SwappedPages;
+
+template<typename T, bool UseExtra>
+inline constexpr unsigned kV40PackedPageShift = UseExtra != kV40SwappedPages<T> ? 6 : 7;
+template<typename T, bool UseExtra>
+inline constexpr unsigned kV40PackedPageSize = 1u << kV40PackedPageShift<T, UseExtra>;
+
+template<typename T, typename = void>
+inline constexpr bool kV40FixedMain128 = false;
+
+template<typename T>
+inline constexpr bool kV40FixedMain128<T, std::void_t<decltype(T::kV40FixedMain128)>> =
+    T::kV40FixedMain128;
 
 template<typename T> inline constexpr int kPackedMain = 0;
 template<int MainCapacity, Hs64Worklist W, int Arch, bool FloatKV>
@@ -166,11 +184,59 @@ template<typename T, typename = void> inline constexpr bool kHs64LegacyInt8 = fa
 template<typename T>
 inline constexpr bool kHs64LegacyInt8<T, std::void_t<decltype(T::kLegacyInt8)>> = T::kLegacyInt8;
 
+template<typename T, typename = void> inline constexpr bool kHs64V32NativeSwa = false;
+template<typename T>
+inline constexpr bool kHs64V32NativeSwa<T, std::void_t<decltype(T::kV32NativeSwa)>> =
+    T::kV32NativeSwa;
+
+template<typename T, typename = void> inline constexpr bool kHs64V32PackedEven = false;
+template<typename T>
+inline constexpr bool kHs64V32PackedEven<T, std::void_t<decltype(T::kV32PackedEven)>> =
+    T::kV32PackedEven;
+
+template<typename T, typename = void> inline constexpr int kHs64V32PaddedPageShift = 7;
+template<typename T>
+inline constexpr int kHs64V32PaddedPageShift<T, std::void_t<decltype(T::kV32PaddedPageShift)>> =
+    T::kV32PaddedPageShift;
+
+template<typename T, typename = void> inline constexpr bool kHs64V32SyncEvenK8 = false;
+template<typename T>
+inline constexpr bool kHs64V32SyncEvenK8<T, std::void_t<decltype(T::kV32SyncEvenK8)>> =
+    T::kV32SyncEvenK8;
+
+template<typename T>
+inline constexpr bool kHs64EarlyPHandshake = T::kQuantizedCache ||
+    (kHs64V32PackedEven<T> && T::kArch == 89 && T::kHeadDim == 576 &&
+     !T::kIsPrefill && T::kUsePv2x4 && T::kUsePairedCubes &&
+     !T::kParkQ5Fragment && !T::kExtraFP4);
+
+enum class Hs64V32OddPolicy { Default, CacheAll };
+
+template<typename T, typename = void>
+inline constexpr Hs64V32OddPolicy kHs64V32OddPolicy = Hs64V32OddPolicy::Default;
+template<typename T>
+inline constexpr Hs64V32OddPolicy kHs64V32OddPolicy<T, std::void_t<decltype(T::kV32OddPolicy)>> =
+    T::kV32OddPolicy;
+
 template<typename T>
 inline constexpr bool kHs64FusedDirectQueries = [] {
     if constexpr (Hs64HasFusedHooks<T>::value) return T::kFusedDirectQueries;
     return false;
 }();
+
+template<typename T, typename = void>
+inline constexpr bool kHs64SkipEmptyOddPrefill = false;
+
+template<typename T>
+inline constexpr bool kHs64SkipEmptyOddPrefill<T, std::void_t<decltype(T::kSkipEmptyOddPrefill)>> =
+    T::kSkipEmptyOddPrefill;
+
+template<typename T, typename = void>
+inline constexpr int kHs64SwaQueryStride = 0;
+
+template<typename T>
+inline constexpr int kHs64SwaQueryStride<T, std::void_t<decltype(T::kSwaQueryStride)>> =
+    T::kSwaQueryStride;
 
 template<typename T>
 inline constexpr bool kHs64FlexiblePacked = [] {
@@ -317,8 +383,8 @@ static constexpr float MAX_INIT_VAL = -1e33f;
 // Grouped H64 D512 uses the same raw ballot layout as D576.
 template <typename T>
 inline constexpr bool kHs64RawValidGrouped =
-    kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles &&
-    T::kHeadDim == 512;
+    (kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles && T::kHeadDim == 512)
+    || kV40PackedStaging<T>;
 
 template <typename T>
 inline constexpr bool kHs64RawValidity =
@@ -2969,7 +3035,18 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     const int token_id = warp * 4 + pair + (owns_pass1 ? 32 : 0);
     const int t_idx = (token_id < tile_valid) ? pre_token_idx[0] : -1;
     bool meta_valid;
-    if constexpr (kHs64FusedDirectQueries<T> ||
+    if constexpr (kHs64V32NativeSwa<T>) {
+        static_assert(!USE_EXTRA && kBytesPerToken == 656 && kRowUnitBytes == 16);
+        meta_valid = static_cast<uint32_t>(t_idx) <
+            (static_cast<uint32_t>(params.num_blocks) << kHs64V32PaddedPageShift<T>);
+    } else if constexpr (kV40PackedStaging<T>) {
+        constexpr int kPageShift = kV40PackedPageShift<T, USE_EXTRA>;
+        const unsigned int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
+        meta_valid = static_cast<unsigned int>(t_idx) < (page_count << kPageShift);
+    } else if constexpr (kV40FixedMain128<T> && !USE_EXTRA) {
+        // A full page contains the 576-byte payloads followed by 8-byte scales.
+        meta_valid = static_cast<uint32_t>(t_idx) < (static_cast<uint32_t>(params.num_blocks) << 7);
+    } else if constexpr (kHs64FusedDirectQueries<T> ||
                   (Hs64HasFusedHooks<T>::value && kPackedMain<T> != 0)) {
         const int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
         meta_valid = static_cast<uint32_t>(t_idx) < uint32_t(page_count) * page_block_size;
@@ -3009,13 +3086,33 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     }
 
     AtomOffset meta_atom = kInvalidAtom;
-    if constexpr (T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
+    if constexpr (kHs64V32NativeSwa<T>) {
+        const auto index = static_cast<uint32_t>(t_idx);
+        // Every page has one 656-byte padding row. Offsets use 16-byte atoms.
+        const AtomOffset row_atom = (index + (index >> kHs64V32PaddedPageShift<T>)) * (656 / 16);
+        meta_atom = row_atom | (AtomOffset{0} - static_cast<AtomOffset>(!meta_valid));
+    } else if constexpr (T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
                   !T::kMultiPrefillHeadTiles) {
         // Unsigned arithmetic is safe for invalid indices; select the sentinel
         // afterward to avoid an execution-mask flush during pending K copies.
         const AtomOffset row_atom = static_cast<AtomOffset>(
             static_cast<size_t>(t_idx) * k_stride_elems / T::kGmemElemsPerLoad);
         meta_atom = row_atom | (AtomOffset{0} - static_cast<AtomOffset>(!meta_valid));
+    } else if constexpr (kV40PackedStaging<T>) {
+        constexpr unsigned kPageSize = kV40PackedPageSize<T, USE_EXTRA>;
+        constexpr unsigned kPageStrideAtoms = kPageSize * 585 / 8;
+        static_assert(kBytesPerToken == 576 && kRowUnitBytes == 8 && sizeof(AtomOffset) == 4);
+        if (meta_valid) {
+            const unsigned index = static_cast<unsigned>(t_idx);
+            meta_atom = index / kPageSize * kPageStrideAtoms
+                + (index % kPageSize) * (kBytesPerToken / 8);
+        }
+    } else if constexpr (kV40FixedMain128<T> && !USE_EXTRA) {
+        static_assert(kBytesPerToken == 576 && kAddressUnitBytes == 8 &&
+                      kRowUnitBytes == 8 && sizeof(AtomOffset) == 4);
+        const uint32_t token = static_cast<uint32_t>(t_idx);
+        const uint32_t offset = (token >> 7) * (74880 / 8) + (token & 127u) * (576 / 8);
+        meta_atom = meta_valid ? offset : kInvalidAtom;
     } else if constexpr (kHs64PagedFixedRows<T>) {
         static_assert(std::is_same_v<AtomOffset, uint32_t>);
         constexpr uint32_t kTokenUnits = kBytesPerToken / kAddressUnitBytes;
@@ -3095,10 +3192,14 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         }
     }
 
-    AtomOffset peer_atom = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom), 4);
-    if constexpr (sizeof(AtomOffset) > sizeof(uint32_t)) {
-        const uint32_t high = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom >> 32), 4);
-        peer_atom |= static_cast<uint64_t>(high) << 32;
+    // The packed D576 reader consumes only its owning pass in each lane.
+    AtomOffset peer_atom = meta_atom;
+    if constexpr (!kHs64V32NativeSwa<T>) {
+        peer_atom = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom), 4);
+        if constexpr (sizeof(AtomOffset) > sizeof(uint32_t)) {
+            const uint32_t high = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom >> 32), 4);
+            peer_atom |= static_cast<uint64_t>(high) << 32;
+        }
     }
     const AtomOffset atom0 = owns_pass1 ? peer_atom : meta_atom;
     const AtomOffset atom1 = owns_pass1 ? meta_atom : peer_atom;
@@ -3171,7 +3272,19 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         }
     }
 
-    if constexpr (PREFETCH_K && !T::kIsPrefill && !T::kQuantizedCache && !kHs64LegacyInt8<T>) {
+    if constexpr (PREFETCH_K && kHs64V32PackedEven<T>) {
+        static_assert(!USE_EXTRA && kBytesPerToken == 656 && kRowUnitBytes == 16);
+        const unsigned owner = lane & 3;
+        if (meta_valid && owner < 3) {
+            char* row = reinterpret_cast<char*>(k_base_ptr)
+                + static_cast<size_t>(meta_atom) * 16 + owner * 128;
+            __ppu_prefetch_nonebulk_L2(row);
+            __ppu_prefetch_nonebulk_L2(row + 384);
+        }
+    }
+
+    if constexpr (PREFETCH_K && !T::kIsPrefill && !T::kQuantizedCache &&
+                  !kHs64V32NativeSwa<T> && !kHs64LegacyInt8<T>) {
         // The optional prefetch hint accepts a narrow byte offset.
         constexpr unsigned kAtomLimit = 0x0fffffffu
             - T::kNumKTiles * T::kGmemThrPerTok;
@@ -3673,6 +3786,12 @@ inline constexpr bool kV40High45RegPrefetch = T::kV40FP8 &&
 struct Hs64V40High45Packet { uint4 tile4, tile5; };
 struct Hs64EmptyV40High45Packet {};
 
+__forceinline__ __device__ const uint8_t* hs64_v40_main128_scales(const uint8_t* base, int index) {
+    const uint32_t token = static_cast<uint32_t>(index);
+    const uint32_t offset = (token >> 7) * (74880 / 8) + (128 * 576 / 8) + (token & 127u);
+    return base + static_cast<size_t>(offset) * 8;
+}
+
 template<typename T>
 __forceinline__ __device__ Hs64V40High45Packet hs64_read_v40_high45(
     int tidx, typename T::InputT* (&ptr)[T::kGmemPasses],
@@ -4008,25 +4127,78 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
     __pipeline_commit();
 }
 
-// D512 FP8 even staging; raw Q4 is register-cached before CTA bar1.
+template<typename T>
+__forceinline__ __device__ const uint8_t* hs64_v40_fixed_scale_ptr(
+    const Flash_fwd_mla_params &params, bool use_extra, unsigned index) {
+    constexpr unsigned main_page = kV40PackedPageSize<T, false>;
+    constexpr unsigned extra_page = kV40PackedPageSize<T, true>;
+    const unsigned page_size = use_extra ? extra_page : main_page;
+    const unsigned page = index >> (use_extra ? kV40PackedPageShift<T, true> : kV40PackedPageShift<T, false>);
+    const unsigned scale_atom = page * (use_extra ? extra_page * 585 / 8 : main_page * 585 / 8)
+        + page_size * (576 / 8) + (index & (page_size - 1u));
+    const auto *cache = reinterpret_cast<const uint8_t*>(use_extra ? params.extra_k_ptr : params.k_ptr);
+    return cache + size_t(scale_atom) * 8;
+}
+
+template<typename T, typename TensorQ>
+__forceinline__ __device__ uint8_t* hs64_even_fp8_scales(TensorQ &sQ) {
+    if constexpr (kHs64V32PackedEven<T>) {
+        using Plan = typename T::SharedMemoryPlan;
+        constexpr size_t bytes = T::kBlockN * 4 * sizeof(float);
+        constexpr size_t offset = offsetof(Plan, smem_sP) - bytes;
+        static_assert(kHs64V32NativeSwa<T> && T::kFusedDirectQueries && T::kHasExtraKTile);
+        static_assert(sizeof(Plan) == 253952 && bytes == 1024 && offset % 16 == 0);
+        static_assert(offsetof(Plan, smem_sQ) == 0);
+        static_assert(T::kPrefillSinkOffset + 64 * sizeof(float) <= offset);
+        static_assert(offsetof(Plan, smem_valid_indices) >= offset + bytes);
+        static_assert(offsetof(Plan, barrier_Q) >= offset + bytes);
+        return reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(sQ.data())) + offset;
+    } else {
+        auto scales = local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data();
+        return reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scales));
+    }
+}
+
+template<int DstTile>
+__forceinline__ __device__ void hs64_finish_v32_fp8_tile(
+    uint32_t base, int tidx, const uint4 &packed, float scale, bool valid);
+
+template<typename Tensor>
+__forceinline__ __device__ void hs64_finish_v32_even_tiles(
+    Tensor &dst, int tidx, const uint4 (&packed)[4], uint64_t scales, bool valid) {
+    const uint32_t base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(dst.data()));
+    const float2 pair = {__uint_as_float(static_cast<uint32_t>(scales)),
+                         __uint_as_float(static_cast<uint32_t>(scales >> 32))};
+    for_each(make_int_sequence<4>{}, [&](auto i) {
+        constexpr int Tile = decltype(i)::value;
+        hs64_finish_v32_fp8_tile<Tile>(base, tidx, packed[Tile],
+            Tile < 2 ? pair.x : pair.y, valid);
+    });
+}
+
+// FP8 even staging uses the high bank retired by CTA bar1.
 template<typename T>
 __forceinline__ __device__ void hs64_stage_v41_fp8_even(
     const Flash_fwd_mla_params &params, uint8_t *stage, uint8_t *scale_stage,
     int tidx, bool use_extra,
     typename T::InputT* (&token_ptr)[T::kGmemPasses],
     bool (&valid)[T::kGmemPasses], int *pre_token_idx) {
-    static_assert(T::kV41FP8 && !T::kHasExtraKTile && T::kArch == 89 &&
-                  T::kCacheFirstHighQTile && T::kCachedFirstHighQTile == 4);
+    static_assert((kHs64V32PackedEven<T> || ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kHasExtraKTile)) &&
+                  T::kArch == 89 && T::kCacheFirstHighQTile && T::kCachedFirstHighQTile == 4);
+    static_assert(!kHs64V32PackedEven<T> || T::kCacheD576MiddleQTiles);
+    static_assert(T::kBlockN * 512 ==
+                  cosize_v<typename T::SmemLayoutKHigh4> * sizeof(typename T::InputT));
     // The same four lanes own one token in both copy and conversion.
     // Keep the original raw-stage byte layout and copy exactly the same data.
     const int pass = (tidx >> 2) & 1;
     const int wide = tidx & 3;
     const int row = tidx >> 3;
     const bool own_valid = valid[pass];
-    const auto *data = reinterpret_cast<const uint8_t*>(token_ptr[pass]) - (tidx & 7) * 8;
-    const auto *scale = data + 512;
+    constexpr int atom_bytes = kHs64V32PackedEven<T> ? 16 : 8;
+    const auto *data = reinterpret_cast<const uint8_t*>(token_ptr[pass]) - (tidx & 7) * atom_bytes;
+    constexpr int raw_groups = kV40PackedStaging<T> ? 3 : 4;
     #pragma unroll
-    for (int group = 0; group < 4; ++group) {
+    for (int group = 0; group < raw_groups; ++group) {
         #pragma unroll
         for (int part = 0; part < 2; ++part) {
             const int within = part * 64 + wide * 16;
@@ -4035,8 +4207,29 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_even(
                 data + group * 128 + within, 16, own_valid ? 0 : 16, 1);
         }
     }
-    __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
-        scale + wide * 4, 4, own_valid ? 0 : 4, 1);
+    if constexpr (kV40PackedStaging<T>) {
+        static_assert(T::kV40FP8 && T::kUseEvenHighBank && !T::kUsePairedCubes &&
+                      T::kGmemTokPerPass == 32 && 1024 + 64 * 64 < 64 * 64 * sizeof(typename T::InputT));
+        const int token = pass * T::kGmemTokPerPass + row;
+        const unsigned index = own_valid ? static_cast<unsigned>(pre_token_idx[0]) : 0u;
+        const auto *scale = hs64_v40_fixed_scale_ptr<T>(params, use_extra, index);
+        if (wide < 2) {
+            __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
+                scale + wide * 4, 4, own_valid ? 0 : 4, 1);
+        }
+        // Retired Q4 holds raw K6. The BF16 K7 RoPE fits its final high-bank tile.
+        __ppu_pipeline_memcpy_async_zfill(scale_stage + 1024 + token * 64 + wide * 16,
+            data + 384 + wide * 16, 16, own_valid ? 0 : 16, 1);
+        auto high = make_tensor(make_smem_ptr(reinterpret_cast<typename T::InputT*>(stage)),
+                                typename T::SmemLayoutKHigh4{});
+        __ppu_pipeline_memcpy_async_zfill(&high(token, 192 + wide * 16),
+            data + 448 + wide * 32, 16, own_valid ? 0 : 16, 1);
+        __ppu_pipeline_memcpy_async_zfill(&high(token, 200 + wide * 16),
+            data + 464 + wide * 32, 16, own_valid ? 0 : 16, 1);
+    } else {
+        __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
+            data + 512 + wide * 4, 4, own_valid ? 0 : 4, 1);
+    }
     __pipeline_commit();
 }
 
@@ -4044,9 +4237,10 @@ template<typename T, typename TensorLow, typename TensorHigh>
 __forceinline__ __device__ void hs64_finish_v41_fp8_even_low(
     uint8_t *stage, uint8_t *scale_stage, TensorLow &low, TensorHigh &high,
     int tidx, bool (&valid)[T::kGmemPasses]) {
-    static_assert(T::kV41FP8 && T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 &&
-        !T::kHasExtraKTile && T::kArch == 89 &&
-        typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096);
+    static_assert(T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 && T::kArch == 89);
+    static_assert(kHs64V32PackedEven<T> ||
+        ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kHasExtraKTile &&
+         typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096));
     __pipeline_wait_prior(0);
     hs64_shared_exchange_sync<T>(6, 256);
     const int pass = (tidx & 4) ? 1 : 0;
@@ -4062,10 +4256,15 @@ __forceinline__ __device__ void hs64_finish_v41_fp8_even_low(
             + pass * 4096 + row * 128 + (tile & 1) * 64 + wide_lane * 16);
     }
     const uint64_t scales = hs64_load_quant_shared_u64(scale_stage + pass * 512 + row * 16);
-    #pragma unroll
-    for (int tile = 0; tile < 4; ++tile) {
-        const uint8_t raw = static_cast<uint8_t>(scales >> (8 * (tile * 2 + (wide_lane >> 1))));
-        hs64_store_v41_fp8_from_stage<T>(low, token, lane, tile, packed[tile], raw, valid[pass]);
+    if constexpr (kHs64V32PackedEven<T>) {
+        hs64_finish_v32_even_tiles(low, tidx, packed, scales, valid[pass]);
+    } else {
+        #pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            const int scale_lane = kV40PackedStaging<T> ? tile : tile * 2 + (wide_lane >> 1);
+            const uint8_t raw = static_cast<uint8_t>(scales >> (8 * scale_lane));
+            hs64_store_v41_fp8_from_stage<T>(low, token, lane, tile, packed[tile], raw, valid[pass]);
+        }
     }
 }
 
@@ -4073,29 +4272,40 @@ template<typename T, typename TensorLow, typename TensorHigh>
 __forceinline__ __device__ void hs64_finish_v41_fp8_even_high(
     uint8_t *stage, uint8_t *scale_stage, TensorLow &low, TensorHigh &high,
     int tidx, bool (&valid)[T::kGmemPasses]) {
-    static_assert(T::kV41FP8 && T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 &&
-        !T::kHasExtraKTile && T::kArch == 89 &&
-        typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096);
+    static_assert(T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 && T::kArch == 89);
+    static_assert(kHs64V32PackedEven<T> ||
+        ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kHasExtraKTile &&
+         typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096));
     const int pass = (tidx & 4) ? 1 : 0;
     const int wide_lane = tidx & 3;
     const int lane = wide_lane * 2;
     const int row = tidx >> 3;
     const int token = row + pass * T::kGmemTokPerPass;
-    uint4 packed_high[4];
+    constexpr int first_scratch_tile = kV40PackedStaging<T> ? 6 : 8;
+    constexpr int last_packed_tile = kV40PackedStaging<T> ? 7 : 8;
+    uint4 packed_high[last_packed_tile - 4];
     #pragma unroll
-    for (int tile = 4; tile < 8; ++tile) {
+    for (int tile = 4; tile < first_scratch_tile; ++tile) {
         packed_high[tile - 4] = hs64_load_quant_shared_u128(stage + (tile >> 1) * 8192
             + pass * 4096 + row * 128 + (tile & 1) * 64 + wide_lane * 16);
     }
-    const uint64_t scales = hs64_load_quant_shared_u64(scale_stage + pass * 512 + row * 16 + 8);
+    if constexpr (kV40PackedStaging<T>) {
+        packed_high[2] = hs64_load_quant_shared_u128(scale_stage + 1024 + token * 64 + wide_lane * 16);
+    }
+    const uint64_t scales = hs64_load_quant_shared_u64(
+        scale_stage + pass * 512 + row * 16 + (kV40PackedStaging<T> ? 0 : 8));
     // All owners (both passes) drain high input before in-place expansion.
     hs64_shared_exchange_sync<T>(6, 256);
-    #pragma unroll
-    for (int tile = 4; tile < 8; ++tile) {
-        const uint8_t raw = static_cast<uint8_t>(
-            scales >> (8 * ((tile - 4) * 2 + (wide_lane >> 1))));
-        hs64_store_v41_fp8_from_stage<T, true>(high, token, lane, tile - 4,
-            packed_high[tile - 4], raw, valid[pass]);
+    if constexpr (kHs64V32PackedEven<T>) {
+        hs64_finish_v32_even_tiles(high, tidx, packed_high, scales, valid[pass]);
+    } else {
+        #pragma unroll
+        for (int tile = 4; tile < last_packed_tile; ++tile) {
+            const int scale_lane = kV40PackedStaging<T> ? tile : (tile - 4) * 2 + (wide_lane >> 1);
+            const uint8_t raw = static_cast<uint8_t>(scales >> (8 * scale_lane));
+            hs64_store_v41_fp8_from_stage<T, true>(high, token, lane, tile - 4,
+                packed_high[tile - 4], raw, valid[pass]);
+        }
     }
     // Publish the expanded high bank to all readers.
     hs64_shared_exchange_sync<T>(6, 256);
@@ -4108,8 +4318,9 @@ template<typename T, int S>
 __forceinline__ __device__ void hs64_stage_v41_fp8_odd(
     uint8_t *stage, uint8_t *scale_stage, int tidx,
     typename T::InputT* (&token_ptr)[T::kGmemPasses],
-    bool (&valid)[T::kGmemPasses]) {
-    static_assert(T::kV41FP8 && !T::kExtraFP4 && !T::kHasExtraKTile && T::kArch == 89 &&
+    bool (&valid)[T::kGmemPasses], const Flash_fwd_mla_params &params,
+    bool use_extra, const int *pre_token_idx) {
+    static_assert((T::kV41FP8 || kV40PackedStaging<T>) && !T::kExtraFP4 && !T::kHasExtraKTile && T::kArch == 89 &&
                   T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 && (S == 0 || S == 4));
     const int pass = (tidx >> 2) & 1;
     const int wide = tidx & 3;
@@ -4120,6 +4331,9 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_odd(
     for (int group = 0; group < 2; ++group) {
         #pragma unroll
         for (int part = 0; part < 2; ++part) {
+            if constexpr (kV40PackedStaging<T> && S == 4) {
+                if (group == 1 && part == 1) continue;
+            }
             const int within = part * 64 + wide * 16;
             __ppu_pipeline_memcpy_async_zfill(
                 stage + group * 8192 + pass * 4096 + row * 128 + within,
@@ -4128,8 +4342,17 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_odd(
     }
     if constexpr (S == 4) {
         // The high half is staged first; its scale row also serves the low half.
-        __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
-            data + 512 + wide * 4, 4, own_valid ? 0 : 4, 1);
+        if constexpr (kV40PackedStaging<T>) {
+            if (wide < 2) {
+                const unsigned index = own_valid ? static_cast<unsigned>(pre_token_idx[0]) : 0u;
+                const auto *scale = hs64_v40_fixed_scale_ptr<T>(params, use_extra, index);
+                __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
+                    scale + wide * 4, 4, own_valid ? 0 : 4, 1);
+            }
+        } else {
+            __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
+                data + 512 + wide * 4, 4, own_valid ? 0 : 4, 1);
+        }
     }
     __pipeline_commit();
 }
@@ -4137,26 +4360,37 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_odd(
 template<typename T, int S, typename TensorDst>
 __forceinline__ __device__ void hs64_finish_v41_fp8_odd(
     const uint8_t *stage, const uint8_t *scale_stage, TensorDst &dst, int tidx,
-    bool (&valid)[T::kGmemPasses]) {
-    static_assert(T::kV41FP8 && !T::kExtraFP4 && T::kGmemPasses == 2 && (S == 0 || S == 4));
+    bool (&valid)[T::kGmemPasses], typename T::InputT* (&token_ptr)[T::kGmemPasses]) {
+    static_assert((T::kV41FP8 || kV40PackedStaging<T>) && !T::kExtraFP4 &&
+                  T::kGmemPasses == 2 && (S == 0 || S == 4));
     const int pass = (tidx & 4) ? 1 : 0;
     const int wide_lane = tidx & 3;
     const int lane = wide_lane * 2;
     const int row = tidx >> 3;
     const int token = row + pass * T::kGmemTokPerPass;
-    uint4 packed[4];
+    constexpr int kFp8Tiles = kV40PackedStaging<T> && S == 4 ? 3 : 4;
+    uint4 packed[kFp8Tiles];
     #pragma unroll
-    for (int tile = 0; tile < 4; ++tile) {
+    for (int tile = 0; tile < kFp8Tiles; ++tile) {
         packed[tile] = hs64_load_quant_shared_u128(stage + (tile >> 1) * 8192
             + pass * 4096 + row * 128 + (tile & 1) * 64 + wide_lane * 16);
     }
     const uint64_t scales = hs64_load_quant_shared_u64(
-        scale_stage + pass * 512 + row * 16 + S * 2);
+        scale_stage + pass * 512 + row * 16 + (kV40PackedStaging<T> ? 0 : S * 2));
     #pragma unroll
-    for (int tile = 0; tile < 4; ++tile) {
-        const uint8_t raw = static_cast<uint8_t>(scales >> (8 * (tile * 2 + (wide_lane >> 1))));
+    for (int tile = 0; tile < kFp8Tiles; ++tile) {
+        const int scale_lane = kV40PackedStaging<T> ? S + tile : tile * 2 + (wide_lane >> 1);
+        const uint8_t raw = static_cast<uint8_t>(scales >> (8 * scale_lane));
         hs64_store_v41_fp8_from_stage<T>(dst, token, lane, S + tile,
                                         packed[tile], raw, valid[pass]);
+    }
+    if constexpr (kV40PackedStaging<T> && S == 4) {
+        const auto *data = reinterpret_cast<const uint8_t*>(token_ptr[pass]) - (tidx & 7) * 8;
+        // Bar3 retired the high bank. The following low copy commits these RoPE reads.
+        __ppu_pipeline_memcpy_async_zfill(&dst(token, 448 + lane * 8),
+            data + 448 + wide_lane * 32, 16, valid[pass] ? 0 : 16, 1);
+        __ppu_pipeline_memcpy_async_zfill(&dst(token, 456 + lane * 8),
+            data + 464 + wide_lane * 32, 16, valid[pass] ? 0 : 16, 1);
     }
 }
 
@@ -4182,6 +4416,130 @@ __device__ __forceinline__ Hs64OddHighPacket hs64_read_odd_high(
         }
     }
     return packet;
+}
+
+// D576 retains HS64's two-wave ownership and native ninth tile.
+template<int Tile>
+__forceinline__ __device__ void hs64_store_v32_pair(
+    uint32_t base, int tidx, const uint4 &lo, const uint4 &hi) {
+    static_assert(Tile >= 0 && Tile <= 8);
+    const int tid = (tidx & ~7) + (tidx & 3) * 2;
+    const bool pass1 = (tidx & 4) != 0;
+    const uint32_t dst0 = pass1 ? hs64_pair_k_dst<Tile, 1>(base, tid)
+                               : hs64_pair_k_dst<Tile, 0>(base, tid);
+    const uint32_t dst1 = pass1 ? hs64_pair_k_dst<Tile, 1>(base, tid + 1)
+                               : hs64_pair_k_dst<Tile, 0>(base, tid + 1);
+    cutlass::arch::shared_store<16>(dst0, &lo);
+    cutlass::arch::shared_store<16>(dst1, &hi);
+}
+
+template<int DstTile>
+__forceinline__ __device__ void hs64_finish_v32_fp8_tile(
+    uint32_t base, int tidx, const uint4 &packed, float scale, bool valid) {
+    uint4 output[2]{};
+    if (valid) {
+        // Round scales to BF16 before the BF16x2 product, not after an FP32 product.
+        const __nv_bfloat162 scale_pair = __float2bfloat162_rn(scale);
+        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+        uint32_t bits[8];
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            const __nv_fp8x4_e4m3 fp8 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
+            const float4 values = (float4)fp8;
+            const __nv_bfloat162 lo = __hmul2(
+                __float22bfloat162_rn({values.x, values.y}), scale_pair);
+            const __nv_bfloat162 hi = __hmul2(
+                __float22bfloat162_rn({values.z, values.w}), scale_pair);
+            bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
+            bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+        }
+        output[0] = uint4{bits[0], bits[1], bits[2], bits[3]};
+        output[1] = uint4{bits[4], bits[5], bits[6], bits[7]};
+    }
+    hs64_store_v32_pair<DstTile>(base, tidx, output[0], output[1]);
+}
+
+template<bool CacheAll, typename Value>
+__forceinline__ __device__ Value hs64_read_v32_k(const Value* pointer) {
+    if constexpr (CacheAll) return __ldca(pointer);
+    else return __ldg(pointer);
+}
+
+template<int S, int E, typename T, bool LocalCopy, bool MergeEvenHigh,
+         bool OddLowOnly, bool EvenHighOnly, bool EvenLowOnly,
+         typename TensorSK, typename TensorHigh>
+__forceinline__ __device__ void hs64_store_v32_preloaded(
+    TensorSK &sK_buf, TensorHigh *even_high,
+    const typename T::InputT *token_ptr, bool valid, int tidx) {
+    static_assert(kHs64V32NativeSwa<T> && T::kArch == 89 && T::kHeadDim == 576 &&
+                  T::kUsePairedCubes && T::kHasExtraKTile && !T::kV41FP8 && !T::kExtraFP4);
+    static_assert(!MergeEvenHigh || (T::kUseEvenHighBank && LocalCopy && S == 0 && E == 4));
+    constexpr int kFirst = MergeEvenHigh ? (EvenHighOnly ? 4 : 0) : S;
+    constexpr int kLast = MergeEvenHigh ? (EvenLowOnly ? 4 : 8) : (E < 8 ? E : 8);
+    // Low-only publication must not overwrite K8.
+    constexpr bool kRope = MergeEvenHigh ? !EvenLowOnly
+        : (E == 9 || (LocalCopy && S == 0 && !OddLowOnly));
+    static_assert(kFirst % 4 == 0 && kLast % 4 == 0 && kFirst < kLast && E <= 9);
+    const int owner = tidx & 3;
+    const uint8_t *row = reinterpret_cast<const uint8_t*>(token_ptr) - (tidx & 7) * 16;
+    constexpr bool cache_all = LocalCopy && !MergeEvenHigh &&
+        ((S == 0 && E == 4 && OddLowOnly) || (S == 4 && E == 9)) &&
+        kHs64V32OddPolicy<T> == Hs64V32OddPolicy::CacheAll;
+    uint4 packed[kLast - kFirst]{};
+    float2 scales[(kLast - kFirst) / 4]{};
+    uint4 rope[2]{};
+    if (valid) {
+        #pragma unroll
+        for (int group = kFirst / 4; group < kLast / 4; ++group)
+            scales[group - kFirst / 4] = hs64_read_v32_k<cache_all>(reinterpret_cast<const float2*>(row + 512 + group * 8));
+        #pragma unroll
+        for (int tile = kFirst; tile < kLast; ++tile)
+            packed[tile - kFirst] = hs64_read_v32_k<cache_all>(reinterpret_cast<const uint4*>(row + tile * 64 + owner * 16));
+        if constexpr (kRope) {
+            rope[0] = hs64_read_v32_k<cache_all>(reinterpret_cast<const uint4*>(row + 528 + owner * 32));
+            rope[1] = hs64_read_v32_k<cache_all>(reinterpret_cast<const uint4*>(row + 544 + owner * 32));
+        }
+    }
+    const uint32_t base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(sK_buf.data()));
+    uint32_t high_base = 0;
+    if constexpr (MergeEvenHigh && !EvenLowOnly)
+        high_base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(even_high->data()));
+    for_each(make_int_sequence<kLast - kFirst>{}, [&](auto i) {
+        constexpr int Tile = kFirst + decltype(i)::value;
+        const float2 pair = scales[(Tile - kFirst) / 4];
+        const float scale = Tile % 4 < 2 ? pair.x : pair.y;
+        if constexpr (MergeEvenHigh && Tile >= 4) {
+            hs64_finish_v32_fp8_tile<Tile - 4>(high_base, tidx, packed[Tile - kFirst], scale, valid);
+        } else {
+            hs64_finish_v32_fp8_tile<Tile>(base, tidx, packed[Tile - kFirst], scale, valid);
+        }
+    });
+    if constexpr (kRope) {
+        // K8 stays in the original bank while K4–K7 can use the alternating high bank.
+        hs64_store_v32_pair<8>(base, tidx, rope[0], rope[1]);
+    }
+}
+
+template<typename T>
+__forceinline__ __device__ void hs64_issue_v32_late_even_k8_zfill(
+    uint32_t base, int tidx, const typename T::InputT* token_ptr, bool valid,
+    const uint8_t* zero_source) {
+    static_assert(kHs64V32PackedEven<T> && kHs64V32NativeSwa<T> &&
+                  T::kUsePairedCubes && T::kNumKTiles == 9);
+    const int owner = tidx & 3;
+    const int copy_tid = (tidx & ~7) + owner * 2;
+    const bool pass1 = (tidx & 4) != 0;
+    const uint32_t first = pass1 ? hs64_pair_k_dst<8, 1>(base, copy_tid)
+                                 : hs64_pair_k_dst<8, 0>(base, copy_tid);
+    const uint32_t second = pass1 ? hs64_pair_k_dst<8, 1>(base, copy_tid + 1)
+                                  : hs64_pair_k_dst<8, 0>(base, copy_tid + 1);
+    const auto* token = reinterpret_cast<const uint8_t*>(token_ptr);
+    const int offset = owner * 32 - (tidx & 7) * 16;
+    const auto* src0 = valid ? token + 528 + offset : zero_source;
+    const auto* src1 = valid ? token + 544 + offset : zero_source;
+    const int zfill = valid ? 0 : 16;
+    __ppu_pipeline_memcpy_async_zfill(__cvta_shared_to_generic(first), src0, 16, zfill, 1);
+    __ppu_pipeline_memcpy_async_zfill(__cvta_shared_to_generic(second), src1, 16, zfill, 1);
 }
 
 // Phase 2: Issue cp.async from token_ptr and prefetch the next token index.
@@ -4215,7 +4573,13 @@ __forceinline__ __device__ void issue_K_load_bf16(
     using InputT = typename T::InputT;
     constexpr int kBlockN = T::kBlockN;
 
-    if constexpr (kHs64LegacyInt8<T>) {
+    if constexpr (kHs64V32NativeSwa<T>) {
+        static_assert(T::kGmemPasses == 2 && T::kGmemThrPerTok == 8);
+        const int pass = (tidx >> 2) & 1;
+        hs64_store_v32_preloaded<S, E, T, LOCAL_COPY_GROUP, MERGE_EVEN_HIGH,
+                                ODD_LOW_ONLY, EVEN_HIGH_ONLY, EVEN_LOW_ONLY>(
+            sK_buf, even_high, token_ptr[pass], is_valid[pass], tidx);
+    } else if constexpr (kHs64LegacyInt8<T>) {
         static_assert(T::kArch == 80 && T::kGmemPasses == 2 && T::kGmemThrPerTok == 8);
         const int pass = (tidx >> 2) & 1;
         hs64_store_legacy_int8<S, E, T, LOCAL_COPY_GROUP, MERGE_EVEN_HIGH,
@@ -4224,7 +4588,7 @@ __forceinline__ __device__ void issue_K_load_bf16(
     } else if constexpr (T::kV40FP8) {
         static_assert(T::kArch == 89 && !T::kUsePairedCubes && T::kGmemPasses == 2 &&
                       T::kGmemThrPerTok == 8 && T::kBytesPerToken == 576);
-        const bool use_extra = ori_block_max >= 0 && block_idx_kv >= ori_block_max;
+        const bool use_extra = !kV40FixedMain128<T> && ori_block_max >= 0 && block_idx_kv >= ori_block_max;
         const int page_size = use_extra ? params.extra_page_block_size : params.page_block_size;
         const size_t stride = static_cast<size_t>(
             use_extra ? params.extra_k_batch_stride : params.k_batch_stride);
@@ -4235,12 +4599,16 @@ __forceinline__ __device__ void issue_K_load_bf16(
         const bool valid = is_valid[pass];
         const uint8_t *scales = base;
         if (valid) {
-            const int index = pre_token_idx[0];
-            const int page = index >> __builtin_ctz(page_size);
-            const int offset = index & (page_size - 1);
-            scales = base + static_cast<size_t>(page) * stride +
-                static_cast<size_t>(page_size) * T::kBytesPerToken +
-                static_cast<size_t>(offset) * 8;
+            if constexpr (kV40FixedMain128<T>) {
+                scales = hs64_v40_main128_scales(base, pre_token_idx[0]);
+            } else {
+                const int index = pre_token_idx[0];
+                const int page = index >> __builtin_ctz(page_size);
+                const int offset = index & (page_size - 1);
+                scales = base + static_cast<size_t>(page) * stride +
+                    static_cast<size_t>(page_size) * T::kBytesPerToken +
+                    static_cast<size_t>(offset) * 8;
+            }
         }
         const auto *row = reinterpret_cast<const uint8_t*>(token_ptr[pass]) - (tidx & 7) * 8;
         hs64_store_v40_fp8_preloaded<S, E, MERGE_EVEN_HIGH, EVEN_HIGH_ONLY, EVEN_LOW_ONLY, T>(
@@ -4599,15 +4967,21 @@ __forceinline__ __device__ void hs64_load_packed_fp8_prolog(
                   ((T::kV41FP8 && kPackedMain<T> != 0) || kV40CompleteQueries<T>));
     typename T::InputT* token_ptr[T::kGmemPasses];
     bool is_valid[T::kGmemPasses];
-    compute_K_addr_bf16_dynamic<0, T>(
-        params, batch_idx, block_idx_kv, seqlen_k, tidx, ori_block_max,
-        smem_valid_indices, vi_buf, pre_token_idx, extra_seqlen_k, token_ptr, is_valid,
-        ori_block_max >= 0 && block_idx_kv >= ori_block_max);
+    if constexpr (kV40FixedMain128<T>) {
+        compute_K_addr_bf16<0, false, T>(
+            params, batch_idx, block_idx_kv, seqlen_k, tidx, ori_block_max,
+            smem_valid_indices, vi_buf, pre_token_idx, extra_seqlen_k, token_ptr, is_valid);
+    } else {
+        compute_K_addr_bf16_dynamic<0, T>(
+            params, batch_idx, block_idx_kv, seqlen_k, tidx, ori_block_max,
+            smem_valid_indices, vi_buf, pre_token_idx, extra_seqlen_k, token_ptr, is_valid,
+            ori_block_max >= 0 && block_idx_kv >= ori_block_max);
+    }
     const int pass = (tidx & 4) ? 1 : 0;
     const int wide_lane = tidx & 3;
     const uint8_t *row = reinterpret_cast<const uint8_t*>(token_ptr[pass]) - (tidx & 7) * 8;
     if constexpr (T::kV40FP8) {
-        const bool use_extra = ori_block_max >= 0 && block_idx_kv >= ori_block_max;
+        const bool use_extra = !kV40FixedMain128<T> && ori_block_max >= 0 && block_idx_kv >= ori_block_max;
         const int page_size = use_extra ? params.extra_page_block_size : params.page_block_size;
         const size_t stride = static_cast<size_t>(
             use_extra ? params.extra_k_batch_stride : params.k_batch_stride);
@@ -4617,12 +4991,16 @@ __forceinline__ __device__ void hs64_load_packed_fp8_prolog(
         const bool valid = is_valid[pass];
         const uint8_t *scales = base;
         if (valid) {
-            const int index = pre_token_idx[0];
-            const int page = index >> __builtin_ctz(page_size);
-            const int offset = index & (page_size - 1);
-            scales = base + static_cast<size_t>(page) * stride +
-                static_cast<size_t>(page_size) * T::kBytesPerToken +
-                static_cast<size_t>(offset) * 8;
+            if constexpr (kV40FixedMain128<T>) {
+                scales = hs64_v40_main128_scales(base, pre_token_idx[0]);
+            } else {
+                const int index = pre_token_idx[0];
+                const int page = index >> __builtin_ctz(page_size);
+                const int offset = index & (page_size - 1);
+                scales = base + static_cast<size_t>(page) * stride +
+                    static_cast<size_t>(page_size) * T::kBytesPerToken +
+                    static_cast<size_t>(offset) * 8;
+            }
         }
         hs64_store_v40_fp8_preloaded<0, 8, false, false, false, T>(
             sK_buf, static_cast<TensorSK*>(nullptr), token, wide_lane, row, scales, valid);
@@ -4637,12 +5015,14 @@ __forceinline__ __device__ void hs64_load_packed_fp8_prolog(
     } else {
         cutlass::arch::cpasync_barrier_arrive_noinc(barrier_low);
     }
-    if (ori_block_max >= 0 && next_block_idx >= ori_block_max) {
-        hs64_prefetch_next_indices<true, T>(params, batch_idx, tidx, ori_block_max,
-            pre_token_idx, next_block_idx, end_block_idx);
-    } else {
-        hs64_prefetch_next_indices<false, T>(params, batch_idx, tidx, ori_block_max,
-            pre_token_idx, next_block_idx, end_block_idx);
+    if constexpr (!kV40FixedMain128<T>) {
+        if (ori_block_max >= 0 && next_block_idx >= ori_block_max) {
+            hs64_prefetch_next_indices<true, T>(params, batch_idx, tidx, ori_block_max,
+                pre_token_idx, next_block_idx, end_block_idx);
+        } else {
+            hs64_prefetch_next_indices<false, T>(params, batch_idx, tidx, ori_block_max,
+                pre_token_idx, next_block_idx, end_block_idx);
+        }
     }
 }
 
@@ -4810,6 +5190,11 @@ __forceinline__ __device__ void wg0_subroutine(
         T::kIsPrefill && T::kArch == 89 && T::kIsCrossCut &&
         !T::kHasExtraKTile;
     constexpr bool kAltLow = kD512K0LowFirst && T::kParkQ5Fragment;
+    constexpr bool kV32PackedEven = kHs64V32PackedEven<T>;
+    static_assert(!kV32PackedEven || !NEXT_EXTRA);
+    constexpr bool kV32Page64 = kV32PackedEven && kHs64V32PaddedPageShift<T> == 6;
+    constexpr bool kFp8EvenPipeline = kV32PackedEven ||
+        ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kExtraFP4 && !T::kHasExtraKTile);
     int start_token_idx = block_idx * T::kBlockN;
     int nxt_block0 = block_idx+2;
     int nxt_block1 = block_idx+3;
@@ -4922,18 +5307,16 @@ __forceinline__ __device__ void wg0_subroutine(
                     reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
                     idx_in_warpgroup, precomp_ptr0, precomp_valid0, pre_token_idx);
             }
-        } else if constexpr (T::kV41FP8 && !T::kExtraFP4 && T::kUseEvenHighBank &&
-                             !T::kHasExtraKTile && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        } else if constexpr (kFp8EvenPipeline && T::kUseEvenHighBank &&
+                             !IS_BLK0_LAST && !IS_BLK1_LAST) {
             const bool use_extra = ori_block_max >= 0 && nxt_block0 >= ori_block_max;
             auto scratch_base = hs64_even_high_scratch<T>(sQ);
             auto buf0_tile4 = local_tile(
                 cur_sK0, Shape<Int<T::kBlockN>, _64>{}, Coord<_0, Int<4>>{});
             auto next_high_base = even_high_in_scratch ? buf0_tile4.data() : scratch_base;
-            auto scale_scratch = local_tile(
-                sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data();
             hs64_stage_v41_fp8_even<T>(params,
                 reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
-                reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scale_scratch)),
+                hs64_even_fp8_scales<T>(sQ),
                 idx_in_warpgroup, use_extra, precomp_ptr0, precomp_valid0, pre_token_idx);
         }
         warpgroup_cooperative_pv_gemm_remoteP<T>(
@@ -4960,7 +5343,7 @@ __forceinline__ __device__ void wg0_subroutine(
     }();
 
     Wg0ScaleFactors wg0_scale_factors;
-    if constexpr (T::kQuantizedCache) {
+    if constexpr (kHs64EarlyPHandshake<T>) {
         // WG1 consumes new P0 only after the unchanged bar3 rendezvous.
         // Publishing P0 here ends the old score/BF16 fragment live ranges
         // before the register-intensive quantized KV conversion.
@@ -4974,16 +5357,15 @@ __forceinline__ __device__ void wg0_subroutine(
         __ppu_barrier_arrive(3, T::NUM_THREADS, 15u);
     }
 
-    if constexpr (T::kV40FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+    if constexpr (T::kV40FP8 && !kV40PackedStaging<T> && !IS_BLK0_LAST && !IS_BLK1_LAST) {
         // Retain this block's scale indices until even-high is supplied after remote PV.
         issue_K_load_bf16<0, T::kStage1KTiles, NEXT_EXTRA, T,
                          false, true, true, false, false, true>(
             params, cur_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[0],
             idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
             pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k);
-    } else if constexpr (T::kV41FP8 && !T::kExtraFP4 &&
-                         !IS_BLK0_LAST && !IS_BLK1_LAST) {
-        static_assert(T::kUseEvenHighBank && !T::kHasExtraKTile);
+    } else if constexpr (kFp8EvenPipeline && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        static_assert(T::kUseEvenHighBank && (!T::kHasExtraKTile || kV32PackedEven));
         // Local PV has released even-low. Expand this half while WG1
         // supplies odd-high; keep high expansion after remote PV/bar4.
         auto scratch_base = hs64_even_high_scratch<T>(sQ);
@@ -4991,11 +5373,9 @@ __forceinline__ __device__ void wg0_subroutine(
             cur_sK0, Shape<Int<T::kBlockN>, _64>{}, Coord<_0, Int<4>>{});
         auto next_high_base = even_high_in_scratch ? buf0_tile4.data() : scratch_base;
         Tensor next_sK0_high4 = make_tensor(next_high_base, (typename T::SmemLayoutKHigh4){});
-        auto scale_scratch = local_tile(
-            sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data();
         hs64_finish_v41_fp8_even_low<T>(
             reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
-            reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scale_scratch)),
+            hs64_even_fp8_scales<T>(sQ),
             cur_sK0, next_sK0_high4, idx_in_warpgroup, precomp_valid0);
     }
 
@@ -5010,7 +5390,13 @@ __forceinline__ __device__ void wg0_subroutine(
             idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
             pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k);
     }
-    if constexpr (!kSplitEvenHighCopy && (!T::kQuantizedCache || T::kExtraFP4) && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+    if constexpr (kV32PackedEven && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        if constexpr (!kV32Page64) {
+            hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
+                idx_in_warpgroup, ori_block_max, pre_token_idx, nxt_block0 + 2, end_block_idx);
+        }
+    } else if constexpr (!kSplitEvenHighCopy && (!T::kQuantizedCache || T::kExtraFP4) &&
+                         !IS_BLK0_LAST && !IS_BLK1_LAST) {
 
 
         if constexpr (T::kUseEvenHighBank) {
@@ -5075,7 +5461,7 @@ __forceinline__ __device__ void wg0_subroutine(
 
     // For M64, bar.sync(2) publishes WG1's sScale1/sM update to WG0.
 
-    if constexpr (!T::kQuantizedCache) {
+    if constexpr (!kHs64EarlyPHandshake<T>) {
         wg0_scale_factors = wg0_scale_rP0<T>(
             sScale1, rP0, rPb, idx_in_warpgroup,
             T::kUsePv2x4 && !IS_BLK0_LAST ? &early_scale_factors : nullptr);
@@ -5087,7 +5473,7 @@ __forceinline__ __device__ void wg0_subroutine(
     }
 
     // Quantized P0 is published above; BF16 retains its upstream exchange.
-    if constexpr (!T::kQuantizedCache) {
+    if constexpr (!kHs64EarlyPHandshake<T>) {
     // WG1 reads P0 after bar3; the next CTA bar1 retires that reader before
     // WG0 can overwrite P0 in the following iteration. On parked-Q5 Prefill,
     // WG1 also snapshots its peer scale0 before bar2, so WG0 need only publish.
@@ -5143,7 +5529,7 @@ __forceinline__ __device__ void wg0_subroutine(
             // WG1 waits for all 256 readers before overwriting this low half.
             __ppu_barrier_arrive(4, T::NUM_THREADS, 15u);
         }
-        if constexpr (T::kIsCrossCut && (!T::kQuantizedCache || T::kExtraFP4)) {
+        if constexpr (T::kIsCrossCut && (!T::kQuantizedCache || T::kExtraFP4) && !kV32PackedEven) {
             // The following low-half reload writes the same buf1 image that
             // remote PV just read. Drain all WG0 readers before any warp starts
             // the asynchronous overwrite. The same rendezvous publishes the
@@ -5167,7 +5553,7 @@ __forceinline__ __device__ void wg0_subroutine(
         }
     }
 
-    if constexpr (T::kQuantizedCache && !T::kExtraFP4) {
+    if constexpr ((T::kQuantizedCache || kV32PackedEven) && !T::kExtraFP4) {
         // Publish the old odd-low reader release before expensive even
         // expansion. WG1 can now supply odd-low while WG0 expands even KV.
         // Current remote PV reads odd-low; both next-even banks are disjoint.
@@ -5185,23 +5571,42 @@ __forceinline__ __device__ void wg0_subroutine(
                     ? buf0_tile4.data() : scratch_base;
                 Tensor next_sK0_high4 = make_tensor(
                     next_high_base, (typename T::SmemLayoutKHigh4){});
-                if constexpr (T::kV40FP8) {
+                if constexpr (T::kV40FP8 && !kV40PackedStaging<T>) {
                     issue_K_load_bf16<0, T::kStage1KTiles, NEXT_EXTRA, T,
                                      true, true, true, false, true>(
                         params, cur_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[0],
                         idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
                         pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k,
                         &next_sK0_high4);
-                } else if constexpr (T::kV41FP8 && !T::kExtraFP4 && !T::kHasExtraKTile) {
-                    auto scale_scratch = local_tile(
-                        sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data();
+                } else if constexpr (kFp8EvenPipeline) {
+                    if constexpr (kV32PackedEven) {
+                        const int pass = (idx_in_warpgroup & 4) != 0;
+                        const auto base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(cur_sK0.data()));
+                        if constexpr (kHs64V32SyncEvenK8<T>) {
+                            static_assert(kV32Page64);
+                            uint4 rope[2]{};
+                            if (precomp_valid0[pass]) {
+                                const auto* row = reinterpret_cast<const uint8_t*>(precomp_ptr0[pass])
+                                    - (idx_in_warpgroup & 7) * 16;
+                                const int lane_bytes = (idx_in_warpgroup & 3) * 32;
+                                rope[0] = __ldg(reinterpret_cast<const uint4*>(row + 528 + lane_bytes));
+                                rope[1] = __ldg(reinterpret_cast<const uint4*>(row + 544 + lane_bytes));
+                            }
+                            hs64_store_v32_pair<8>(base, idx_in_warpgroup, rope[0], rope[1]);
+                        } else {
+                            hs64_issue_v32_late_even_k8_zfill<T>(base, idx_in_warpgroup, precomp_ptr0[pass],
+                                precomp_valid0[pass], static_cast<const uint8_t*>(params.k_ptr));
+                        }
+                    }
                     hs64_finish_v41_fp8_even_high<T>(
                         reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
-                        reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scale_scratch)),
+                        hs64_even_fp8_scales<T>(sQ),
                         cur_sK0, next_sK0_high4, idx_in_warpgroup, precomp_valid0);
-                    hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
-                        idx_in_warpgroup, ori_block_max, pre_token_idx,
-                        nxt_block0 + 2, end_block_idx);
+                    if constexpr (!kV32PackedEven || kV32Page64) {
+                        hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
+                            idx_in_warpgroup, ori_block_max, pre_token_idx,
+                            nxt_block0 + 2, end_block_idx);
+                    }
                 } else {
                     issue_K_load_bf16<0, T::kStage1KTiles, NEXT_EXTRA, T, true, true, true>(
                         params, cur_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[0],
@@ -5268,7 +5673,7 @@ __forceinline__ __device__ void wg0_subroutine(
 
         if constexpr (!kEarlyNextK0Addr) {
             int next_nxt_block0 = block_idx + 4;
-            compute_K_addr_bf16<0, NEXT_EXTRA, T>(
+            compute_K_addr_bf16<0, NEXT_EXTRA, T, kV32PackedEven>(
                 params, batch_idx, next_nxt_block0, seqlen_k,
                 idx_in_warpgroup, ori_block_max, smem_valid_indices, vi_softmax_wg0,
                 pre_token_idx, extra_seqlen_k, precomp_ptr0, precomp_valid0);
@@ -5403,13 +5808,16 @@ __forceinline__ __device__ void wg1_subroutine(
 ) {
     constexpr bool kEarlyNextOddAddr = T::kIsPrefill && T::kArch == 89 &&
         T::kHasExtraKTile && !T::kMultiPrefillHeadTiles && kHs64LocalOddLow<T>;
-    constexpr bool kStageOddFp8 = T::kV41FP8 && !T::kExtraFP4 && !T::kHasExtraKTile &&
-        T::kArch == 89 && kPackedExtraStep<T> && !IS_BLK0_LAST && !IS_BLK1_LAST;
+    constexpr bool kStageOddFp8 = ((T::kV41FP8 && kPackedExtraStep<T>) || kV40PackedStaging<T>) &&
+        !T::kExtraFP4 && !T::kHasExtraKTile && T::kArch == 89 && !IS_BLK0_LAST && !IS_BLK1_LAST;
     static_assert(!kStageOddFp8 || cosize_v<typename T::SmemLayoutQ> * sizeof(typename T::InputT) == 65536);
+    static_assert(!kStageOddFp8 || !kV40PackedStaging<T> ||
+        (T::kCachedQTile == 7 && T::kCachedPrevQTile == 6 && T::kCachedFirstHighQTile == 4));
     [[maybe_unused]] uint8_t *odd_stage = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(
         local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<6>>{}).data()));
     [[maybe_unused]] uint8_t *odd_scale_stage = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(
-        local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data())) + 1024;
+        local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data()))
+        + (kV40PackedStaging<T> ? 5120 : 1024);
     int start_token_idx = block_idx * T::kBlockN;
     int nxt_block0 = block_idx+2;
     int nxt_block1 = block_idx+3;
@@ -5454,8 +5862,9 @@ __forceinline__ __device__ void wg1_subroutine(
 
     if constexpr (kStageOddFp8) {
         // bar1 follows both WGs' raw Q6/Q7 register loads.
+        const bool use_extra = ori_block_max >= 0 && nxt_block1 >= ori_block_max;
         hs64_stage_v41_fp8_odd<T, 4>(odd_stage, odd_scale_stage, idx_in_warpgroup,
-                                     precomp_ptr0, precomp_valid0);
+                                     precomp_ptr0, precomp_valid0, params, use_extra, pre_token_idx);
     }
 
     if constexpr (T::kIsCrossCut) {
@@ -5474,7 +5883,7 @@ __forceinline__ __device__ void wg1_subroutine(
     if constexpr (!IS_BLK0_LAST) {
         save_rP1_to_sP<T>(rP1b, sP1, idx_in_warpgroup);
     }
-    if constexpr (T::kQuantizedCache && T::kUsePv2x4) {
+    if constexpr (kHs64EarlyPHandshake<T> && T::kUsePv2x4) {
         // All primary N-warps must publish sScale1 before partner reads.
         // Complete every shared scale read before acknowledging bar2: WG0
         // may otherwise reach the next softmax after a nonblocking bar3.
@@ -5532,7 +5941,7 @@ __forceinline__ __device__ void wg1_subroutine(
     }
 
     // Issue rO1 += rP1b @ sV1R
-    if constexpr (T::kUsePv2x4 && !T::kQuantizedCache) {
+    if constexpr (T::kUsePv2x4 && !kHs64EarlyPHandshake<T>) {
         if constexpr (T::kParkQ5Fragment) {
             scale_rO_pv_product_with_cache<T>(
                 rO1, sScale0, sScale1, wg1_scale_cache, rL, idx_in_warpgroup,
@@ -5558,9 +5967,9 @@ __forceinline__ __device__ void wg1_subroutine(
     if constexpr (kStageOddFp8) {
         __pipeline_wait_prior(0);
         hs64_finish_v41_fp8_odd<T, 4>(odd_stage, odd_scale_stage, cur_sK0,
-                                      idx_in_warpgroup, precomp_valid0);
+                                      idx_in_warpgroup, precomp_valid0, precomp_ptr0);
         hs64_stage_v41_fp8_odd<T, 0>(odd_stage, odd_scale_stage, idx_in_warpgroup,
-                                     precomp_ptr0, precomp_valid0);
+                                     precomp_ptr0, precomp_valid0, params, false, pre_token_idx);
     } else if constexpr (T::kIsCrossCut && T::kUseQkWeave &&
                   !IS_BLK0_LAST && !IS_BLK1_LAST && !T::kHasExtraKTile) {
         // bar3 already drains WG1's old local buf1-high reads. Reload the
@@ -5598,7 +6007,8 @@ __forceinline__ __device__ void wg1_subroutine(
         if constexpr (T::kHasExtraKTile && !IS_BLK0_LAST && !IS_BLK1_LAST) {
             auto issue_high_after_first_p = [&]() {
                 constexpr int kNumTiles = T::kNumKTiles;
-                issue_K_load_bf16<T::kStage1KTiles, kNumTiles, NEXT_EXTRA, T, true, true>(
+                issue_K_load_bf16<T::kStage1KTiles, kNumTiles, NEXT_EXTRA, T, true, true,
+                                 false, false, false, false>(
                     params, cur_sK0, batch_idx, nxt_block1, seqlen_k,
                     &barriers_K1[1], idx_in_warpgroup, ori_block_max,
                     precomp_ptr0, precomp_valid0, pre_token_idx,
@@ -5639,13 +6049,14 @@ __forceinline__ __device__ void wg1_subroutine(
         if constexpr (kStageOddFp8) {
             __pipeline_wait_prior(0);
             hs64_finish_v41_fp8_odd<T, 0>(odd_stage, odd_scale_stage, cur_sK0,
-                                          idx_in_warpgroup, precomp_valid0);
+                                          idx_in_warpgroup, precomp_valid0, precomp_ptr0);
             hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
                 idx_in_warpgroup, ori_block_max, pre_token_idx,
                 nxt_block1 + 2, end_block_idx);
         } else {
             issue_K_load_bf16<0, T::kStage1KTiles, NEXT_EXTRA, T,
-                             T::kQuantizedCache, true, false, (T::kHasExtraKTile || T::kQuantizedCache)>(
+                             T::kQuantizedCache, true, false, (T::kHasExtraKTile || T::kQuantizedCache),
+                             false, false>(
 
                 params, cur_sK0, batch_idx, nxt_block1, seqlen_k,
                 &barriers_K1[0], idx_in_warpgroup, ori_block_max,
@@ -5696,7 +6107,7 @@ __forceinline__ __device__ void wg1_subroutine(
                 // FP8 even K is entirely supplied by WG0. WG1 has no
                 // consumer for this register-only even-index cache.
                 // Keep FP4 hints: their removal regressed measured timing.
-                if constexpr (!T::kQuantizedCache || T::kExtraFP4) {
+                if constexpr (!kHs64V32PackedEven<T> && (!T::kQuantizedCache || T::kExtraFP4)) {
                     hs64_prefetch_next_indices<NEXT_EXTRA, T>(
                         params, batch_idx, idx_in_warpgroup, ori_block_max,
                         pre_token_idx_b, nxt_block0 + 2, end_block_idx);
@@ -5790,7 +6201,8 @@ __forceinline__ __device__ void wg1_subroutine(
                     pre_token_idx, extra_seqlen_k, precomp_ptr0, precomp_valid0);
             }
         }
-        if constexpr (!(T::kQuantizedCache && !T::kExtraFP4 && T::kUseEvenHighBank &&
+        if constexpr (!kHs64V32PackedEven<T> &&
+                      !(T::kQuantizedCache && !T::kExtraFP4 && T::kUseEvenHighBank &&
                         T::kIsCrossCut && T::kUseQkWeave)) {
             int next_nxt_block0 = block_idx + 4;
             compute_K_addr_bf16<4, NEXT_EXTRA, T, true>(
@@ -5813,6 +6225,7 @@ __forceinline__ __device__ void wg1_subroutine(
 template<typename T, bool ALLOW_EXTRA>
 __forceinline__ __device__ void hs64_attention(
     const Flash_fwd_mla_params &params, float *max_logits_ptr = nullptr) {
+    static_assert(!kHs64V32PackedEven<T> || !ALLOW_EXTRA);
     // grid shape: [
     // 	seqlen_q_ori,
     // 	ngroups / BLOCK_SIZE_M (decode requires one KV head),
@@ -5910,7 +6323,14 @@ __forceinline__ __device__ void hs64_attention(
         }();
         if constexpr (kHs64PrefillGroupedQueries<T>) {
             if constexpr (!T::kMultiPrefillHeadTiles) {
-                if constexpr (kPersistentQueries) {
+                if constexpr (kHs64SwaQueryStride<T> != 0) {
+                    constexpr int stride = kHs64SwaQueryStride<T>;
+                    // Adjacent CTAs reuse overlapping SWA rows. The odd stride
+                    // alternates the two shared RoPE slots.
+                    static_assert(kPersistentQueries && kHs64SkipEmptyOddPrefill<T> && stride % 2 == 1);
+                    begin_idx = static_cast<int>(blockIdx.x);
+                    end_idx = begin_idx + ((params.b - 1 - begin_idx) / stride) * stride;
+                } else if constexpr (kPersistentQueries) {
                     // Balanced contiguous ranges keep the next-Q pipeline
                     // active across every row owned by the resident CTA.
                     const int grid = static_cast<int>(gridDim.x);
@@ -5999,6 +6419,9 @@ __forceinline__ __device__ void hs64_attention(
     }();
     static_assert(!kSinglePrefillPair || (T::kIsPrefill && T::kArch == 80 && !ALLOW_EXTRA
                   && !kHs64PrefillGroupedQueries<T> && !T::kV41FP8 && T::kBlockN == 64));
+    static_assert(!kV40FixedMain128<T> || (!T::kIsPrefill && T::kV40FP8 && T::kArch == 89
+                  && kV40CompleteQueries<T> && !ALLOW_EXTRA && T::kBlockN == 64));
+    constexpr bool kSingleKPair = kSinglePrefillPair || kV40FixedMain128<T>;
     constexpr bool kSharedPairMax = kSinglePrefillPair && kAlignedQWithSink &&
         kDeferPrefillSink && T::kIsCrossCut && T::kUsePv2x4;
     constexpr bool kWaitQBeforePrologBarrier =
@@ -6010,18 +6433,21 @@ __forceinline__ __device__ void hs64_attention(
     }();
     constexpr int kFixedPrefillBlocks = [] {
         if constexpr (Hs64HasFusedHooks<T>::value) {
-            return T::kSinglePrefillPair ? 2 : T::kFixedPrefillBlocks;
+            return kSingleKPair ? 2 : T::kFixedPrefillBlocks;
         }
         return 0;
     }();
-    static_assert(kFixedPrefillBlocks == 0 || (T::kIsPrefill && !ALLOW_EXTRA &&
+    static_assert(kV40FixedMain128<T> || kFixedPrefillBlocks == 0 || (T::kIsPrefill && !ALLOW_EXTRA &&
                   (kFixedPrefillBlocks == 2 || kFixedPrefillBlocks == 4)));
+    static_assert(!kHs64SkipEmptyOddPrefill<T> || (T::kIsPrefill && T::kArch == 89 &&
+                  T::kHeadDim == 576 && kSkipNextKPrefetch && kFixedPrefillBlocks == 2));
     const bool next_wg0_high_active = !kSkipNextKPrefetch && kHs64PrefillGroupedQueries<T> &&
         T::kHeadDim == 512 &&
         params.topk == 2048 && params.topk_len_ptr == nullptr &&
         params.extra_topk < 0;
 
-    const int batch_step = kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z);
+    const int batch_step = kHs64SwaQueryStride<T> != 0 ? kHs64SwaQueryStride<T> :
+        (kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z));
 #pragma unroll 1
 #pragma clang loop licm(disable)
     for (int batch_idx = begin_idx; batch_idx <= end_idx; batch_idx += batch_step) {
@@ -6045,6 +6471,8 @@ __forceinline__ __device__ void hs64_attention(
         } else {
             seqlen_k = params.topk;
         }
+        // A short SWA row leaves the odd K stage and barrier phase untouched.
+        const bool with_odd = !kHs64SkipEmptyOddPrefill<T> || seqlen_k > kBlockN;
         if constexpr (kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles && !ALLOW_EXTRA && T::kHasExtraKTile) {
             // Amortize the suffix scan and CTA barrier over at least 16 paired KV tiles.
             constexpr int kMinTrimTopk = 16 * 2 * T::kBlockN;
@@ -6191,7 +6619,7 @@ __forceinline__ __device__ void hs64_attention(
             }
             _out[1] = -1;
         };
-        if constexpr (kSinglePrefillPair) {
+        if constexpr (kSingleKPair) {
             if (warpgroup_idx == 0) prefetch_tok(0, pre_token_idx0, batch_idx);
             else prefetch_tok(1, pre_token_idx1, batch_idx);
         } else if (warpgroup_idx == 0) {
@@ -6204,8 +6632,10 @@ __forceinline__ __device__ void hs64_attention(
             // WG1: prolog loads block1 (uses idx1), main loop first loads nxt_block1=block3, nxt_block0=block2
             // idx1: prefetch block1 (prolog), will be updated to block3 by prolog load
             // idx0: prefetch block2 (first main loop nxt_block0)
-            prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
-            prefetch_tok(start_block_idx + 2, pre_token_idx0, batch_idx);
+            if (with_odd) prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
+            if constexpr (!kHs64V32PackedEven<T>) {
+                prefetch_tok(start_block_idx + 2, pre_token_idx0, batch_idx);
+            }
         }
 
 
@@ -6228,7 +6658,22 @@ __forceinline__ __device__ void hs64_attention(
         constexpr bool kMergedPackedFp8Prolog = T::kArch == 89 && !T::kExtraFP4 &&
             !T::kHasExtraKTile &&
             ((T::kV41FP8 && kPackedMain<T> != 0) || kV40CompleteQueries<T>);
-        if constexpr (kSinglePrefillPair) {
+        if constexpr (kV40FixedMain128<T>) {
+            static_assert(kMergedPackedFp8Prolog && T::kUseEvenHighBank && kNumTiles == 8);
+            // Both halves are ready before the same two local commits (WG0)
+            // or the local-high commit and low mbarrier arrival (WG1).
+            if (warpgroup_idx == 0) {
+                hs64_load_packed_fp8_prolog<true, T>(
+                    params, cur_sK0, batch_idx, 0, 2 * kBlockN, &barriers_K0[0],
+                    idx_in_warpgroup, -1, smem_valid_indices, prolog_vi_wg0,
+                    pre_token_idx0, 2, 2, 0);
+            } else {
+                hs64_load_packed_fp8_prolog<false, T>(
+                    params, cur_sK1, batch_idx, 1, 2 * kBlockN, &barriers_K1[0],
+                    idx_in_warpgroup, -1, smem_valid_indices, prolog_vi_wg1,
+                    pre_token_idx1, 2, 2, 0);
+            }
+        } else if constexpr (kSingleKPair) {
             static_assert(kNumTiles == 8);
             auto load_pair_half = [&](auto& buffer, auto even, int* tokens, int vi,
                                       __mbarrier_t* barriers) {
@@ -6302,7 +6747,7 @@ __forceinline__ __device__ void hs64_attention(
 
                 }
             } else {
-                if (start_block_idx+1 < end_block_idx) {
+                if (with_odd && start_block_idx + 1 < end_block_idx) {
                     // wg1 loads block 1: stage 1 (tiles 0-3 → buf 1) + stage 2 (tiles 4-8 → buf 0)
 
                     auto vi_wg1 = smem_valid_indices(prolog_vi_wg1, _);
@@ -6628,7 +7073,7 @@ __forceinline__ __device__ void hs64_attention(
             int first_vi_preload_wg1 = 3 - (start_block_idx / 2) % 2;
             if constexpr (kFixedPrefillBlocks != 2) {
             if constexpr (!ALLOW_EXTRA) {
-                compute_K_addr_bf16<0, false, T>(
+                compute_K_addr_bf16<0, false, T, kHs64V32PackedEven<T>>(
                     params, batch_idx, start_block_idx + 2, seqlen_k,
                     idx_in_warpgroup, ori_block_max, smem_valid_indices,
                     first_vi_preload_wg0, pre_token_idx0, extra_seqlen_k,
@@ -6710,14 +7155,18 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
             }
-            // Phase 3: last 2 blocks (no K load/prefetch/compute_addr)
-            LAUNCH_WG0_SUBROUTINE(T, false, true, false);
+            // Both warpgroups still compute their half of P0's PV for a short row.
+            if (with_odd) {
+                LAUNCH_WG0_SUBROUTINE(T, false, true, false);
+            } else if constexpr (kHs64SkipEmptyOddPrefill<T>) {
+                LAUNCH_WG0_SUBROUTINE(T, true, true, false);
+            }
         } else {
             // Warpgroup 1
             Tensor rP1 = partition_fragment_C(tiled_mma, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{});  // MMA, MMA_M, MMA_K
             const int wg_idx = __builtin_ppu_to_uniform_b32(idx_in_warpgroup / 32);
 
-            if (start_block_idx+1 < end_block_idx) {
+            if (with_odd && start_block_idx + 1 < end_block_idx) {
 
                 warpgroup_cooperative_qkt_gemm<T, 1, true>(sQ, cur_sK1, cur_sK1, rP1, rQ8, rQ6, rQ4, rQlow0, barriers_K1, cur_phase_K1, idx_in_warpgroup);
 
@@ -6739,16 +7188,18 @@ __forceinline__ __device__ void hs64_attention(
 
             if constexpr (kFixedPrefillBlocks != 2) {
             if constexpr (!ALLOW_EXTRA) {
-                compute_K_addr_bf16<4, false, T>(
+                compute_K_addr_bf16<4, false, T, kHs64V32PackedEven<T>>(
                     params, batch_idx, start_block_idx + 3, seqlen_k,
                     idx_in_warpgroup, ori_block_max, smem_valid_indices, 0,
                     pre_token_idx1, extra_seqlen_k, precomp_ptr0_wg1,
                     precomp_valid0_wg1);
-                compute_K_addr_bf16<4, false, T>(
-                    params, batch_idx, start_block_idx + 2, seqlen_k,
-                    idx_in_warpgroup, ori_block_max, smem_valid_indices, 0,
-                    pre_token_idx0, extra_seqlen_k, precomp_ptr1_wg1,
-                    precomp_valid1_wg1);
+                if constexpr (!kHs64V32PackedEven<T>) {
+                    compute_K_addr_bf16<4, false, T>(
+                        params, batch_idx, start_block_idx + 2, seqlen_k,
+                        idx_in_warpgroup, ori_block_max, smem_valid_indices, 0,
+                        pre_token_idx0, extra_seqlen_k, precomp_ptr1_wg1,
+                        precomp_valid1_wg1);
+                }
             } else if constexpr (ALLOW_EXTRA) {
                 bool init_load_extra =
                     (ori_block_max >= 0) &&
@@ -6780,8 +7231,10 @@ __forceinline__ __device__ void hs64_attention(
                 const unsigned warp_n = static_cast<unsigned>(idx_in_warpgroup / 32) /
                                         static_cast<unsigned>(T::kAtomLayoutM);
                 const unsigned first_word = warp_n * 4u + (lane4 >> 1);
-                preloaded_valid_words[0] = smem_valid_indices(first_vi, first_word);
-                preloaded_valid_words[1] = smem_valid_indices(first_vi, first_word + 2u);
+                if (with_odd) {
+                    preloaded_valid_words[0] = smem_valid_indices(first_vi, first_word);
+                    preloaded_valid_words[1] = smem_valid_indices(first_vi, first_word + 2u);
+                }
             }
 
             #define LAUNCH_WG1_SUBROUTINE(Step, IS_BLK0_LAST, IS_BLK1_LAST, NEXT_EXTRA)  \
@@ -6834,8 +7287,11 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
             }
-            // Phase 3: last 2 blocks
-            LAUNCH_WG1_SUBROUTINE(T, false, true, false);
+            if (with_odd) {
+                LAUNCH_WG1_SUBROUTINE(T, false, true, false);
+            } else if constexpr (kHs64SkipEmptyOddPrefill<T>) {
+                LAUNCH_WG1_SUBROUTINE(T, true, true, false);
+            }
         }
 
         // Reduce rL across threads within the same warp

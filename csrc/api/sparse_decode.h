@@ -151,11 +151,16 @@ static bool use_v41_packed_h64(const Flash_fwd_params &p) {
     }
     const int sm_count = device->multiProcessorCount;
     if (device->major != 8 || device->minor != 9 || sm_count != 39) return false;
+    const bool fixed_lengths = fixed_window && !p.topk_len_ptr &&
+        !p.extra_topk_len_ptr && !p.attn_sink_ptr;
     if constexpr (ExtraFP4) {
         if (p.q_orig == 2) {
             // Only the flat view is enabled for Sq2. Keep the ordinary split
             // path when Q, O, or either index tensor cannot be flattened.
-            return int64_t(p.b) * p.q_orig >= 2 * sm_count &&
+            // With a fixed 128+512 window, the B8 schedule already assigns
+            // each query its full KV range. Use the packed kernel and skip combine.
+            const bool small_fixed_batch = p.b == 8 && fixed_lengths;
+            return (int64_t(p.b) * p.q_orig >= 2 * sm_count || small_fixed_batch) &&
                    p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0 &&
                    flashmla::dsa::hs64::supports_v41_packed_flat_mtp(p, extra_bytes);
         }
@@ -164,7 +169,12 @@ static bool use_v41_packed_h64(const Flash_fwd_params &p) {
         return fixed_window && (p.q_orig == 3 || p.q_orig == 4 || p.q_orig == 5) &&
                int64_t(p.b) * p.q_orig >= 2 * sm_count;
 
-    return p.b >= 2 * sm_count;
+    // At B64 the split scheduler groups complete queries on the same CTA.
+    // Assign each query its own CTA in the existing packed kernel.
+    const bool small_fixed_batch = ExtraFP4 && p.b == 64 && fixed_lengths &&
+        p.seqlen_q == 64 && p.o_batch_stride > 0 && p.o_batch_stride % 8 == 0 &&
+        p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0;
+    return p.b >= 2 * sm_count || small_fixed_batch;
 }
 
 static bool use_v41_packed_fp8_extra_h64(const Flash_fwd_params &p) {
