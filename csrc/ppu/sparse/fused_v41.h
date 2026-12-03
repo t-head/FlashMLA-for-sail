@@ -16,6 +16,7 @@ struct Params {
     bool enable_q_norm;
     bool per_token_scale;
     OutputFormat output_format = OutputFormat::FP8;
+    float q_scale = 1.f, kv_scale = 1.f; // Native E4M3 scalar dequantization scales.
     const void* q;
     const void* kv;
     const int32_t* indices;
@@ -52,6 +53,8 @@ template<bool PerTokenScale>
 struct OutputParams : Params {
     static constexpr bool per_token_scale = PerTokenScale;
 };
+
+void run_fused_norm_rope_attn_rope_cast_decode_fp8(const Params& params);
 
 template<FwdMode Mode, int Heads, bool EnableNorm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_fwd_kernel(const Params& params);

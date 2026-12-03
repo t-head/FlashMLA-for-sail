@@ -24,6 +24,7 @@ def get_sources():
         "csrc/api/api.cpp",
         "csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp",
         "csrc/ppu/sparse/fused_v41_projection.cu",
+        "csrc/ppu/decode/sparse/instantiations/fused_v41_native_fp8.cu",
         "csrc/ppu/prefill/sparse/native_fp8.cu",
         "csrc/ppu/decode/sparse/native_fp8.cu",
         "csrc/ppu/decode/dense/instantiations/hdim576_512_bf16.cu",
