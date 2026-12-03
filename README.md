@@ -101,6 +101,48 @@ aggregate output relative L2 below 4%; adversarial cancellation/shift inputs
 can exceed this bound. This is an operator-level contract, not a claim about
 full-model quality or speculative acceptance rate.
 
+### Fused FP8 Mega decode
+
+`flash_mla.fused_norm_rope_attn_rope_cast.decode(..., use_fp8_compute=True)`
+selects the fused E4M3 QK/PV implementation on PPU0015/M890P. The default
+remains BF16 compute. The input Q projection permutation and the output FP8,
+packed UE8M0 scale and natural-log LSE layouts match the existing Mega API.
+
+This path supports 64/128 Q heads, D512, RoPE64, optional Q RMSNorm,
+attention sinks, separate paged SWA/sparse pools and per-query lengths.
+Both pools use raw E4M3 rows with shape `[pages, page_size, 1, 512]`, as in
+the existing native FP8 attention API. Each pool's index width is
+rounded up to 64; the combined padded width must be at most 2176. KV page
+bases and strides must be aligned to 16 bytes. FP4 extra KV is rejected.
+Prefill continues to use the existing implementation.
+
+On M890P, the H64 verify path with 1024 pre-rotated Q8 rows and SWA128 plus
+top-512 uses strict guarded softmax by default. Strict mode preserves the
+original FP8 probability rounding. Set
+`FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX=0` before launch to disable the guard or
+`FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX=1` to give recomputed tiles extra exponent
+headroom, which can change rounding for low probabilities.
+
+The input quantization contract uses scalar `q_scale` and `kv_scale`, both
+defaulting to 1.0. Both KV pools share the same `kv_scale`; tensor/block scales
+are unsupported. After BF16-rounded RoPE, Q is divided by `q_scale` and cast
+to E4M3 on chip. Optional RMSNorm is a per-head score multiplier, separate
+from quantization. QK uses `sm_scale * q_scale * kv_scale`, and PV output is
+multiplied by `kv_scale`. Softmax, denominators and accumulators remain FP32. The same
+kernel applies inverse RoPE to O and emits the WV-group-permuted FP8 output
+with per-32 packed scales. No intermediate Q/KV/O tensor is written to HBM.
+
+This is approximate arithmetic: Q/P quantization can change outputs.
+The output's per-32 scales are part of the existing Mega projection ABI and
+are independent of the scalar input quantization contract. Operator tests do not
+establish model-level quality or speculative acceptance. Run correctness and
+the complete fused-operation benchmark with:
+
+```bash
+python -m pytest tests/test_mega_fp8.py -q
+python benchmark/bench_mega_fp8.py --out artifacts/mega-fp8.json --profile
+```
+
 ### Variable draft lengths
 
 MTP and DSpark attention support 2-8 draft tokens. When verification includes
