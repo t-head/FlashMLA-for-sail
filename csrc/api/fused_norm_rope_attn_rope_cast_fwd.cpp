@@ -6,6 +6,7 @@
 
 void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
 void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
+void prepare_sparse_prefill_fp8_kv(const void*, void*, int, int, int64_t, hggcStream_t);
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 template<bool Norm, bool ExtraFP4>
@@ -518,14 +519,15 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
 
 }
 
-std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
+static std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_prefill_impl(
     const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
     double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
     const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
     double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
     int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
-    bool round_sf, bool use_packed_ue8m0) {
+    bool round_sf, bool use_packed_ue8m0, bool fp8_compute,
+    const std::optional<at::Tensor>& debug_dump) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
     auto p = make_fused_params(FwdMode::Prefill, q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
@@ -548,6 +550,18 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     p.indices = indices.data_ptr<int32_t>();
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
+    if (fp8_compute) {
+        TORCH_CHECK(p.arch == 89 && p.h_q == 64 && p.d_qk == 512 &&
+                    p.per_token_scale && p.output_format == OutputFormat::FP8,
+                    "fp8_compute requires SM89, H64, D512 and FP8 channel4096 output");
+        TORCH_CHECK(p.topk <= 5312, "fp8_compute prefill topk must be within [0, 5312]");
+        if (debug_dump.has_value()) {
+            TORCH_CHECK(debug_dump->device() == q.device() && debug_dump->scalar_type() == torch::kUInt8
+                        && debug_dump->is_contiguous() && debug_dump->numel() >= 105216
+                        && reinterpret_cast<uintptr_t>(debug_dump->data_ptr()) % alignof(float) == 0,
+                        "debug_dump requires at least 105216 contiguous, float-aligned bytes on the Q device");
+        }
+    }
     if (p.d_qk == 576) {
         TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64) && !p.enable_q_norm
                     && p.per_token_scale && p.output_format == OutputFormat::FP8,
@@ -565,7 +579,19 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     auto lse = torch::empty_like(max_logits);
     p.max_logits = max_logits.data_ptr<float>();
     p.lse = lse.data_ptr<float>();
-    if (p.d_qk == 576 && p.h_q == 64) {
+    if (fp8_compute) {
+        auto kv_fp8 = torch::empty({p.s_kv, 1, 512}, kv.options().dtype(torch::kFloat8_e4m3fn));
+        if (p.s_q && p.s_kv)
+            prepare_sparse_prefill_fp8_kv(kv.data_ptr(), kv_fp8.data_ptr(), p.s_kv, 512,
+                                          p.stride_kv_s_kv, p.stream);
+        p.kv = kv_fp8.data_ptr();
+        p.stride_kv_s_kv = kv_fp8.stride(0);
+        void* dump = debug_dump ? debug_dump->data_ptr() : nullptr;
+        if (p.enable_q_norm)
+            fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64_fp8<true>(p, dump);
+        else
+            fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64_fp8<false>(p, dump);
+    } else if (p.d_qk == 576 && p.h_q == 64) {
         fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(p);
     } else if (p.h_q == 8) {
         if (p.enable_q_norm) fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<true>(p);
@@ -574,6 +600,35 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
         dispatch_fused<FwdMode::Prefill>(p);
     }
     return {out, out_sf, max_logits, lse};
+}
+
+std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
+    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
+    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
+    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
+    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
+    bool round_sf, bool use_packed_ue8m0) {
+    return fused_norm_rope_attn_rope_cast_prefill_impl(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
+        rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache, n_wv_group,
+        num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, false, std::nullopt);
+}
+
+std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_prefill_fp8(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
+    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
+    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
+    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
+    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
+    bool round_sf, bool use_packed_ue8m0,
+    const std::optional<at::Tensor>& debug_dump) {
+    return fused_norm_rope_attn_rope_cast_prefill_impl(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
+        rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache, n_wv_group,
+        num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, true, debug_dump);
 }
 
 std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
