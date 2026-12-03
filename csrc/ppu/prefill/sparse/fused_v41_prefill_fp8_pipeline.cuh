@@ -204,7 +204,7 @@ constexpr int TileBytes = KeyTile * KeyDim;
 static_assert(Prefix % 2 == 0, "the swizzled query tail begins at a 64-channel boundary");
 constexpr int SharedBytes = Slots * TileBytes + QueryHeads * (KeyDim - 32 * Prefix) + QueryHeads * KeyTile +
                             Capacity * sizeof(int) + 9 * QueryHeads * sizeof(float) +
-                            (2 + Capacity / 32) * sizeof(uint32_t);
+                            (Capacity / 32) * sizeof(uint32_t);
 
 __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params p) {
     using Traits = Fp8SparsePrefillTraits<QueryHeads, Threads, KeyTile>;
@@ -228,8 +228,7 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
     auto* running_max = sums + 4 * BM;
     auto* running_sum = running_max + BM;
     auto* factors = running_sum + BM;
-    auto* changed = reinterpret_cast<uint32_t*>(factors + BM);
-    auto* valid = changed + 2;
+    auto* valid = reinterpret_cast<uint32_t*>(factors + BM);
 
     using Layout = decltype(tile_to_shape(AtomS8{}, Shape<_64, _512>{}));
     Tensor q = make_tensor(make_smem_ptr(front), Layout{});
@@ -245,10 +244,6 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
         const unsigned mask = __ballot_sync(0xffffffff, in_range);
         if (lane == 0)
             valid[i / 32] = mask;
-    }
-    if (tid < BM) {
-        running_max[tid] = NEG_INF;
-        running_sum[tid] = 0.f;
     }
     __syncthreads();
 
@@ -290,6 +285,8 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
     for (int k = 0; k < Prefix; ++k)
         PPU_LDM((uint32_t*)&a(0, 0, k), front_base + (k / 2) * 256 + (k & 1) * 2, 1, 32);
 
+    float mx0 = NEG_INF, mx1 = NEG_INF;
+    float denominator = 0.f;
     for (int t = 0; t < tiles; ++t) {
         // Complete the current gather and retire all prior PV and Q-prefix readers.
         cp_async_wait<0>();
@@ -335,27 +332,39 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
             }
         }
 
-        reduce_score_max<Traits, BM, 16>(scores, maxima, lane, wn, r0, r1);
-        __syncthreads();
-        if (tid < BM) {
-            const float prev = running_max[tid];
-            const float mx = fmaxf(prev, fmaxf(maxima[tid], maxima[BM + tid]) * p.sm_scale_log2);
-            running_max[tid] = mx;
-            const float factor = prev == NEG_INF ? 1.f : exp2f(prev - mx);
-            factors[tid] = factor;
-            const unsigned voted = __ballot_sync(0xffffffff, factor != 1.f);
-            if (lane == 0)
-                changed[warp] = voted;
+        // Each pair of QK warps covers the same 16 heads and complementary keys.
+        // Exchange their tile maxima, then keep both running maxima in the score lanes.
+        float local[2] = {NEG_INF, NEG_INF};
+        accumulate_score_max<Traits, 16>(scores, local);
+        CUTE_UNROLL
+        for (int j = 0; j < 2; ++j) {
+            local[j] = fmaxf(local[j], __shfl_xor_sync(0xffffffff, local[j], 1));
+            local[j] = fmaxf(local[j], __shfl_xor_sync(0xffffffff, local[j], 2));
         }
+        auto* paired_maxima = reinterpret_cast<float2*>(maxima);
+        if ((lane & 3) == 0)
+            paired_maxima[warp * 8 + mi] = {local[0], local[1]};
         __syncthreads();
-        const float mx0 = running_max[r0], mx1 = running_max[r1];
+        const float2 other = paired_maxima[(warp ^ 4) * 8 + mi];
+        const float old0 = mx0, old1 = mx1;
+        mx0 = fmaxf(mx0, fmaxf(local[0], other.x) * p.sm_scale_log2);
+        mx1 = fmaxf(mx1, fmaxf(local[1], other.y) * p.sm_scale_log2);
+        const float previous = wn == 0 ? old0 : old1;
+        const float next = wn == 0 ? mx0 : mx1;
+        const int owned_row = wn == 0 ? r0 : r1;
+        const float factor = previous == NEG_INF ? 1.f : exp2f(previous - next);
+        if ((lane & 3) == 0) {
+            factors[owned_row] = factor;
+            if (t + 1 == tiles)
+                running_max[owned_row] = next;
+        }
+        float totals[2][2];
         CUTE_UNROLL
         for (int strip = 0; strip < 2; ++strip) {
-            // Two N strips per warp still publish four partial sums in increasing key order.
             auto panel = make_tensor(scores.data() + 8 * strip, Shape<_8>{});
             float partial[2] = {};
             uint16_t pairs[4];
-            auto pack = [&](int e, uint16_t value) { pairs[e  /  2]  =  value; };
+            auto pack = [&](int e, uint16_t value) { pairs[e / 2] = value; };
             quantize_probability<Traits, 8>(panel, partial, mx0, mx1, p.sm_scale_log2, pack);
             const uint2 packet{uint32_t(pairs[0]) | (uint32_t(pairs[2]) << 16),
                                uint32_t(pairs[1]) | (uint32_t(pairs[3]) << 16)};
@@ -365,19 +374,23 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
                 partial[j] += __shfl_xor_sync(0xffffffff, partial[j], 1);
                 partial[j] += __shfl_xor_sync(0xffffffff, partial[j], 2);
             }
-            if ((lane & 3) == 0) {
-                sums[(strip * 2 + wn) * BM + r0] = partial[0];
-                sums[(strip * 2 + wn) * BM + r1] = partial[1];
-            }
+            totals[0][strip] = partial[0];
+            totals[1][strip] = partial[1];
         }
-        if (changed[0] | changed[1])
-            rescale_output<Traits, BM>(out, factors, mi);
+        // Store the two N strips together and combine all four in key order.
+        if ((lane & 3) == 0) {
+            auto* sum_pairs = reinterpret_cast<float2*>(sums);
+            sum_pairs[wn * BM + r0] = {totals[0][0], totals[0][1]};
+            sum_pairs[wn * BM + r1] = {totals[1][0], totals[1][1]};
+        }
         __syncthreads();
         if (tid < BM) {
-            using Four = Fp8SparsePrefillTraits<BM, 512, BN>;
-            update_running_sum<Four, BM, false>(sums, running_sum, factors, tid);
+            auto* sum_pairs = reinterpret_cast<const float2*>(sums);
+            const float2 lower = sum_pairs[tid], upper = sum_pairs[BM + tid];
+            const float total = ((lower.x + upper.x) + lower.y) + upper.y;
+            denominator = denominator * factors[tid] + total;
             if (t + 1 == tiles) {
-                const float sum = running_sum[tid], m = running_max[tid];
+                const float sum = denominator, m = running_max[tid];
                 const int64_t i = int64_t(token) * BM + tid;
                 if (p.max_logits)
                     p.max_logits[i] = sum > 0.f ? m * float(M_LN2) : -INFINITY;
@@ -389,6 +402,8 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
                 running_sum[tid] = den > 0.f && den == den ? 1.f / den : 0.f;
             }
         }
+        if (t != 0)
+            rescale_output<Traits, BM>(out, factors, mi);
         accumulate_pv_direct(keys + (t % Slots) * TileBytes, probability, rp, mpv, out);
     }
     __syncthreads();
