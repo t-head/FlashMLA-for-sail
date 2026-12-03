@@ -249,18 +249,28 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
 
     // Each group of eight lanes copies one checked 512-byte row per iteration.
     auto fetch = [&](int t) {
-        auto stage = make_tensor(make_smem_ptr(keys + (t % Slots) * TileBytes), Layout{});
+        using Vec = cute::uint128_t;
+        constexpr int LanesPerRow = 8, VectorsPerRow = DV / sizeof(Vec);
+        constexpr int VectorsPerGranule = 64 / sizeof(Vec);
+        constexpr int GranuleStride = BN * VectorsPerGranule;
+        auto* stage = reinterpret_cast<Vec*>(keys + (t % Slots) * TileBytes);
+        const int lane_row = tid / LanesPerRow;
+        const int lane_col = tid % LanesPerRow;
         CUTE_UNROLL
-        for (int r = 0; r < 2; ++r) {
-            const int row = (tid + r * Threads) / 8;
+        for (int r = 0; r < BN * LanesPerRow / Threads; ++r) {
+            const int row = lane_row + r * (Threads / LanesPerRow);
             const int id = ids[t * BN + row];
-            const auto* source = static_cast<const uint8_t*>(p.kv) + int64_t(max(id, 0)) * DV;
+            const auto* src = static_cast<const Vec*>(p.kv) + int64_t(max(id, 0)) * VectorsPerRow + lane_col;
+            // AtomS8 repeats every 64 channels. Row bits 1:2 swizzle the four
+            // 16-byte vectors inside each granule. Later copies reuse this offset.
+            const int swizzle = (row >> 1) & 3;
+            const int offset = (lane_col / VectorsPerGranule) * GranuleStride + row * VectorsPerGranule +
+                               ((lane_col % VectorsPerGranule) ^ swizzle);
             CUTE_UNROLL
-            for (int j = 0; j < 4; ++j) {
-                const int dim = (tid & 7) * 16 + 128 * j;
-                cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
-                    *reinterpret_cast<const cute::uint128_t*>(source + dim),
-                    *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)), id >= 0);
+            for (int j = 0; j < VectorsPerRow / LanesPerRow; ++j) {
+                constexpr int Step = (LanesPerRow / VectorsPerGranule) * GranuleStride;
+                cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<Vec>::copy(src[j * LanesPerRow], stage[offset + j * Step],
+                                                               id >= 0);
             }
         }
         cp_async_fence();
