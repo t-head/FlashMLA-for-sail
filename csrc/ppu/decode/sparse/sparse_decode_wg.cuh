@@ -17,6 +17,7 @@
 #pragma once
 
 #include "kerutils/host/host.h"
+#include "kerutils/common/api_compat.h"
 
 #include <cute/tensor.hpp>
 #include <climits>
@@ -71,7 +72,7 @@ __forceinline__ __device__ uint4 fp8_words_to_scaled_bf16x8_bits(
         return T::fp8_words_to_scaled_bf16x8_bits(first_word, second_word, scale2);
     } else {
         return fp8_words_to_scaled_bf16x8_bits(
-            first_word, second_word, __bfloat162float(__low2bfloat16(scale2)));
+            first_word, second_word, FLASH_MLA_BF162FLOAT(FLASH_MLA_LOW2BF16(scale2)));
     }
 }
 
@@ -163,7 +164,7 @@ __forceinline__ __device__ void quant_cache_fp4_async_issue(
         __ppu_pipeline_memcpy_async_zfill(slot+16+group*4,
             scales+(scale_idx&~3),4,valid?0:4,1);
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 template<int S,int E,typename T,bool FRONT_DRAIN,typename RawK>
 __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int tidx) {
@@ -178,7 +179,7 @@ __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int ti
         cutlass::arch::NamedBarrier::sync(256,
             static_cast<cutlass::arch::ReservedNamedBarriers>(1+(threadIdx.x>>8)));
     }
-    __pipeline_wait_prior(0);
+    FLASH_MLA_PIPE_WAIT_PRIOR(0);
     const auto *slot=quant_cache_fp4_async_slot<T>();
     #pragma unroll
     for(int group=0;group<2;++group) {
@@ -188,7 +189,7 @@ __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int ti
             const int scale_idx=(S+2*group)*4+old_lane;
             const uint8_t raw=uint8_t(scale_word>>((scale_idx&3)*8));
             const float scale=float(*reinterpret_cast<const __nv_fp8_e4m3*>(&raw));
-            const __nv_bfloat162 scale2=__float2bfloat162_rn(scale);
+            const __nv_bfloat162 scale2=FLASH_MLA_FLOAT2BF162_RN(scale);
             const uint32_t words[2]={packed.x,packed.y};
             #pragma unroll
             for(int half=0;half<2;++half) {
@@ -458,7 +459,7 @@ __forceinline__ __device__ void quant_cache_fp4_register_finish(RawK &raw_sK,int
             const int scale_idx=(S+2*group)*4+old_lane;
             const uint8_t raw=uint8_t(scale_word>>((scale_idx&3)*8));
             const float scale=float(*reinterpret_cast<const __nv_fp8_e4m3*>(&raw));
-            const __nv_bfloat162 scale2=__float2bfloat162_rn(scale);
+            const __nv_bfloat162 scale2=FLASH_MLA_FLOAT2BF162_RN(scale);
             const uint32_t words[2]={packed.x,packed.y};
             #pragma unroll
             for(int half=0;half<2;++half) {
@@ -2387,7 +2388,7 @@ __forceinline__ __device__ void finish_v32_optimized_k_tile(
     static_assert(T::kV32FP8 && Tile >= 0 && Tile < 9 && T::kBlockN == 32);
     static_assert(!Pair || (Tile < 8 && Tile % 2 == 0));
     const int row = tidx / 8, lane = tidx & 7;
-    const __ppu_bfloat162 scale_pair = __float2bfloat162_rn(scale);
+    const __ppu_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
     #pragma unroll
     for (int half = 0; half < (Pair ? 2 : 1); ++half) {
         uint4 output{};
@@ -2402,9 +2403,9 @@ __forceinline__ __device__ void finish_v32_optimized_k_tile(
                 const __hg_fp8x4_e4m3 fp8 = *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[word]);
                 const float4 values = (float4)fp8;
                 const __ppu_bfloat162 lo = __hmul2(
-                    __float22bfloat162_rn({values.x, values.y}), scale_pair);
+                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
                 const __ppu_bfloat162 hi = __hmul2(
-                    __float22bfloat162_rn({values.z, values.w}), scale_pair);
+                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
                 bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
                 bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
             }
@@ -2426,7 +2427,7 @@ struct V32DecodedPair { uint4 halves[2]; };
 __forceinline__ __device__ V32DecodedPair decode_v32_preloaded_pair(
     const uint4 &packed, float scale, bool valid) {
     V32DecodedPair decoded{};
-    const __ppu_bfloat162 scale_pair = __float2bfloat162_rn(scale);
+    const __ppu_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         if (valid) {
@@ -2438,9 +2439,9 @@ __forceinline__ __device__ V32DecodedPair decode_v32_preloaded_pair(
                 const __hg_fp8x4_e4m3 fp8 = *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[word]);
                 const float4 values = (float4)fp8;
                 const __ppu_bfloat162 lo = __hmul2(
-                    __float22bfloat162_rn({values.x, values.y}), scale_pair);
+                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
                 const __ppu_bfloat162 hi = __hmul2(
-                    __float22bfloat162_rn({values.z, values.w}), scale_pair);
+                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
                 bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
                 bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
             }
@@ -2878,8 +2879,8 @@ __forceinline__ __device__ void load_and_dequant_sparse_K_staged(
                     packed4 = __ldg(reinterpret_cast<const uint4*>(data));
                 }
                 const __ppu_bfloat162 scales_bf16x2[2] = {
-                    __float2bfloat162_rn(scales_fp4[0]),
-                    __float2bfloat162_rn(scales_fp4[1])
+                    FLASH_MLA_FLOAT2BF162_RN(scales_fp4[0]),
+                    FLASH_MLA_FLOAT2BF162_RN(scales_fp4[1])
                 };
                 const uint32_t words[4] = {packed4.x, packed4.y, packed4.z, packed4.w};
                 #pragma unroll
@@ -3737,11 +3738,11 @@ template<int QArrivals>
 __forceinline__ __device__ void wg_init_copy_barriers(
     __mbarrier_t *barrier_Q, __mbarrier_t *barriers_K0, __mbarrier_t *barriers_K1) {
     if (threadIdx.x == 0) {
-        __mbarrier_init(barrier_Q, QArrivals);
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, QArrivals);
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i) {
-            __mbarrier_init(&barriers_K0[i], 256);
-            __mbarrier_init(&barriers_K1[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
         }
     }
 }

@@ -14,6 +14,7 @@
 #include "params.h"
 #include "config.h"
 #include "kerutils/common/static_switch.h"
+#include "kerutils/common/api_compat.h"
 #include "kerutils/host/hardware_info.h"
 
 #include "traits.h"
@@ -1668,11 +1669,11 @@ flash_sparse_prefill_fwd_wg_kernel(__grid_constant__ const KernelParams params) 
 
     // Initialize TMA barriers
     if (threadIdx.x == 0) {
-        __mbarrier_init(barrier_Q, 32 * (T::kBlockM / T::kQRowsPerLoad));
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, 32 * (T::kBlockM / T::kQRowsPerLoad));
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i) {
-            __mbarrier_init(&barriers_K0[i], 256);
-            __mbarrier_init(&barriers_K1[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
         }
     }
     if (threadIdx.x < size(sM))

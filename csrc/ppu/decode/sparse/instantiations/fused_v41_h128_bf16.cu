@@ -1,5 +1,6 @@
 #include <type_traits>
 
+#include "kerutils/common/api_compat.h"
 #include "decode/sparse/sparse_decode_wg.cuh"
 #include "sparse/fused_v41_wi.cuh"
 #include "ppuxx/decode/combine/fused_v41.h"
@@ -78,8 +79,8 @@ struct FusedNativeDecodeTraits
         for(int word=0;word<2;++word) {
             const __nv_fp8x4_e4m3 vals4=*reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
             const float4 vals=(float4)vals4;
-            const __nv_bfloat162 lo=__hmul2(__float22bfloat162_rn({vals.x,vals.y}),scale2);
-            const __nv_bfloat162 hi=__hmul2(__float22bfloat162_rn({vals.z,vals.w}),scale2);
+            const __nv_bfloat162 lo=__hmul2(FLASH_MLA_FLOAT22BF162_RN({vals.x,vals.y}),scale2);
+            const __nv_bfloat162 hi=__hmul2(FLASH_MLA_FLOAT22BF162_RN({vals.z,vals.w}),scale2);
             out_bits[word*2]=*reinterpret_cast<const uint32_t*>(&lo);
             out_bits[word*2+1]=*reinterpret_cast<const uint32_t*>(&hi);
         }

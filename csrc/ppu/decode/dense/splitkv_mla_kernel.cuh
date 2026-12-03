@@ -16,6 +16,7 @@
 #include "params.h"
 #include "config.h"
 #include "kerutils/common/static_switch.h"
+#include "kerutils/common/api_compat.h"
 #include "kernel_traits.h"
 #include "utils.h"
 #include "kerutils/device/ppu/softmax.cuh"
@@ -1564,12 +1565,12 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
     // // Initialize TMA barriers
     if (threadIdx.x == 0)
     {
-        __mbarrier_init(barrier_Q, 32 * (T::kBlockM/T::kBlockMPerLoad));
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, 32 * (T::kBlockM/T::kBlockMPerLoad));
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i)
         {
-            __mbarrier_init(&barriers_K0[i], 32);
-            __mbarrier_init(&barriers_K1[i], 32);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 32);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 32);
         }
     }
     __syncthreads();
@@ -1858,12 +1859,12 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
             {
                 if (threadIdx.x == 0)
                 {
-                    __mbarrier_init(barrier_Q, 32 * (T::kBlockM/T::kBlockMPerLoad));
+                    FLASH_MLA_MBARRIER_INIT(barrier_Q, 32 * (T::kBlockM/T::kBlockMPerLoad));
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < 2; ++i)
                     {
-                        __mbarrier_init(&barriers_K0[i], 32);
-                        __mbarrier_init(&barriers_K1[i], 32);
+                        FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 32);
+                        FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 32);
                     }
                 }
                 __syncthreads();
