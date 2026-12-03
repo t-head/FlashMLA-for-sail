@@ -563,8 +563,9 @@ def test_native_fp8_rotated_query_contract():
             decode(**(args | unsupported))
 
 
+@pytest.mark.parametrize("rotated_q8", [False, True])
 @torch.inference_mode()
-def test_native_fp8_late_probability_peak():
+def test_native_fp8_late_probability_peak(rotated_q8):
     from flash_mla.fused_norm_rope_attn_rope_cast import NativeFP8SparseRows
 
     q, _, args, _ = make_case(tokens=1024, window=128, sparse=512, norm=False,
@@ -573,8 +574,10 @@ def test_native_fp8_late_probability_peak():
     q[..., 0] = 1.
     angles = args["cos_sin_cache"]
     angles[:, :32], angles[:, 32:] = 1., 0.
-    packed = permute_q(q).view(1024, 32, 64, 16).to(torch.float8_e4m3fn)
-    args.update(q=packed, use_fp8_compute=True, num_per_channels=4096,
+    projected = permute_q(q)
+    if rotated_q8:
+        projected = projected.view(1024, 32, 64, 16).to(torch.float8_e4m3fn)
+    args.update(q=projected, use_fp8_compute=True, num_per_channels=4096,
                 round_sf=False, use_tma_aligned_col_major_sf=False, use_packed_ue8m0=False)
     main, extra = args["k_cache"], args["extra_k_cache"]
     main.zero_()
@@ -589,7 +592,7 @@ def test_native_fp8_late_probability_peak():
     ids[:, -1] = 1
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result = decode(**args, sparse_rows=NativeFP8SparseRows())
+        result = decode(**args, sparse_rows=NativeFP8SparseRows() if rotated_q8 else None)
 
     for position in (511, 67):
         ids.zero_()

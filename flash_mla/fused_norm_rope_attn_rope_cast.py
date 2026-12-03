@@ -186,6 +186,12 @@ def decode(
             Setting it to "1" adds exponent headroom on recomputed tiles,
             which can change E4M3 rounding for low probabilities. All modes
             retain the supplied scalar Q and KV scales.
+            For a projected BF16 query with the same 1024 rows and 128+512
+            candidates, set FLASHMLA_NATIVE_FP8_BF16_Q_GUARD=1 at process
+            startup to enable strict exponent reuse. This option applies to
+            direct decode with a positive attention scale and the default or
+            strict guarded-softmax setting. Its speed depends on how often
+            later KV tiles raise the running score maximum.
         k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 and V4 use native FP8 rows
             of 656 and 584 bytes respectively. Both require SM89, 8 or 64 query heads, disabled Q norm,
             and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.

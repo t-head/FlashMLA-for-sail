@@ -418,14 +418,11 @@ template<class Traits, int BM, int ScoreValues, int Margin, class Scores, class 
 __device__ __forceinline__ void guarded_probability_tile(
         Scores& scores, Output& output, E4M3* probabilities, float* partial_max,
         float* partial_sum, float* running_max, float& running_sum, float* factors,
-        int* rescale, int tile, int wm, int wn, int lane, int r0, int r1, float scale) {
+        int* rescale, unsigned* votes, int tile, int wm, int wn, int lane, int r0, int r1, float scale) {
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     float owner_factor = 1.f;
     bool refresh = tile == 0;
-    // Prepared rows keep their validity bitmap with the indices. The eight
-    // words after the rescale flag are free for these warp votes.
-    auto* votes = reinterpret_cast<unsigned*>(rescale + 1);
     if (!refresh) {
         const unsigned clipped = publish_pv_fragments<Traits, BM, ScoreValues, true>(
             scores, probabilities, partial_sum, lane, wm, wn, r0, r1,
@@ -1297,9 +1294,16 @@ void mega_fp8_decode_kernel(Params p, int n_tiles) {
             }
         }
         if constexpr (Guarded) {
-            static_assert(EarlyKV && BM == 64 && QK_THREADS == Threads && !SingleTile);
+            static_assert(Scheduled && BM == 64 && QK_THREADS == Threads && !SingleTile);
+            // Prepared rows carry validity in their snapshot. Direct rows keep it
+            // immediately after sFlag, so put their two vote words after the bitmap.
+            auto* votes = reinterpret_cast<unsigned*>(sFlag + 1);
+            if constexpr (!Prepared) {
+                static_assert(ThreeStageBytes + 2 * sizeof(unsigned) <= 64 * 512 * sizeof(float));
+                votes += ThreeStageMaxIndices / 32;
+            }
             guarded_probability_tile<Traits, BM, ScoreValues, GuardMargin>(
-                acc_s, acc_o, pP, sPmax, sPsum, sRunMax, owner_sum, sScale, sFlag,
+                acc_s, acc_o, pP, sPmax, sPsum, sRunMax, owner_sum, sScale, sFlag, votes,
                 t, wm, wn, lane, r0, r1, qk_scale_log2);
         } else {
             if (tid < QK_THREADS) {
@@ -1748,6 +1752,23 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
 
 } // namespace
 
+int guarded_probability_margin() {
+    static const int margin = [] {
+        const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX");
+        if (!setting || std::strcmp(setting, "strict") == 0) return 0;
+        return std::strcmp(setting, "1") == 0 ? 4 : -1;
+    }();
+    return margin;
+}
+
+static bool use_strict_bf16_query_guard() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FLASHMLA_NATIVE_FP8_BF16_Q_GUARD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && guarded_probability_margin() == 0;
+}
+
 template<bool Channelwise>
 void launch_native_fp8(const Params& p) {
     const int width = ((p.topk + 63) / 64 + (p.extra_topk + 63) / 64) * 64;
@@ -1774,6 +1795,10 @@ void launch_native_fp8(const Params& p) {
             const bool scheduled = p.extra_topk == 512 && (sparse_verify || (p.topk == 256 && p.s_q == 1024));
             auto kernel = scheduled ? mega_fp8_decode_kernel<false, true, true, true, false, false, true>
                                     : mega_fp8_decode_kernel<false, true, true, true>;
+            if (scheduled && p.s_q == 1024 && p.topk == 128 && p.sm_scale > 0.f &&
+                use_strict_bf16_query_guard()) {
+                kernel = mega_fp8_decode_kernel<false, true, true, true, false, false, true, 0>;
+            }
             // The scheduled epilogue transposes the completed FP32 output in the retired KV arena.
             const int shared = scheduled ? 64 * 512 * sizeof(float) : ThreeStageShared;
             C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
@@ -1788,15 +1813,6 @@ void launch_native_fp8(const Params& p) {
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
     kernel<<<int64_t(p.s_q) * (p.h_q / 64), Threads, Shared, p.stream>>>(p, width / 64);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-int guarded_probability_margin() {
-    static const int margin = [] {
-        const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX");
-        if (!setting || std::strcmp(setting, "strict") == 0) return 0;
-        return std::strcmp(setting, "1") == 0 ? 4 : -1;
-    }();
-    return margin;
 }
 
 static bool is_large_sparse_verify(const Params& p, bool rotated_query) {
