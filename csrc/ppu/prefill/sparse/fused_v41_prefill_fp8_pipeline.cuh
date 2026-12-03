@@ -97,6 +97,16 @@ __device__ __forceinline__ void store_channelwise_fragment(const Params& p, int 
     auto* inverses = partial + 64;
     const int tid = warp * 32 + lane;
     const auto* rope = p.cos_sin_cache + int64_t(p.token_positions[token]) * 64;
+    // The last output warp rotates the same channels for all eight head groups.
+    float2 cosines[4], sines[4];
+    if (warp == 7) {
+        CUTE_UNROLL
+        for (int n = 0; n < 4; ++n) {
+            const int pair = n * 8 + (lane & 3) * 2;
+            cosines[n] = {rope[pair], rope[pair + 1]};
+            sines[n] = {rope[32 + pair], rope[33 + pair]};
+        }
+    }
     CUTE_UNROLL
     for (int g = 0; g < 8; ++g) {
         const int m = g / 2, j = 2 * (g & 1);
@@ -106,9 +116,8 @@ __device__ __forceinline__ void store_channelwise_fragment(const Params& p, int 
             float2 a{acc(j, m, n) * rs[g], acc(j + 4, m, n) * rs[g]};
             float2 b{acc(j + 1, m, n) * rs[g], acc(j + 5, m, n) * rs[g]};
             if (warp == 7) {
-                const int pair = n * 8 + (lane & 3) * 2;
-                a = rotate(a, rope[pair], -rope[32 + pair]);
-                b = rotate(b, rope[pair + 1], -rope[33 + pair]);
+                a = rotate(a, cosines[n].x, -sines[n].x);
+                b = rotate(b, cosines[n].y, -sines[n].y);
             }
             acc(j, m, n) = a.x;
             acc(j + 4, m, n) = a.y;
@@ -171,13 +180,33 @@ __device__ __forceinline__ void prepare_query(const Params& p, int token, QTile&
         } else {
             const cute::uint128_t lo = *reinterpret_cast<const cute::uint128_t*>(src);
             const cute::uint128_t hi = *reinterpret_cast<const cute::uint128_t*>(src + 8);
+            // Each query chunk shares eight rotation angles across its warp.
+            const int base = (dim - 448) / 2;
+            float cosines[8], sines[8];
+            if (reinterpret_cast<uintptr_t>(rope) % alignof(float2) == 0) {
+                CUTE_UNROLL
+                for (int i = 0; i < 8; i += 2) {
+                    const float2 c = *reinterpret_cast<const float2*>(rope + base + i);
+                    const float2 s = *reinterpret_cast<const float2*>(rope + 32 + base + i);
+                    cosines[i] = c.x;
+                    sines[i] = s.x;
+                    cosines[i + 1] = c.y;
+                    sines[i + 1] = s.y;
+                }
+            } else {
+                CUTE_UNROLL
+                for (int i = 0; i < 8; ++i) {
+                    cosines[i] = rope[base + i];
+                    sines[i] = rope[32 + base + i];
+                }
+            }
             auto* pairs = reinterpret_cast<uint16_t*>(&packed);
             CUTE_UNROLL
             for (int j = 0; j < 16; j += 2) {
                 const auto* half = reinterpret_cast<const cutlass::bfloat16_t*>(j < 8 ? &lo : &hi);
-                const int pair = (dim + j - 448) / 2;
+                const int pair = j / 2;
                 float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
-                x = rotate(x, rope[pair], rope[32 + pair]);
+                x = rotate(x, cosines[pair], sines[pair]);
                 pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(x);
             }
         }
