@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cutlass/float8.h>
 
+#include "kerutils/common/api_compat.h"
+
 #include "fused_v41.h"
 #include "fused_v41_output.cuh"
 #include "prefill/sparse/traits.h"
@@ -362,11 +364,11 @@ __forceinline__ __device__ void tile_body(const TileParams& params, int m_block_
     auto* barriers_K0 = plan.barriers_K0;
     auto* barriers_K1 = plan.barriers_K1;
     if (threadIdx.x == 0) {
-        __mbarrier_init(barrier_Q, 32 * (T::kBlockM / T::kQRowsPerLoad));
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, 32 * (T::kBlockM / T::kQRowsPerLoad));
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i) {
-            __mbarrier_init(&barriers_K0[i], 256);
-            __mbarrier_init(&barriers_K1[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
         }
     }
     __syncthreads();
@@ -665,7 +667,7 @@ __forceinline__ __device__ void CacheSupplier::load(
             alignas(16) typename T::InputT packed[8];
             if(valid && fp4) {
                 const uint4 values = flash::fp4_word_to_bf16x2_bits(uint32_t(bits));
-                const __ppu_bfloat162 scale2 = __float2bfloat162_rn(scale);
+                const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
                 auto* output = reinterpret_cast<__ppu_bfloat162*>(packed);
                 output[0] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.x), scale2);
                 output[1] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.y), scale2);

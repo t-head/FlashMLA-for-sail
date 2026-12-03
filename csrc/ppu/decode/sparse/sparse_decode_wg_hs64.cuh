@@ -28,6 +28,7 @@
 #include "decode/sparse/sparse_decode_wg.h"
 #include "kerutils/host/hardware_info.h"
 #include "kerutils/common/common.h"
+#include "kerutils/common/api_compat.h"
 #include "decode/sparse/sparse_decode_wg_traits.h"
 #include "kerutils/device/ppu/dequant.cuh"
 #include "acc_vreg_fraga.h"
@@ -839,7 +840,7 @@ using Hs64MbarPhase =
 // K1-high is issued and consumed by WG1. Wait every thread's committed
 // async group, then publish completion across all eight producer warps.
 __forceinline__ __device__ void hs64_wait_local_k1_high() {
-    __pipeline_wait_prior(0);
+    FLASH_MLA_PIPE_WAIT_PRIOR(0);
     cutlass::arch::NamedBarrier::sync(
         256, static_cast<cutlass::arch::ReservedNamedBarriers>(15));
 }
@@ -1049,7 +1050,7 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
         // half so independent PV/copy work can be woven before the low half.
         if constexpr (T::kUseEvenHighBank && LOCAL_LOW_GROUP) {
             // The even prologue publishes both halves through local groups.
-            __pipeline_wait_prior(0);
+            FLASH_MLA_PIPE_WAIT_PRIOR(0);
             cutlass::arch::NamedBarrier::sync(
                 256, static_cast<cutlass::arch::ReservedNamedBarriers>(6));
         } else if constexpr (LOCAL_HIGH_GROUP) {
@@ -1067,7 +1068,7 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
         // The K0 prologue consumes K8 from the low completion. Wait at the
         // same math boundary, before K8, preserving the original QK order.
         if constexpr (PHASE_IDX == 1 && LOCAL_LOW_GROUP && !T::kUseEvenHighBank) {
-            __pipeline_wait_prior(0);
+            FLASH_MLA_PIPE_WAIT_PRIOR(0);
             cutlass::arch::NamedBarrier::sync(
                 256, static_cast<cutlass::arch::ReservedNamedBarriers>(6));
         }
@@ -1092,7 +1093,7 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
         if constexpr (LOCAL_LOW_GROUP) {
             // The high-only wait left this low group in flight during QK4..8.
             // Publish completion to every WG1 reader before QK0..3.
-            __pipeline_wait_prior(0);
+            FLASH_MLA_PIPE_WAIT_PRIOR(0);
             __ppu_barrier_sync(15, 256, 15u);
         } else {
             while (!cutlass::arch::test_wait(&barriers[0], cur_phase, 1)) {
@@ -3726,7 +3727,7 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
         else flash::int8_to_bf16(codes, output, scale);
         hs64_store_v41_sm80_tile<T>(dst, token, dst_dim, output);
     } else {
-        const __ppu_bfloat162 scale2 = __float2bfloat162_rn(scale);
+        const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
         const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
         uint32_t output_words[8];
         #pragma unroll
@@ -3735,9 +3736,9 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
                 *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[i]);
             const float4 vals = (float4)vals4;
             const __ppu_bfloat162 lo = __hmul2(
-                __float22bfloat162_rn({vals.x, vals.y}), scale2);
+                FLASH_MLA_FLOAT22BF162_RN({vals.x, vals.y}), scale2);
             const __ppu_bfloat162 hi = __hmul2(
-                __float22bfloat162_rn({vals.z, vals.w}), scale2);
+                FLASH_MLA_FLOAT22BF162_RN({vals.z, vals.w}), scale2);
             output_words[i * 2] = *reinterpret_cast<const uint32_t*>(&lo);
             output_words[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
         }
@@ -3929,7 +3930,7 @@ __forceinline__ __device__ void hs64_store_v41_fp4_tile(
                 *reinterpret_cast<const __hg_fp8_e4m3*>(&scale_raw);
             scale = float(e4m3);
         }
-        const __ppu_bfloat162 scale2 = __float2bfloat162_rn(scale);
+        const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
         uint32_t output_words[8];
         const uint32_t words[2] = {uint32_t(packed), uint32_t(packed >> 32)};
         #pragma unroll
@@ -4045,7 +4046,7 @@ __forceinline__ __device__ void hs64_stage_v41_fp4_even(
             stage + 16384 + pass * 4096 + row * 32 + half * 16 + wide * 4,
             scale + half * 16 + wide * 4, 4, own_valid ? 0 : 4, 1);
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
 template<typename T, typename TensorLow, typename TensorHigh>
@@ -4054,7 +4055,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
     bool (&valid)[T::kGmemPasses]) {
     static_assert(T::kGmemPasses == 2 && T::kGmemThrPerTok == 8 &&
         typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096);
-    __pipeline_wait_prior(0);
+    FLASH_MLA_PIPE_WAIT_PRIOR(0);
     hs64_shared_exchange_sync<T>(6, 256);
     // All 32 warp lanes are active: bit 2 selects the owner's original pass,
     // bits 0..1 select a 16-value pair, and upper bits select the row.
@@ -4124,7 +4125,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
     }
     // Publish the expanded high bank to all readers.
     hs64_shared_exchange_sync<T>(6, 256);
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
 template<typename T>
@@ -4230,7 +4231,7 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_even(
         __ppu_pipeline_memcpy_async_zfill(scale_stage + pass * 512 + row * 16 + wide * 4,
             data + 512 + wide * 4, 4, own_valid ? 0 : 4, 1);
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
 template<typename T, typename TensorLow, typename TensorHigh>
@@ -4241,7 +4242,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp8_even_low(
     static_assert(kHs64V32PackedEven<T> ||
         ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kHasExtraKTile &&
          typename T::SmemLayoutKHigh4{}(32, 0) * sizeof(typename T::InputT) == 4096));
-    __pipeline_wait_prior(0);
+    FLASH_MLA_PIPE_WAIT_PRIOR(0);
     hs64_shared_exchange_sync<T>(6, 256);
     const int pass = (tidx & 4) ? 1 : 0;
     const int wide_lane = tidx & 3;
@@ -4309,7 +4310,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp8_even_high(
     }
     // Publish the expanded high bank to all readers.
     hs64_shared_exchange_sync<T>(6, 256);
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
 // Odd FP8 halves are staged in the raw Q6/Q7 cubes, which D512 caches in registers.
@@ -4354,7 +4355,7 @@ __forceinline__ __device__ void hs64_stage_v41_fp8_odd(
                 data + 512 + wide * 4, 4, own_valid ? 0 : 4, 1);
         }
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
 template<typename T, int S, typename TensorDst>
@@ -4439,7 +4440,7 @@ __forceinline__ __device__ void hs64_finish_v32_fp8_tile(
     uint4 output[2]{};
     if (valid) {
         // Round scales to BF16 before the BF16x2 product, not after an FP32 product.
-        const __nv_bfloat162 scale_pair = __float2bfloat162_rn(scale);
+        const __nv_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
         const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
         uint32_t bits[8];
         #pragma unroll
@@ -4447,9 +4448,9 @@ __forceinline__ __device__ void hs64_finish_v32_fp8_tile(
             const __nv_fp8x4_e4m3 fp8 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
             const float4 values = (float4)fp8;
             const __nv_bfloat162 lo = __hmul2(
-                __float22bfloat162_rn({values.x, values.y}), scale_pair);
+                FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
             const __nv_bfloat162 hi = __hmul2(
-                __float22bfloat162_rn({values.z, values.w}), scale_pair);
+                FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
             bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
             bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
         }
@@ -4817,7 +4818,7 @@ __forceinline__ __device__ void issue_K_load_bf16(
         static_assert((S == 0 && E == T::kStage1KTiles) ||
                       (S == T::kStage1KTiles &&
                        (E == T::kNumKTiles || (T::kHasExtraKTile && E == 8))));
-        __pipeline_commit();
+        FLASH_MLA_PIPE_COMMIT();
     } else {
         cutlass::arch::cpasync_barrier_arrive_noinc(barriers_K);
     }
@@ -5009,9 +5010,9 @@ __forceinline__ __device__ void hs64_load_packed_fp8_prolog(
             sK_buf, static_cast<TensorSK*>(nullptr), (tidx >> 3) + pass * T::kGmemTokPerPass,
             wide_lane * 2, row + wide_lane * 16, row + 512, is_valid[pass]);
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
     if constexpr (kLowLocal) {
-        __pipeline_commit();
+        FLASH_MLA_PIPE_COMMIT();
     } else {
         cutlass::arch::cpasync_barrier_arrive_noinc(barrier_low);
     }
@@ -5546,7 +5547,7 @@ __forceinline__ __device__ void wg0_subroutine(
                     precomp_ptr0, precomp_valid0);
             }
             if constexpr (!IS_BLK1_LAST) {
-                __pipeline_wait_prior(0);
+                FLASH_MLA_PIPE_WAIT_PRIOR(0);
             }
             cutlass::arch::NamedBarrier::sync(
                 256, static_cast<cutlass::arch::ReservedNamedBarriers>(6));
@@ -5625,7 +5626,7 @@ __forceinline__ __device__ void wg0_subroutine(
         if constexpr (T::kIsCrossCut && !IS_BLK0_LAST) {
             // Keep the original publication after all next-even writes.
             if constexpr (!IS_BLK1_LAST) {
-                __pipeline_wait_prior(0);
+                FLASH_MLA_PIPE_WAIT_PRIOR(0);
             }
             cutlass::arch::NamedBarrier::sync(
                 256, static_cast<cutlass::arch::ReservedNamedBarriers>(6));
@@ -5965,7 +5966,7 @@ __forceinline__ __device__ void wg1_subroutine(
     { hs64_shared_exchange_sync<T>(3, T::NUM_THREADS); }  // sP0Ready
 
     if constexpr (kStageOddFp8) {
-        __pipeline_wait_prior(0);
+        FLASH_MLA_PIPE_WAIT_PRIOR(0);
         hs64_finish_v41_fp8_odd<T, 4>(odd_stage, odd_scale_stage, cur_sK0,
                                       idx_in_warpgroup, precomp_valid0, precomp_ptr0);
         hs64_stage_v41_fp8_odd<T, 0>(odd_stage, odd_scale_stage, idx_in_warpgroup,
@@ -6047,7 +6048,7 @@ __forceinline__ __device__ void wg1_subroutine(
         else
             __ppu_barrier_sync(4, T::NUM_THREADS, 15u);
         if constexpr (kStageOddFp8) {
-            __pipeline_wait_prior(0);
+            FLASH_MLA_PIPE_WAIT_PRIOR(0);
             hs64_finish_v41_fp8_odd<T, 0>(odd_stage, odd_scale_stage, cur_sK0,
                                           idx_in_warpgroup, precomp_valid0, precomp_ptr0);
             hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
@@ -6098,7 +6099,7 @@ __forceinline__ __device__ void wg1_subroutine(
                 cur_k1_tile4.data(), (typename T::SmemLayoutKHigh4){});
             auto phase6_wait_and_issue_k0 = [&]() {
                 if constexpr (kHs64LocalOddLow<T>) {
-                    __pipeline_wait_prior(1);
+                    FLASH_MLA_PIPE_WAIT_PRIOR(1);
                     // Do not flush the still-pending low VMEM group here.
                     __ppu_barrier_sync(15, 256, 15u);
                 } else {
@@ -6299,7 +6300,7 @@ __forceinline__ __device__ void hs64_attention(
     static_assert(T::SharedMemoryPlan::kNumKBarriers == 2,
                   "HS64 expects exactly 2 K sub-stage barriers");
     if (threadIdx.x == 0) {
-        __mbarrier_init(barrier_Q, T::kQBarrierThreads);
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, T::kQBarrierThreads);
         CUTLASS_PRAGMA_UNROLL
         // Initialize two sub-stage barriers per block:
         //   barriers_Kx[0] → tiles 0-3 (dims 0-255) readiness
@@ -6307,8 +6308,8 @@ __forceinline__ __device__ void hs64_attention(
         // Count = 256: each barrier is loaded by exactly ONE warpgroup, so the
         // consumer reads data it wrote itself and there is no double-arrive.
         for (int i = 0; i < 2; ++i) {
-            __mbarrier_init(&barriers_K0[i], 256);
-            __mbarrier_init(&barriers_K1[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
         }
     }
     __syncthreads();  // ensure all threads see initialized mbarriers
@@ -7683,11 +7684,11 @@ __forceinline__ __device__ void hs64_attention(
             if (next_batch_idx <= end_idx) {
                 // Keep mbarrier reinit for split path (store_o<T,false> uses sO_addr)
                 if (threadIdx.x == 0) {
-                    __mbarrier_init(barrier_Q, T::kQBarrierThreads);
+                    FLASH_MLA_MBARRIER_INIT(barrier_Q, T::kQBarrierThreads);
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < 2; ++i) {
-                        __mbarrier_init(&barriers_K0[i], 256);
-                        __mbarrier_init(&barriers_K1[i], 256);
+                        FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+                        FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
                     }
                 }
                 __syncthreads();
