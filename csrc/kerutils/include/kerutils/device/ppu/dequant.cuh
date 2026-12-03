@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "utils.h"
+#include "kerutils/common/api_compat.h"
 
 namespace flash {
 
@@ -64,9 +65,9 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
     Tensor src_32b = recast<uint32_t>(src);
     Tensor dst_64b = recast<uint2>(dst);
     Tensor dst_bf16x2 = recast<__ppu_bfloat162>(dst);
-    __ppu_bfloat162 scale_bf16x2 = __float2bfloat162_rn(scale);
-    __ppu_bfloat162 dob = __float2bfloat162_rn(2.0);
-    __ppu_bfloat162 eps = __float2bfloat162_rn(-0.015625);
+    __ppu_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    __ppu_bfloat162 dob = FLASH_MLA_FLOAT2BF162_RN(2.0);
+    __ppu_bfloat162 eps = FLASH_MLA_FLOAT2BF162_RN(-0.015625);
     #pragma unroll
     for (int m = 0; m < size(src_32b); ++m) {
         uint32_t m0 = src_32b[m] & 0x00070007;
@@ -94,13 +95,13 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 #else
     auto dstv = recast<bf16x8>(dst);
     auto srcv = recast<fp8x8>(src);
-    __ppu_bfloat162 scale_bf162 = __float2bfloat162_rn(scale);
+    __ppu_bfloat162 scale_bf162 = FLASH_MLA_FLOAT2BF162_RN(scale);
 
     #define DEQUANT_FP8x4(OUTPUT_BF16_LO, OUTPUT_BF16_HI, FP8x4) \
     { \
         float4 fp32x4 = (float4)(FP8x4); \
-        OUTPUT_BF16_LO = __float22bfloat162_rn({fp32x4.x, fp32x4.y})*scale_bf162; \
-        OUTPUT_BF16_HI = __float22bfloat162_rn({fp32x4.z, fp32x4.w})*scale_bf162; \
+        OUTPUT_BF16_LO = FLASH_MLA_FLOAT22BF162_RN({fp32x4.x, fp32x4.y})*scale_bf162; \
+        OUTPUT_BF16_HI = FLASH_MLA_FLOAT22BF162_RN({fp32x4.z, fp32x4.w})*scale_bf162; \
     }
 
     #pragma unroll
@@ -119,7 +120,7 @@ template<typename Tensor0, typename Tensor1>
 __device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float scale) {
     auto words = recast<uint32_t>(src);
     auto output = recast<__ppu_bfloat162>(dst);
-    const __ppu_bfloat162 scale2 = __float2bfloat162_rn(scale);
+    const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
 #if ACOMPUTE_VERSION == 10000
     #pragma unroll
     for (int i = 0; i < size(words); ++i) {
@@ -163,7 +164,7 @@ __device__ __forceinline__ void int8_to_bf16_fp32_scale(Tensor0 src, Tensor1 dst
     for (int i = 0; i < size(output); ++i) {
         const float lo = float(values[2 * i]) * scale;
         const float hi = float(values[2 * i + 1]) * scale;
-        output[i] = __float22bfloat162_rn({lo, hi});
+        output[i] = FLASH_MLA_FLOAT22BF162_RN({lo, hi});
     }
 }
 
@@ -237,7 +238,7 @@ template <bool RegisterDecode, bool FloatKV, bool UsePackedFp4Selectors = false,
 __device__ __forceinline__ void fp4x16_to_bf16(
         uint64_t packed, Tensor0 dst, float scale, const uint32_t* lut) {
     auto dst_bf16x2 = recast<__ppu_bfloat162>(dst);
-    __ppu_bfloat162 scale_bf16x2 = __float2bfloat162_rn(scale);
+    __ppu_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
     if constexpr (RegisterDecode) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
