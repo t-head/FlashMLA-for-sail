@@ -399,29 +399,29 @@ __global__ __launch_bounds__(Threads, 2) void fused_prefill_fp8_pipeline(Params 
             const float2 lower = sum_pairs[tid], upper = sum_pairs[BM + tid];
             const float total = ((lower.x + upper.x) + lower.y) + upper.y;
             denominator = denominator * factors[tid] + total;
-            if (t + 1 == tiles) {
-                const float sum = denominator, m = running_max[tid];
-                const int64_t i = int64_t(token) * BM + tid;
-                if (p.max_logits)
-                    p.max_logits[i] = sum > 0.f ? m * float(M_LN2) : -INFINITY;
-                if (p.lse)
-                    p.lse[i] = sum > 0.f ? (m + log2f(sum * (1.f / P_SCALE))) * float(M_LN2) : INFINITY;
-                float den = sum;
-                if (p.attn_sink)
-                    den += exp2f(p.attn_sink[tid] * 1.4426950408889634f - m + LOG2_P_SCALE);
-                running_sum[tid] = den > 0.f && den == den ? 1.f / den : 0.f;
-            }
         }
         if (t != 0)
             rescale_output<Traits, BM>(out, factors, mi);
         accumulate_pv_direct(keys + (t % Slots) * TileBytes, probability, rp, mpv, out);
     }
+    if (tid < BM) {
+        const float sum = denominator, m = running_max[tid];
+        const int64_t i = int64_t(token) * BM + tid;
+        if (p.max_logits)
+            p.max_logits[i] = sum > 0.f ? m * float(M_LN2) : -INFINITY;
+        if (p.lse)
+            p.lse[i] = sum > 0.f ? (m + log2f(sum * (1.f / P_SCALE))) * float(M_LN2) : INFINITY;
+        float den = sum;
+        if (p.attn_sink)
+            den += exp2f(p.attn_sink[tid] * 1.4426950408889634f - m + LOG2_P_SCALE);
+        running_sum[tid] = den > 0.f && den == den ? 1.f / den : 0.f;
+    }
+    // Publish row inverses and retire the KV stage reused as output scratch.
     __syncthreads();
     float scales[8];
     CUTE_UNROLL
     for (int g = 0; g < 8; ++g)
         scales[g] = running_sum[g * 8 + mi];
-    __syncthreads();
     store_channelwise_fragment(p, token, out, scales, smem, warp, lane);
 }
 
