@@ -1384,7 +1384,8 @@ void mega_fp8_decode_kernel(Params p, int n_tiles) {
 
         if constexpr (!ThreeStage) flashmla_fp8_std::wait_next_kv(t, active_tiles);
     };
-    if constexpr (Guarded) {
+    // Only the final tile drains all KV copies and publishes the denominator.
+    if constexpr (Guarded || (Scheduled && !Prepared)) {
         for (int t = 0; t + 1 < active_tiles; ++t) visit_tile(t, Int<Interior>{});
         visit_tile(active_tiles - 1, Int<Final>{});
     } else {
