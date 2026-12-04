@@ -116,20 +116,16 @@ rounded up to 64; the combined padded width must be at most 2176. KV page
 bases and strides must be aligned to 16 bytes. FP4 extra KV is rejected.
 Prefill continues to use the existing implementation.
 
-On M890P, the H64 verify path with 1024 pre-rotated Q8 rows and SWA128 plus
-top-512 uses strict guarded softmax by default. Strict mode preserves the
-original FP8 probability rounding. Set
-`FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX=0` before launch to disable the guard or
-`FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX=1` to give recomputed tiles extra exponent
-headroom, which can change rounding for low probabilities.
+On M890P, native H64 verify selects the optimized schedule by default.
+Eligible SWA128 plus top-512 and standalone SWA128 shapes use FP16 PV accumulation.
 
 The input quantization contract uses scalar `q_scale` and `kv_scale`, both
 defaulting to 1.0. Both KV pools share the same `kv_scale`; tensor/block scales
 are unsupported. After BF16-rounded RoPE, Q is divided by `q_scale` and cast
 to E4M3 on chip. Optional RMSNorm is a per-head score multiplier, separate
 from quantization. QK uses `sm_scale * q_scale * kv_scale`, and PV output is
-multiplied by `kv_scale`. Softmax, denominators and accumulators remain FP32. The same
-kernel applies inverse RoPE to O and emits the WV-group-permuted FP8 output
+multiplied by `kv_scale`. Softmax exponentiation, denominators and QK accumulation
+use FP32. The same kernel applies inverse RoPE to O and emits the WV-group-permuted FP8 output
 with per-32 packed scales. No intermediate Q/KV/O tensor is written to HBM.
 
 This is approximate arithmetic: Q/P quantization can change outputs.
