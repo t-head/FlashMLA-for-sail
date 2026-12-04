@@ -133,7 +133,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         if constexpr (kResidentHeadGroups) return Kernel_traits::kSingleQuery;
         else return false;
     }();
-    constexpr int kFixedHeads = kGuardedPv && !kSingleQuery ? 64 : 0;
+    constexpr int kFixedHeads = kGuardedPv ? 64 : 0;
     const int num_heads = kFixedHeads == 0 ? params.h_q : kFixedHeads;
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
     constexpr bool kQkPvRoles = [] {
