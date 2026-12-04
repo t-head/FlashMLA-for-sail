@@ -60,12 +60,19 @@ inline bool has_h32n64_narrow_kv_offsets(const Params& p) {
         && last_offset <= std::numeric_limits<int32_t>::max();
 }
 
+inline bool has_h32n64_supported_softmax_scale(const Params& p) {
+    // The split-D softmax scales masked scores set to negative infinity.
+    return p.sm_scale_log2 >= std::numeric_limits<float>::min()
+        && p.sm_scale_log2 <= std::numeric_limits<float>::max();
+}
+
 inline bool use_h64_resident_head_prefill(const Params& p) {
     constexpr int max_stride = std::numeric_limits<int>::max();
     const bool supported_shape = (p.topk == 640 && p.s_q >= 20)
         || (p.topk == 1024 && p.s_q == 48);
     return p.arch == 89 && p.d_qk == 512 && p.h_q == 64 && supported_shape
         && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
+        && has_h32n64_supported_softmax_scale(p)
         && p.topk_length == nullptr && p.s_kv > 0
         && has_h32n64_aligned_inputs(p) && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
         && p.stride_q_s_q >= 64 * 512 && p.stride_q_s_q <= max_stride
@@ -90,6 +97,7 @@ inline bool use_h32n64_splitd_prefill(const Params& p) {
     const bool supported = p.arch == 89 && p.d_qk == 512 && p.h_q == 64
         && supported_rows && p.s_kv > 0
         && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
+        && has_h32n64_supported_softmax_scale(p)
         && p.topk_length == nullptr && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
         && p.stride_kv_s_kv % 8 == 0 && p.stride_q_s_q <= max_stride
         && p.stride_kv_s_kv <= max_stride && p.stride_indices_s_q <= max_stride;
