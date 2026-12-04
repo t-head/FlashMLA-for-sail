@@ -11,6 +11,7 @@ namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 template<bool Norm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& params, int grid_rows);
+bool try_fused_decode_hs64_head_split_wi(const Params& params, bool extra_fp4);
 void run_fused_decode_hs64_native_swa_k128(const Params& params, int grid_rows);
 void run_fused_decode_hs64_v32_k640(const Params& params, int grid_rows);
 bool try_fused_decode_hs64_v40(const Params& params, int grid_rows);
@@ -218,7 +219,7 @@ bool try_launch_hs64_decode_wi(const Params& p, int sm_count) {
     const bool m890 = p.arch == 89 && sm_count == 39;
     const bool sm80 = p.arch == 80 && !EnableNorm && ExtraFP4
         && !p.per_token_scale && !p.topk_length && !p.extra_topk_length;
-    if ((!m890 && !sm80) || p.s_q > 65535) return false;
+    if (!m890 && !sm80) return false;
 
     const bool has_extra = p.extra_topk > 0;
     const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
@@ -233,15 +234,14 @@ bool try_launch_hs64_decode_wi(const Params& p, int sm_count) {
         || (has_extra && (!aligned(p.extra_kv) || !cache_supported(
             p.extra_num_blocks, p.extra_page_block_size, extra_unit, p.stride_extra_kv_block)))) return false;
 
-    const auto offsets_fit = [&](int main_unit, int extra_cache_unit) {
-        using flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported;
-        return sparse_decode_hs64_v41_cache_range_supported(
-                   p.num_blocks, p.page_block_size, 528, main_unit, p.stride_kv_s_kv)
-            && (!has_extra || sparse_decode_hs64_v41_cache_range_supported(
-                    p.extra_num_blocks, p.extra_page_block_size, extra_bytes, extra_cache_unit,
-                    p.stride_extra_kv_block));
-    };
-    const bool narrow_offsets = offsets_fit(8, extra_unit);
+    if (m890 && fused::core_attn::try_fused_decode_hs64_head_split_wi(p, ExtraFP4)) return true;
+    if (p.s_q > 65535) return false;
+    using flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported;
+    const bool narrow_offsets = sparse_decode_hs64_v41_cache_range_supported(
+            p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv)
+        && (!has_extra || sparse_decode_hs64_v41_cache_range_supported(
+                p.extra_num_blocks, p.extra_page_block_size, extra_bytes, extra_unit,
+                p.stride_extra_kv_block));
 
     if (sm80) {
         if (!narrow_offsets || p.s_q < sm_count || p.topk != 128 || p.extra_topk != 512) return false;
@@ -265,14 +265,6 @@ bool try_launch_hs64_decode_wi(const Params& p, int sm_count) {
         && (p.s_q >= sm_count
             || (p.extra_topk <= std::max<int64_t>(512, int64_t(p.s_q) * 64)
                 && (!EnableNorm || p.s_q > 1 || p.extra_topk <= 256)));
-    const bool use_direct = !EnableNorm && ExtraFP4 && p.topk == 128 && p.extra_topk == 512
-        && p.s_q >= 8 && (narrow_offsets || offsets_fit(
-            flashmla::dsa::kHs64V41Fp8RowUnitBytes, flashmla::dsa::kHs64V41Fp4RowUnitBytes));
-    const bool prefer_direct = !narrow_offsets || (p.output_format == OutputFormat::BF16 && p.s_q < sm_count);
-    if (use_direct && (prefer_direct || !use_packed)) {
-        fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(p, std::min(p.s_q, sm_count));
-        return true;
-    }
     if (!use_packed) return false;
 
     fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<EnableNorm, ExtraFP4>(p);

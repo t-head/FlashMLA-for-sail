@@ -1,12 +1,24 @@
 #pragma once
 
 #include <cutlass/numeric_types.h>
+#include "kerutils/common/api_compat.h"
 #include "ppu/sparse/fused_v41.h"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::output {
 
 __forceinline__ __device__ float quant_scale(float amax, core_attn::OutputFormat format) {
     return format == core_attn::OutputFormat::INT8 ? amax / 127.0f : amax / 448.0f;
+}
+
+struct Block32Scale {
+    uint32_t exponent;
+    float inverse;
+};
+
+__forceinline__ __device__ Block32Scale block32_scale(float amax, core_attn::OutputFormat format) {
+    const float scale = quant_scale(amax, format);
+    const uint32_t exponent = ((__float_as_uint(scale) - 1u) >> 23) + 1u;
+    return {exponent, __uint_as_float((254u - exponent) << 23)};
 }
 
 __forceinline__ __device__ uint8_t pack_int8(float scaled) {
@@ -19,5 +31,13 @@ __forceinline__ __device__ uint8_t pack_int8(float scaled) {
 __forceinline__ __device__ void store_bf16(uint8_t* out, int64_t element_offset, float value) {
     reinterpret_cast<cutlass::bfloat16_t*>(out)[element_offset] = cutlass::bfloat16_t(value);
 }
+
+#if ACOMPUTE_VERSION >= 10500
+__forceinline__ __device__ void store_bf16(__ppu_bfloat162* out, int pair_offset, float2 value) {
+    value.x = value.x == value.x ? value.x : 0.f;
+    value.y = value.y == value.y ? value.y : 0.f;
+    out[pair_offset] = FLASH_MLA_FLOAT22BF162_RN(value);
+}
+#endif
 
 }
