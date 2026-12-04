@@ -171,6 +171,11 @@ void launch_fused(const Params& p) {
     if constexpr (Mode == FwdMode::Prefill && Heads == 64) {
         const bool aligned_kv = (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0;
         if constexpr (!EnableNorm) {
+            if ((fused::core_attn::use_h64_resident_head_prefill(p) ||
+                 fused::core_attn::use_h32n64_splitd_prefill(p)) && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
+                return;
+            }
             if (p.arch == 80 && !p.per_token_scale && p.s_q == 1 && p.topk == 640
                 && p.topk_length == nullptr && aligned_kv) {
                 fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);

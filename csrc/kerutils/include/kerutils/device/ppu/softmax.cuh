@@ -497,4 +497,88 @@ struct SoftmaxBetweenWarps {
 
 };
 
+// The two D groups retain different eight-head halves of each QK fragment.
+// Each lane owns one row, eight columns in each N64 panel, and a partial sum.
+struct M32PairedSoftmax {
+    float row_max = -INFINITY;
+    float row_sum = 0.f;
+
+    template<bool IsFirst, bool ContiguousN, typename Scores, typename WarpRows, typename RowScale,
+             typename P, typename PublishFirstP>
+    __forceinline__ __device__ void update(
+        const Scores& scores_a, const Scores& scores_b, WarpRows& smem_row_via_warp,
+        RowScale& smem_row_scale, P& p_a, P& p_b, float scale, int warp_idx, int lane_idx,
+        PublishFirstP publish_first_p, int max_barrier = 1) {
+        CUTE_STATIC_ASSERT_V(size<0>(scores_a) == _4{});
+        CUTE_STATIC_ASSERT_V(size<1>(scores_a) == _2{});
+        using PAtom = decltype(composition(Swizzle<3, 3, 3>{},
+            Layout<Shape<_32, _64>, Stride<_64, _1>>{}));
+        using PLayout = decltype(tile_to_shape(PAtom{}, Shape<_32, _64>{}));
+        static_assert(std::is_same_v<std::decay_t<decltype(p_a.layout())>, PLayout>);
+        const int m_warp = warp_idx & 1;
+        const int n_warp = (warp_idx & 3) >> 1;
+        const int d_group = warp_idx >> 2;
+        const int row = 16 * m_warp + 8 * d_group + lane_idx / 4;
+        const bool quad_leader = lane_idx % 4 == 0;
+
+        const float max_prev = row_max;
+        MaxOp<float> max_op;
+        const auto max_for_column = [&](auto col) {
+            return max_op(max_op(scores_a(col, _0{}), scores_a(col, _1{})),
+                          max_op(scores_b(col, _0{}), scores_b(col, _1{})));
+        };
+        const float max_01 = max_op(max_for_column(_0{}), max_for_column(_1{}));
+        const float max_23 = max_op(max_for_column(_2{}), max_for_column(_3{}));
+        float max_local = max_op(max_op(max_01, max_23), IsFirst ? -INFINITY : max_prev);
+        max_local = Allreduce<4>::run(max_local, max_op);
+        if (quad_leader) smem_row_via_warp(row, n_warp) = max_local;
+        asm volatile("ppu.bar.sync %0, %1;" :: "r"(max_barrier + m_warp), "r"(128) : "memory");
+        row_max = max_op(max_local, smem_row_via_warp(row, n_warp ^ 1));
+
+        // Keep an all-masked row's probability zero and its maximum at -infinity.
+        const float max_safe = row_max == -INFINITY ? 0.f : row_max;
+        if constexpr (IsFirst) {
+            row_sum = 0.f;
+        } else {
+            const float correction = exp2f((max_prev - max_safe) * scale);
+            row_sum *= correction;
+            if (quad_leader && n_warp == 0) {
+                const int scale_row = 16 * m_warp + 2 * (lane_idx / 4) + d_group;
+                smem_row_scale(scale_row) = correction;
+            }
+        }
+
+        const float max_scaled = row_max == -INFINITY ? 0.f : row_max * scale;
+        constexpr int kWarpColumns = ContiguousN ? 32 : 16;
+        constexpr int kRepeatColumns = ContiguousN ? 16 : 32;
+        const int col_swizzled = (kWarpColumns * n_warp + 2 * (lane_idx & 3)) ^ ((row & 7) * 8);
+        auto write_panel = [&](const Scores& scores, P& p) {
+            auto* dst = reinterpret_cast<uint32_t*>(cute::raw_pointer_cast(p.data())) + row * 32;
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                #pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int v = pair * 2;
+                    #ifdef UNFUSE_FMA
+                    const float low = exp2f(__fmul_rn(scores(v, n), scale) - max_scaled);
+                    const float high = exp2f(__fmul_rn(scores(v + 1, n), scale) - max_scaled);
+                    #else
+                    const float low = exp2f(scores(v, n) * scale - max_scaled);
+                    const float high = exp2f(scores(v + 1, n) * scale - max_scaled);
+                    #endif
+                    row_sum += low;
+                    row_sum += high;
+                    uint32_t packed;
+                    asm("cvt.rn.bf16x2.f32 %0, %2, %1;"
+                        : "=r"(packed) : "f"(low), "f"(high));
+                    dst[(col_swizzled ^ (kRepeatColumns * n + 8 * pair)) >> 1] = packed;
+                }
+            }
+        };
+        write_panel(scores_a, p_a);
+        publish_first_p();
+        write_panel(scores_b, p_b);
+    }
+};
+
 } // namespace flash

@@ -187,6 +187,11 @@ using H8BaseTraits = Flash_fwd_kernel_traits<
     true, false, 1, 1, 32, 2, 2, false, false,
     Flash_kernel_traits<false, cutlass::bfloat16_t>>;
 
+using H32N64SplitDBaseTraits = Flash_fwd_kernel_traits<
+    512, 32, 64, 8, false, false, cutlass::bfloat16_t, 512,
+    true, false, 2, 1, 64, 2, 4, false, false,
+    Flash_kernel_traits<false, cutlass::bfloat16_t>>;
+
 // N64 needs 64 independent gather rows: eight threads per row, 512 total.
 // Keep four QK warps and use all sixteen warps for the PV columns.
 using H8WideM8Traits = Flash_fwd_kernel_traits<
@@ -281,7 +286,7 @@ struct FusedV32H8FixedTopKPrefillParams : FusedSmallPrefillParams<true> {
 static_assert(sizeof(FusedV32H8FixedTopKPrefillParams) == sizeof(FusedSmallPrefillParams<true>));
 
 template<typename Base, bool Norm, bool H8, bool Thin, bool SplitHeads,
-         bool Channelwise, OutputFormat Format, bool DirectV32 = false>
+         bool Channelwise, OutputFormat Format, bool DirectV32 = false, bool SplitQD = false>
 struct FusedSmallPrefillCore : Base {
     using PrefillParams = std::conditional_t<SplitHeads,
         FusedH64SingleQueryPrefillParams<Channelwise>, std::conditional_t<DirectV32,
@@ -290,25 +295,53 @@ struct FusedSmallPrefillCore : Base {
     static constexpr bool kPerTokenScale = Channelwise;
     static constexpr bool kSplitHeads = SplitHeads;
     static constexpr bool kV32 = Base::kHeadDim == 576;
+    static constexpr bool kM32 = Base::kBlockM == 32;
+    static constexpr bool kSplitQD = SplitQD;
+    static constexpr bool kResidentHeadGroups = false;
+    static constexpr bool kNarrowSlotOffsets = false;
+    static constexpr bool kAssumeAlignedInputs = false;
     static constexpr bool kPublishFusedOutputValidity = DirectV32 && ACOMPUTE_VERSION >= 10500;
-    static constexpr size_t kStdSmemEnd = Base::kSmemSize + 2 * Base::kBlockN * sizeof(bool);
+    static constexpr size_t kKVBankBytes = Base::kSmemKVSize / 2;
+    static constexpr size_t kStdSmemEnd = Base::kSmemSize
+        + (kSplitQD ? kKVBankBytes + Base::kSmemPSize : 0)
+        + (kSplitQD ? 3 : 2) * Base::kBlockN * sizeof(bool);
     static constexpr size_t kScratchOffset = (kStdSmemEnd + 15) / 16 * 16;
     static constexpr int kQParts = Base::kHeadDim / 16;
     static constexpr size_t kScratchBytes = (H8 ? 8 * 8 + Base::kBlockM : Base::kBlockM * (kQParts + 1)) * sizeof(float);
+    static constexpr size_t kSplitQDScoresBytes = kSplitQD ? Base::kBlockM * Base::kBlockN * sizeof(float) : 0;
+    static constexpr size_t kFinalOScaleOffset = kScratchOffset + Base::kBlockM * sizeof(bool)
+        + (Base::kBlockM / 8) * Base::kNWarps * sizeof(float);
     static constexpr size_t kStageBytes = Base::kBlockM * Base::kHeadDimV * sizeof(float);
-    static constexpr size_t kSmallSmemBytes = std::max(
-        kScratchOffset + (H8 && !Norm ? Base::kBlockM * sizeof(bool) : kScratchBytes), kStageBytes);
+    static constexpr size_t kSmemBeforeSlotCache = std::max(
+        kScratchOffset + std::max(H8 && !Norm ? Base::kBlockM * sizeof(bool) : kScratchBytes,
+                                  kSplitQDScoresBytes), kStageBytes);
+    static constexpr int kPairedTopK = 640;
+    static constexpr size_t kSlotCacheOffset = kSmemBeforeSlotCache;
+    static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * sizeof(int64_t);
+    static constexpr size_t kSlotMaskEnd = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
+    static constexpr size_t kSecondScoreOffset = (kSlotMaskEnd + 15) / 16 * 16;
+    static constexpr size_t kStagedRoPEOffset = kSecondScoreOffset + kSplitQDScoresBytes;
+    static constexpr size_t kSmallSmemBytes = kSplitQD
+        ? kStagedRoPEOffset + 64 * sizeof(float) : kSmemBeforeSlotCache;
 
     static_assert(!Thin || (H8 && !Norm));
     static_assert(!SplitHeads || (Thin && !kPerTokenScale));
-    static_assert(Base::kBlockM == (Thin ? 8 : 16));
+    static_assert(kM32 || Base::kBlockM == (Thin ? 8 : 16));
+    static_assert(!kM32 || (!Norm && !H8 && !Thin && !SplitHeads && !kV32 &&
+                  Channelwise && Format == OutputFormat::FP8 && Base::kBlockN == 64));
+    static_assert(!kSplitQD || (kM32 && kKVBankBytes == 64 * 1024
+        && Base::kSmemQSize % 1024 == 0));
+    static_assert(!kSplitQD || kPairedTopK * sizeof(int32_t) <= kKVBankBytes);
+    static_assert(!kSplitQD || (kSlotCacheOffset % 16 == 0 && kStagedRoPEOffset % 16 == 0));
+    static_assert(!kSplitQD || (kFinalOScaleOffset % alignof(float) == 0 &&
+        kFinalOScaleOffset + Base::kBlockM * sizeof(float) <= kScratchOffset + kSplitQDScoresBytes));
     static_assert(Base::kBlockN == 32 || Base::kBlockN == 64);
-    static_assert(Base::kNThreads == (Base::kBlockN == 32 ? 256 : 512));
+    static_assert(Base::kNThreads == (Base::kBlockN == 32 || kM32 ? 256 : 512));
     static_assert(!kV32 || (H8 && !Norm && !Thin && !SplitHeads && Channelwise));
     static_assert(!DirectV32 || (kV32 && Base::kBlockN == 32
                   && Base::kSmemQSize >= Base::kNWarps * sizeof(float) + 8 * sizeof(bool)));
     static_assert(!Base::Is_Q_in_regs && !Base::Share_Q_K_smem && !Base::QKV_FP8);
-    static_assert(Base::AtomLayoutQ == 1 && Base::AtomLayoutP == 1
+    static_assert(Base::AtomLayoutQ == (kSplitQD ? 2 : 1) && Base::AtomLayoutP == 1
                   && Base::kNWarps0 == (Base::kBlockN == 32 ? 2 : 4));
     static_assert((Base::kHeadDim == 512 || kV32) && Base::kHeadDimV == 512);
     static_assert(std::is_same_v<typename Base::SmemLayoutQ,
@@ -317,10 +350,13 @@ struct FusedSmallPrefillCore : Base {
     static_assert(small_prefill::vector_q_layout<Base>());
     static_assert(small_prefill::unique_stat_rows<Base>());
     static_assert(cute::cosize(typename Base::SmemLayoutO{}) * sizeof(float) == kStageBytes);
-    static_assert(kV32 || ((Thin || kStdSmemEnd == (H8 ? 83584 : 150720)) && kScratchOffset == kStdSmemEnd));
-    static_assert(kStageBytes == (Thin ? 16 : 32) * 1024 && kStageBytes <= Base::kSmemQSize + Base::kSmemKVSize / 2);
+    static_assert(kV32 || kM32 || ((Thin || kStdSmemEnd == (H8 ? 83584 : 150720)) &&
+                  kScratchOffset == kStdSmemEnd));
+    static_assert(!kM32 || (kStageBytes == 64 * 1024 && kScratchOffset == kStdSmemEnd));
+    static_assert(kM32 || kStageBytes == (Thin ? 16 : 32) * 1024);
+    static_assert(kStageBytes <= Base::kSmemQSize + Base::kSmemKVSize / 2);
     static_assert(kScratchOffset >= kStageBytes
-                  && (kV32 || Thin || kSmallSmemBytes == (H8 ? (Norm ? 83904 : 83600) : 152832)));
+                  && (kV32 || kM32 || Thin || kSmallSmemBytes == (H8 ? (Norm ? 83904 : 83600) : 152832)));
     // Thin has 256 Q chunks and 512 threads; the upper half is idle only
     // during Q loading and joins every subsequent CTA barrier.
     static_assert(kV32 || Base::kBlockM * kQParts % Base::kNThreads == 0
@@ -330,6 +366,52 @@ struct FusedSmallPrefillCore : Base {
     static_assert(!Thin || (kStdSmemEnd == 140960 && kScratchOffset == 140960
                           && kSmallSmemBytes == 140968));
     static_assert(kSmallSmemBytes <= 256 * 1024);
+
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+    template<typename TensorQ>
+    static __forceinline__ __device__ void stage_splitd_q(
+        TensorQ& q, const typename Base::InputT* query, int heads, int m_block, int tidx) {
+        static_assert(kSplitQD && !Norm && Base::kBlockM == 32 && Base::kHeadDim == 512);
+        const int warp = tidx / 32;
+        const int lane = tidx % 32;
+        const int row = (warp & 1) * 16 + lane / 2;
+        const int head = m_block * Base::kBlockM + row;
+        const int chunk = (warp >> 1) * 16 + (lane & 1) * 8;
+        auto* dst = cute::raw_pointer_cast(q.data());
+        #pragma unroll
+        for (int cube = 0; cube < Base::kHeadDim / 64; ++cube) {
+            const int dim = cube * 64 + chunk;
+            const int src = (dim / 16) * heads * 16 + head * 16 + dim % 16;
+            const int offset = cute::Swizzle<Base::kSwizzle, 3, 3>{}(q.layout()(row, dim));
+            __ppu_pipeline_memcpy_async_zfill(dst + offset, query + src, 16, 0, 1);
+        }
+    }
+
+    template<typename TensorQ>
+    static __forceinline__ __device__ void rotate_staged_splitd_q(
+        TensorQ& q, const float* rope, int tidx) {
+        using Element = typename Base::InputT;
+        const int warp = tidx / 32;
+        const int lane = tidx % 32;
+        const int row = (warp & 1) * 16 + lane / 2;
+        const int chunk = (warp >> 1) * 16 + (lane & 1) * 8;
+        const int offset = cute::Swizzle<Base::kSwizzle, 3, 3>{}(
+            q.layout()(row, Base::kHeadDim - 64 + chunk));
+        auto* dst = reinterpret_cast<uint4*>(cute::raw_pointer_cast(q.data()) + offset);
+        const uint4 raw = *dst;
+        const auto* elements = reinterpret_cast<const Element*>(&raw);
+        alignas(16) Element packed[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const int pair = (chunk + j) / 2;
+            const float2 x = small_prefill::apply_rope(
+                float2{float(elements[j]), float(elements[j + 1])}, rope[pair], rope[32 + pair]);
+            packed[j] = Element(x.x);
+            packed[j + 1] = Element(x.y);
+        }
+        *dst = *reinterpret_cast<const uint4*>(packed);
+    }
+#endif
 
     template<typename KT, typename TensorQ>
     static __forceinline__ __device__ void load_fused_q(
@@ -464,6 +546,161 @@ struct FusedSmallPrefillCore : Base {
         }
     }
 
+    template<typename KT, bool SeparatePvRole = false, typename AccO>
+    static __forceinline__ __device__ void store_splitd_register_output(
+        const PrefillParams& params, AccO& acc_o, char* smem, int tidx, int m_block,
+        int64_t s_q_idx, bool use_staged_rope = false) {
+        using namespace cute;
+        const auto& p = params.fused;
+        constexpr auto format = Format;
+        const auto* valid = reinterpret_cast<const bool*>(smem + KT::kScratchOffset);
+        const int warp = tidx / 32;
+        using Mma = typename KT::TiledMma;
+        using NativeCLayout = Layout<Shape<Shape<_4, _8>, Shape<_2, _2, _2>>,
+            Stride<Stride<_32, _1>, Stride<_16, _8, _128>>>;
+        using NativeMma = TiledMMA<typename Mma::Atom,
+            Layout<Shape<_1, _8, _1>>, Tile<_16, _128, _16>>;
+        static_assert(std::is_same_v<typename Mma::LayoutC_TV, NativeCLayout>);
+        static_assert(std::is_same_v<Mma, NativeMma>);
+        CUTE_STATIC_ASSERT_V(size<0>(acc_o) == _8{});
+        CUTE_STATIC_ASSERT_V(size<1>(acc_o) == _2{});
+        CUTE_STATIC_ASSERT_V(size<2>(acc_o) == _4{});
+        constexpr int kGroups = KT::kBlockM / 8;
+        static_assert(KT::kBlockM == 32 && KT::kNWarps == 8);
+        static_assert(KT::kBlockM * sizeof(bool) % alignof(float) == 0);
+        static_assert(KT::kBlockM * sizeof(bool) + kGroups * KT::kNWarps * sizeof(float)
+                      <= kSplitQDScoresBytes);
+        // Retire the score exchange. Row validity stays at the start of its scratch.
+        auto* partials = reinterpret_cast<float*>(smem + KT::kScratchOffset + KT::kBlockM * sizeof(bool));
+        const int lane = tidx % 32;
+        // The final stats barrier published every flag. Each warp reads all
+        // rows, so both epilogue paths keep full-warp amax reductions.
+        const bool all_rows_live = __ballot_sync(0xffffffffu, valid[lane]) == 0xffffffffu;
+        const int row_in_group = lane / 4;
+        const int pair_in_atom = lane % 4;
+        const bool has_rope = warp >= 4;
+        float2 cos_pair{}, neg_sin_pair{};
+        if (has_rope) {
+            const int pair = (warp - 4) * 8 + pair_in_atom;
+            if (use_staged_rope) {
+                const auto* rope = reinterpret_cast<const float*>(smem + KT::kStagedRoPEOffset);
+                cos_pair = {rope[pair], rope[pair + 4]};
+                neg_sin_pair = {-rope[32 + pair], -rope[36 + pair]};
+            } else {
+                const int position = __ldg(p.token_positions + s_q_idx);
+                const float* rope = p.cos_sin_cache + int64_t(position) * 64;
+                cos_pair = {__ldg(rope + pair), __ldg(rope + pair + 4)};
+                neg_sin_pair = {-__ldg(rope + 32 + pair), -__ldg(rope + 36 + pair)};
+            }
+        }
+
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+        constexpr bool kBatchWarpMax = KT::kNarrowSlotOffsets;
+#else
+        constexpr bool kBatchWarpMax = false;
+#endif
+        float group_amax[kGroups];
+        const auto prepare_output = [&](auto all_live) {
+            constexpr bool kAllRowsLive = decltype(all_live)::value;
+            // An MMA accumulator has two row groups, each with a low/high pair.
+            for_each(make_seq<kGroups>{}, [&](auto group) {
+                constexpr int g = decltype(group)::value;
+                constexpr int m = g / 2;
+                constexpr int i = (g % 2) * 2;
+                const bool live = kAllRowsLive || valid[g * 8 + row_in_group];
+                float amax_low0 = 1e-4f, amax_low1 = 0.0f;
+                float amax_high0 = 0.0f, amax_high1 = 0.0f;
+                for_each(make_seq<4>{}, [&](auto n) {
+                    float2 low = live ? float2{acc_o(i, m, n), acc_o(i + 1, m, n)}
+                                      : float2{0.0f, 0.0f};
+                    float2 high = live ? float2{acc_o(i + 4, m, n), acc_o(i + 5, m, n)}
+                                       : float2{0.0f, 0.0f};
+                    if constexpr (decltype(n)::value == 3) {
+                        if (has_rope && live) {
+                            low = small_prefill::apply_rope(low, cos_pair.x, neg_sin_pair.x);
+                            high = small_prefill::apply_rope(high, cos_pair.y, neg_sin_pair.y);
+                        }
+                    }
+                    acc_o(i, m, n) = low.x;
+                    acc_o(i + 1, m, n) = low.y;
+                    acc_o(i + 4, m, n) = high.x;
+                    acc_o(i + 5, m, n) = high.y;
+                    amax_low0 = fmaxf(amax_low0, fabsf(low.x));
+                    amax_low1 = fmaxf(amax_low1, fabsf(low.y));
+                    amax_high0 = fmaxf(amax_high0, fabsf(high.x));
+                    amax_high1 = fmaxf(amax_high1, fabsf(high.y));
+                });
+                const float amax = fmaxf(fmaxf(amax_low0, amax_low1), fmaxf(amax_high0, amax_high1));
+                if constexpr (kBatchWarpMax) {
+                    group_amax[g] = amax;
+                } else {
+                    const float warp_max = __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(amax)));
+                    if (lane == 0) partials[g * KT::kNWarps + warp] = warp_max;
+                }
+            });
+        };
+        if (all_rows_live) {
+            prepare_output(_1{});
+        } else {
+            prepare_output(_0{});
+        }
+        if constexpr (kBatchWarpMax) {
+            // Reduce all groups with full warps, then publish from one lane per warp.
+            for_each(make_seq<kGroups>{}, [&](auto group) {
+                constexpr int g = decltype(group)::value;
+                group_amax[g] = __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(group_amax[g])));
+            });
+            if (lane == 0) {
+                for_each(make_seq<kGroups>{}, [&](auto group) {
+                    constexpr int g = decltype(group)::value;
+                    partials[g * KT::kNWarps + warp] = group_amax[g];
+                });
+            }
+        }
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+        if constexpr (SeparatePvRole) {
+            __ppu_wait_tsmcnt(0);
+            __ppu_barrier_sync(flash::SparsePrefillQkPvBarriers::kPvOnly, KT::kNThreads, 15u);
+        } else if constexpr (KT::kResidentHeadGroups) {
+            __ppu_wait_tsmcnt(0);
+            __ppu_barrier_sync(m_block == 0 ? 13 : 15, KT::kNThreads, 15u);
+        } else
+#endif
+        {
+            __syncthreads();
+        }
+
+        float amax = partials[lane];
+        #pragma unroll
+        for (int delta = KT::kNWarps / 2; delta > 0; delta /= 2)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, KT::kNWarps));
+        const float scale = output::quant_scale(amax, format);
+        const float inverse = 1.0f / scale;
+        if (warp == 0 && lane % KT::kNWarps == 0) {
+            const int global_group = m_block * kGroups + lane / KT::kNWarps;
+            reinterpret_cast<float*>(p.out_sf)[s_q_idx * p.stride_out_sf_token
+                + int64_t(global_group) * p.stride_out_sf_group] = scale;
+        }
+
+        for_each(make_seq<kGroups>{}, [&](auto group) {
+            constexpr int g = decltype(group)::value;
+            constexpr int m = g / 2;
+            constexpr int i = (g % 2) * 2;
+            const float group_inverse = __shfl_sync(0xffffffff, inverse, g * KT::kNWarps);
+            const int64_t group_offset = s_q_idx * params.h_q * 512
+                + (m_block * kGroups + g) * 4096 + row_in_group * 32;
+            for_each(make_seq<4>{}, [&](auto n) {
+                const int col = warp * 16 + decltype(n)::value * 128;
+                const int offset = (col / 32) * 256 + col % 32 + pair_in_atom * 2;
+                auto* dst = reinterpret_cast<uint16_t*>(p.out_fp8 + group_offset + offset);
+                dst[0] = small_prefill::fp8_pair_from_float(
+                    acc_o(i, m, n) * group_inverse, acc_o(i + 1, m, n) * group_inverse);
+                dst[4] = small_prefill::fp8_pair_from_float(
+                    acc_o(i + 4, m, n) * group_inverse, acc_o(i + 5, m, n) * group_inverse);
+            });
+        });
+    }
+
     template<typename KT, typename AccO, typename LSE, typename MLogits>
     static __forceinline__ __device__ void store_fused_output(
         const PrefillParams& params, AccO& acc_o, const LSE& lse, const MLogits& mlogits,
@@ -505,6 +742,11 @@ struct FusedSmallPrefillCore : Base {
         if (!H8 || topk_length == 0) {
             flash::cp_async_wait<0>();
             __syncthreads();
+        }
+
+        if constexpr (kSplitQD && ACOMPUTE_VERSION >= 10500) {
+            store_splitd_register_output<KT>(params, acc_o, smem, tidx, m_block, s_q_idx);
+            return;
         }
 
         if constexpr (kRegisterOutput) {
@@ -791,16 +1033,77 @@ template<bool Wide, bool Direct>
 using FusedV32H8PrefillTraits = FusedSmallPrefillCore<
     small_prefill::V32H8Traits<Wide>, false, true, false, false, true, OutputFormat::FP8, Direct>;
 
+using FusedH32N64SplitDPrefillTraits = FusedSmallPrefillCore<
+    small_prefill::H32N64SplitDBaseTraits, false, false, false, false, true, OutputFormat::FP8, false, true>;
+
+struct FusedH32N64SplitDNarrowOffsetPrefillTraits : FusedH32N64SplitDPrefillTraits {
+    static constexpr bool kNarrowSlotOffsets = true;
+    static constexpr bool kAssumeAlignedInputs = true;
+    static constexpr bool kSeparateQkPv = true;
+};
+
+struct FusedH64ResidentHeadPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillTraits {
+    static constexpr bool kSeparateQkPv = false;
+    static constexpr bool kResidentHeadGroups = true;
+
+    // Shared KV banks are followed by two independent group workspaces and
+    // one CTA-wide cache of sparse KV offsets and masks.
+    static constexpr size_t kScratchOffset = 8960;
+    static constexpr size_t kSecondScoreOffset = kScratchOffset + kSplitQDScoresBytes;
+    static constexpr size_t kStagedRoPEOffset = kSecondScoreOffset + kSplitQDScoresBytes;
+    static constexpr size_t kHeadGroupBytes = kStagedRoPEOffset + 64 * sizeof(float);
+    // After the last pair the B score exchange is retired. Keep final
+    // normalization live while other warps start writing FP8 amax partials.
+    static constexpr size_t kFinalOScaleOffset = kSecondScoreOffset;
+    static constexpr size_t kSlotCacheOffset = 3 * kKVBankBytes + 2 * kHeadGroupBytes;
+    static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * sizeof(int32_t);
+    static constexpr size_t kSmallSmemBytes = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
+    static_assert(kScratchOffset >= 2 * kSmemPSize
+        + kBlockM * (3 * sizeof(float)) + 3 * kBlockN * sizeof(bool));
+    static_assert(kSmallSmemBytes <= 256 * 1024);
+};
+
+struct FusedH64ResidentHeadK1024PrefillTraits : FusedH64ResidentHeadPrefillTraits {
+    static constexpr int kPairedTopK = 1024;
+    static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * sizeof(int32_t);
+    static constexpr size_t kSmallSmemBytes = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
+    static_assert(kSmallSmemBytes <= 256 * 1024);
+};
+
+template<int TopK>
+struct FusedH32N64SplitDNarrowFixedKPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillTraits {
+    static_assert(TopK == 512 || TopK == 1024);
+    static constexpr int kPairedTopK = TopK;
+    // Keep the validated K512 layout. K1024 needs the narrow allocation to fit in TSM.
+    static constexpr size_t kSlotBytes = TopK == 1024 ? sizeof(int32_t) : sizeof(int64_t);
+    static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * kSlotBytes;
+    static constexpr size_t kSlotMaskEnd = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
+    static constexpr size_t kSecondScoreOffset = (kSlotMaskEnd + 15) / 16 * 16;
+    static constexpr size_t kStagedRoPEOffset = kSecondScoreOffset + kSplitQDScoresBytes;
+    static constexpr size_t kSmallSmemBytes = kStagedRoPEOffset + 64 * sizeof(float);
+    static_assert(kPairedTopK * sizeof(int32_t) <= kKVBankBytes);
+    static_assert(kStagedRoPEOffset % 16 == 0 && kSmallSmemBytes <= 256 * 1024);
+};
+
+struct FusedH32N64SplitDNarrowOffsetUnalignedPrefillTraits
+    : FusedH32N64SplitDNarrowOffsetPrefillTraits {
+    static constexpr bool kAssumeAlignedInputs = false;
+};
+
 template<bool Norm, bool Channelwise, OutputFormat Format = OutputFormat::FP8, bool V32 = false>
 static void launch_fused_prefill_small(const Params& p) {
     const bool split_h64 = !Norm && !Channelwise && p.arch == 80 && p.h_q == 64
         && p.s_q == 1 && p.topk == 640 && p.topk_length == nullptr;
+    const bool use_h32n64 = !V32 && !Norm && Channelwise && Format == OutputFormat::FP8
+        && use_h32n64_splitd_prefill(p);
+    const bool use_resident_heads = !V32 && !Norm && Channelwise && Format == OutputFormat::FP8
+        && use_h64_resident_head_prefill(p) && get_num_sm(get_current_device()) == 39;
     if (p.h_q == 8) {
         TORCH_CHECK(p.topk > 0 && p.topk % small_prefill::BaseTraits::kBlockN == 0,
                     "H8 fused prefill requires a positive top-k divisible by 64");
         TORCH_CHECK((reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0,
                     "H8 fused prefill requires 16-byte-aligned KV rows");
-    } else if (!split_h64) {
+    } else if (!split_h64 && !use_h32n64 && !use_resident_heads) {
         TORCH_CHECK((p.h_q == 64 || p.h_q == 128) && p.topk == 128);
     }
     TORCH_CHECK(p.enable_q_norm == Norm);
@@ -887,7 +1190,10 @@ static void launch_fused_prefill_small(const Params& p) {
             }
         }
         if constexpr (!T::kSplitHeads) {
-            kernel<<<dim3(p.s_q * cute::ceil_div(p.h_q, T::kBlockM), 1, 1), T::kNThreads, bytes, p.stream>>>(
+            constexpr int launch_threads = flash::SparsePrefillLaunchShape<T>::kThreads;
+            const int grid_q = T::kResidentHeadGroups ? std::min(p.s_q, 39)
+                : p.s_q * cute::ceil_div(p.h_q, T::kBlockM);
+            kernel<<<dim3(grid_q, 1, 1), launch_threads, bytes, p.stream>>>(
                 typename T::PrefillParams{params});
             CHECK_CUDA_KERNEL_LAUNCH();
         }
@@ -900,6 +1206,40 @@ static void launch_fused_prefill_small(const Params& p) {
         else
             launch(static_cast<FusedV32H8PrefillTraits<false, false>*>(nullptr));
     } else {
+        if constexpr (!Norm && Channelwise && Format == OutputFormat::FP8) {
+            if (use_resident_heads) {
+                if (p.topk == 1024)
+                    launch(static_cast<FusedH64ResidentHeadK1024PrefillTraits*>(nullptr));
+                else
+                    launch(static_cast<FusedH64ResidentHeadPrefillTraits*>(nullptr));
+                return;
+            }
+            if (use_h32n64) {
+                // The other fixed TopK variants require aligned inputs and narrow KV offsets.
+                if (p.topk == 512) {
+                    launch(static_cast<FusedH32N64SplitDNarrowFixedKPrefillTraits<512>*>(nullptr));
+                    return;
+                }
+                if (p.topk == 1024) {
+                    launch(static_cast<FusedH32N64SplitDNarrowFixedKPrefillTraits<1024>*>(nullptr));
+                    return;
+                }
+                // Slot offsets range between zero and the last KV row.
+                // INT32_MIN is reserved for a masked slot in the narrow cache.
+                if (p.stride_kv_s_kv == params.stride_kv_s_kv
+                    && has_h32n64_narrow_kv_offsets(p)) {
+                    // The bases and every per-query BF16/int32 row must support 16-byte copies.
+                    if (has_h32n64_aligned_inputs(p)) {
+                        launch(static_cast<FusedH32N64SplitDNarrowOffsetPrefillTraits*>(nullptr));
+                    } else {
+                        launch(static_cast<FusedH32N64SplitDNarrowOffsetUnalignedPrefillTraits*>(nullptr));
+                    }
+                } else {
+                    launch(static_cast<FusedH32N64SplitDPrefillTraits*>(nullptr));
+                }
+                return;
+            }
+        }
         if constexpr (!Norm && !Channelwise) {
             if (split_h64) {
                 launch(static_cast<FusedSmallPrefillTraits<Norm, true, true, true, Channelwise, Format>*>(nullptr));

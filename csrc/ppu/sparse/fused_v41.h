@@ -2,6 +2,7 @@
 
 #include "params.h"
 #include <cstdint>
+#include <limits>
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
@@ -45,6 +46,59 @@ struct Params {
     int d_qk = 512;
     int cache_bytes = 528;
 };
+
+inline bool has_h32n64_aligned_inputs(const Params& p) {
+    const auto addresses = reinterpret_cast<uintptr_t>(p.q)
+        | reinterpret_cast<uintptr_t>(p.indices)
+        | reinterpret_cast<uintptr_t>(p.cos_sin_cache);
+    return (addresses & 15) == 0 && p.stride_q_s_q % 8 == 0 && p.stride_indices_s_q % 4 == 0;
+}
+
+inline bool has_h32n64_narrow_kv_offsets(const Params& p) {
+    const int64_t last_offset = (int64_t(p.s_kv) - 1) * p.stride_kv_s_kv;
+    return last_offset > std::numeric_limits<int32_t>::min()
+        && last_offset <= std::numeric_limits<int32_t>::max();
+}
+
+inline bool use_h64_resident_head_prefill(const Params& p) {
+    constexpr int max_stride = std::numeric_limits<int>::max();
+    const bool supported_shape = (p.topk == 640 && p.s_q >= 20)
+        || (p.topk == 1024 && p.s_q == 48);
+    return p.arch == 89 && p.d_qk == 512 && p.h_q == 64 && supported_shape
+        && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
+        && p.topk_length == nullptr && p.s_kv > 0
+        && has_h32n64_aligned_inputs(p) && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
+        && p.stride_q_s_q >= 64 * 512 && p.stride_q_s_q <= max_stride
+        && p.stride_kv_s_kv >= 512 && p.stride_kv_s_kv <= max_stride && p.stride_kv_s_kv % 8 == 0
+        && p.stride_indices_s_q >= p.topk && p.stride_indices_s_q <= max_stride
+        && has_h32n64_narrow_kv_offsets(p);
+}
+
+inline bool use_h32n64_splitd_prefill(const Params& p) {
+    // On the 39-SM M890P2, the split-head wave count and HS64's
+    // persistent-launch threshold determine where Split-P wins for each TopK.
+    int small_q_limit, persistent_q_limit;
+    switch (p.topk) {
+        case 512: small_q_limit = 19; persistent_q_limit = 58; break;
+        case 640: small_q_limit = 19; persistent_q_limit = 56; break;
+        case 1024: small_q_limit = 19; persistent_q_limit = 46; break;
+        default: return false;
+    }
+    const bool supported_rows = (p.s_q > 0 && p.s_q <= small_q_limit)
+        || (p.s_q >= 40 && p.s_q <= persistent_q_limit);
+    constexpr int max_stride = std::numeric_limits<int>::max();
+    const bool supported = p.arch == 89 && p.d_qk == 512 && p.h_q == 64
+        && supported_rows && p.s_kv > 0
+        && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
+        && p.topk_length == nullptr && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
+        && p.stride_kv_s_kv % 8 == 0 && p.stride_q_s_q <= max_stride
+        && p.stride_kv_s_kv <= max_stride && p.stride_indices_s_q <= max_stride;
+    if (!supported) return false;
+    // Keep the wide-offset split-D fallback for K640/Q8.
+    if (p.topk == 640 && p.s_q == 8) return true;
+    return has_h32n64_narrow_kv_offsets(p) &&
+        (has_h32n64_aligned_inputs(p) || (p.topk == 640 && p.s_q <= 19));
+}
 
 // Keep output-format choices constant inside kernels while the host API selects
 // the format for each call through the existing quantization parameters.
