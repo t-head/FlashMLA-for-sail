@@ -17,6 +17,8 @@
 #include <torch/python.h>
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashMLA";
+    m.attr("supports_native_fp8_channelwise_output") = true;
+    m.attr("supports_native_fp8_rotated_query") = true;
     namespace py = pybind11;
     using flashmla::quantized_attention::Config;
     py::class_<Config>(m, "QuantizedAttentionConfig",
@@ -50,6 +52,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);
+    m.def("fused_norm_rope_attn_rope_cast_decode_fp8", &fused_norm_rope_attn_rope_cast_decode_fp8);
+    m.def("native_fp8_capture_id", &native_fp8_capture_id);
+    m.def("fused_norm_rope_attn_rope_cast_decode_fp8_rows", &fused_norm_rope_attn_rope_cast_decode_fp8_rows);
     m.def("permute_q_b_proj", &permute_q_b_proj);
     m.def("permute_wv_proj", &permute_wv_proj);
 }
@@ -76,6 +81,12 @@ TORCH_LIBRARY(_flashmla_C, m) {
     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
     m.def("fused_norm_rope_attn_rope_cast_decode", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
     m.impl("fused_norm_rope_attn_rope_cast_decode", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
+    m.def("fused_norm_rope_attn_rope_cast_decode_fp8", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_fp8));
+    m.def("native_fp8_capture_id", make_pytorch_shim(&native_fp8_capture_id));
+    m.def("fused_norm_rope_attn_rope_cast_decode_fp8_rows", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_fp8_rows));
+    m.impl("fused_norm_rope_attn_rope_cast_decode_fp8", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_fp8));
+    m.impl("native_fp8_capture_id", torch::kCUDA, make_pytorch_shim(&native_fp8_capture_id));
+    m.impl("fused_norm_rope_attn_rope_cast_decode_fp8_rows", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_fp8_rows));
     m.def("permute_q_b_proj", make_pytorch_shim(&permute_q_b_proj));
     m.impl("permute_q_b_proj", torch::kCUDA, make_pytorch_shim(&permute_q_b_proj));
     m.def("permute_wv_proj", make_pytorch_shim(&permute_wv_proj));
