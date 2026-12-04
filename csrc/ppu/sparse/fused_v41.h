@@ -60,6 +60,13 @@ inline bool has_h32n64_narrow_kv_offsets(const Params& p) {
         && last_offset <= std::numeric_limits<int32_t>::max();
 }
 
+inline bool has_h64_prefill_u32_kv_byte_offsets(const Params& p) {
+    constexpr int64_t max_offset = std::numeric_limits<int32_t>::max();
+    constexpr int64_t last_column = 511;
+    return p.s_kv > 0 && p.stride_kv_s_kv >= 512 && p.stride_kv_s_kv <= max_offset
+        && (int64_t(p.s_kv) - 1) * p.stride_kv_s_kv <= max_offset - last_column;
+}
+
 inline bool has_h32n64_supported_softmax_scale(const Params& p) {
     // The split-D softmax scales masked scores set to negative infinity.
     return p.sm_scale_log2 >= std::numeric_limits<float>::min()

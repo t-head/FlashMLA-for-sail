@@ -546,7 +546,8 @@ struct FusedSmallPrefillCore : Base {
         }
     }
 
-    template<typename KT, bool SeparatePvRole = false, typename AccO>
+    template<typename KT, bool SeparatePvRole = false, bool InlineRowNorm = false,
+             int FixedHeads = 0, typename AccO>
     static __forceinline__ __device__ void store_splitd_register_output(
         const PrefillParams& params, AccO& acc_o, char* smem, int tidx, int m_block,
         int64_t s_q_idx, bool use_staged_rope = false) {
@@ -573,10 +574,24 @@ struct FusedSmallPrefillCore : Base {
         // Retire the score exchange. Row validity stays at the start of its scratch.
         auto* partials = reinterpret_cast<float*>(smem + KT::kScratchOffset + KT::kBlockM * sizeof(bool));
         const int lane = tidx % 32;
-        // The final stats barrier published every flag. Each warp reads all
-        // rows, so both epilogue paths keep full-warp amax reductions.
-        const bool all_rows_live = __ballot_sync(0xffffffffu, valid[lane]) == 0xffffffffu;
         const int row_in_group = lane / 4;
+        float norm[kGroups]{};
+        bool all_rows_live;
+        if constexpr (InlineRowNorm) {
+            static_assert(kGroups == 4 && KT::kFinalOScaleOffset % alignof(float4) == 0);
+            const auto* packets = reinterpret_cast<const float4*>(smem + KT::kFinalOScaleOffset);
+            const uint32_t address = cute::cast_smem_ptr_to_uint(packets + row_in_group);
+            asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+                : "=f"(norm[0]), "=f"(norm[1]), "=f"(norm[2]), "=f"(norm[3])
+                : "r"(address) : "memory");
+            const bool quad_live = __float_as_uint(norm[0]) != 0xbf800000u
+                && __float_as_uint(norm[1]) != 0xbf800000u
+                && __float_as_uint(norm[2]) != 0xbf800000u
+                && __float_as_uint(norm[3]) != 0xbf800000u;
+            all_rows_live = __all_sync(0xffffffffu, quad_live);
+        } else {
+            all_rows_live = __ballot_sync(0xffffffffu, valid[lane]) == 0xffffffffu;
+        }
         const int pair_in_atom = lane % 4;
         const bool has_rope = warp >= 4;
         float2 cos_pair{}, neg_sin_pair{};
@@ -607,7 +622,9 @@ struct FusedSmallPrefillCore : Base {
                 constexpr int g = decltype(group)::value;
                 constexpr int m = g / 2;
                 constexpr int i = (g % 2) * 2;
-                const bool live = kAllRowsLive || valid[g * 8 + row_in_group];
+                const bool live = kAllRowsLive || (InlineRowNorm
+                    ? __float_as_uint(norm[g]) != 0xbf800000u
+                    : valid[g * 8 + row_in_group]);
                 float amax_low0 = 1e-4f, amax_low1 = 0.0f;
                 float amax_high0 = 0.0f, amax_high1 = 0.0f;
                 for_each(make_seq<4>{}, [&](auto n) {
@@ -615,6 +632,12 @@ struct FusedSmallPrefillCore : Base {
                                       : float2{0.0f, 0.0f};
                     float2 high = live ? float2{acc_o(i + 4, m, n), acc_o(i + 5, m, n)}
                                        : float2{0.0f, 0.0f};
+                    if constexpr (InlineRowNorm) {
+                        if (live) {
+                            low = {__fmul_rn(low.x, norm[g]), __fmul_rn(low.y, norm[g])};
+                            high = {__fmul_rn(high.x, norm[g]), __fmul_rn(high.y, norm[g])};
+                        }
+                    }
                     if constexpr (decltype(n)::value == 3) {
                         if (has_rope && live) {
                             low = small_prefill::apply_rope(low, cos_pair.x, neg_sin_pair.x);
@@ -687,7 +710,8 @@ struct FusedSmallPrefillCore : Base {
             constexpr int m = g / 2;
             constexpr int i = (g % 2) * 2;
             const float group_inverse = __shfl_sync(0xffffffff, inverse, g * KT::kNWarps);
-            const int64_t group_offset = s_q_idx * params.h_q * 512
+            const int num_heads = FixedHeads == 0 ? params.h_q : FixedHeads;
+            const int64_t group_offset = s_q_idx * num_heads * 512
                 + (m_block * kGroups + g) * 4096 + row_in_group * 32;
             for_each(make_seq<4>{}, [&](auto n) {
                 const int col = warp * 16 + decltype(n)::value * 128;
@@ -1045,6 +1069,8 @@ struct FusedH32N64SplitDNarrowOffsetPrefillTraits : FusedH32N64SplitDPrefillTrai
 struct FusedH64ResidentHeadPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillTraits {
     static constexpr bool kSeparateQkPv = false;
     static constexpr bool kResidentHeadGroups = true;
+    static constexpr bool kGuardedPv = false;
+    static constexpr bool kSingleQuery = false;
 
     // Shared KV banks are followed by two independent group workspaces and
     // one CTA-wide cache of sparse KV offsets and masks.
@@ -1061,6 +1087,19 @@ struct FusedH64ResidentHeadPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillT
     static_assert(kScratchOffset >= 2 * kSmemPSize
         + kBlockM * (3 * sizeof(float)) + 3 * kBlockN * sizeof(bool));
     static_assert(kSmallSmemBytes <= 256 * 1024);
+};
+
+struct FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits : FusedH64ResidentHeadPrefillTraits {
+    static constexpr bool kGuardedPv = true;
+    static constexpr bool kSingleQuery = true;
+    static_assert(kFinalOScaleOffset == kSecondScoreOffset);
+    static_assert(3 * kBlockM * sizeof(float) <= kSplitQDScoresBytes);
+    static_assert(kPairedTopK == 640);
+};
+
+struct FusedH64PersistentHeadPackedRangeStreamEpiloguePrefillTraits
+    : FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits {
+    static constexpr bool kSingleQuery = false;
 };
 
 struct FusedH64ResidentHeadK1024PrefillTraits : FusedH64ResidentHeadPrefillTraits {
@@ -1210,6 +1249,12 @@ static void launch_fused_prefill_small(const Params& p) {
             if (use_resident_heads) {
                 if (p.topk == 1024)
                     launch(static_cast<FusedH64ResidentHeadK1024PrefillTraits*>(nullptr));
+                else if (has_h64_prefill_u32_kv_byte_offsets(p)) {
+                    if (p.s_q <= 39)
+                        launch(static_cast<FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits*>(nullptr));
+                    else
+                        launch(static_cast<FusedH64PersistentHeadPackedRangeStreamEpiloguePrefillTraits*>(nullptr));
+                }
                 else
                     launch(static_cast<FusedH64ResidentHeadPrefillTraits*>(nullptr));
                 return;

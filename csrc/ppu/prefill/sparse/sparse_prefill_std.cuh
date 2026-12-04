@@ -125,6 +125,16 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     constexpr bool kResidentHeadGroups = false;
 #endif
     static_assert(!kResidentHeadGroups || kSplitQD);
+    constexpr bool kGuardedPv = [] {
+        if constexpr (kResidentHeadGroups) return Kernel_traits::kGuardedPv;
+        else return false;
+    }();
+    constexpr bool kSingleQuery = [] {
+        if constexpr (kResidentHeadGroups) return Kernel_traits::kSingleQuery;
+        else return false;
+    }();
+    constexpr int kFixedHeads = kGuardedPv && !kSingleQuery ? 64 : 0;
+    const int num_heads = kFixedHeads == 0 ? params.h_q : kFixedHeads;
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
     constexpr bool kQkPvRoles = [] {
         if constexpr (kSplitQD) {
@@ -193,8 +203,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 
     const int m_block = kResidentHeadGroups ? head_group : blockIdx.x % cute::ceil_div(params.h_q, kBlockM);
     const index_t first_query = kResidentHeadGroups ? blockIdx.x : blockIdx.x / cute::ceil_div(params.h_q, kBlockM);
-    const index_t end_query = kResidentHeadGroups ? params.s_q : first_query + 1;
-    const int query_step = kResidentHeadGroups ? gridDim.x : 1;
+    const index_t end_query = kResidentHeadGroups && !kSingleQuery ? params.s_q : first_query + 1;
+    const int query_step = kResidentHeadGroups && !kSingleQuery ? gridDim.x : 1;
     int q_bank = 1;
     #pragma unroll 1
     for (index_t s_q_idx = first_query; s_q_idx < end_query; s_q_idx += query_step) {
@@ -228,7 +238,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     // const int n_block_max = params.topk / kBlockN;
 
     const int topk_length = [&] {
-        if constexpr (kFusedSmallPrefill) {
+        if constexpr (kFixedHeads == 64) {
+            static_assert(Kernel_traits::kPairedTopK == 640);
+            return Kernel_traits::kPairedTopK;
+        } else if constexpr (kFusedSmallPrefill) {
             return params.topk_length ? __ldg(params.topk_length + s_q_idx) : params.topk;
         } else {
             return HAVE_TOPK_LENGTH ? __ldg(params.topk_length + s_q_idx) : params.topk;
@@ -421,17 +434,29 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     + unsigned(plane) * 2 * kRowsPerBand;
                 auto* dst = bank_base + first_row * kCubeWidth + col;
                 const auto* kv = static_cast<const Element*>(params.kv) + (lane & 15u) * kCopyElems;
-                const bool live_a = tokens[0] != kInvalidSlotOffset;
-                const bool live_b = tokens[1] != kInvalidSlotOffset;
-                const auto* src_a = kv + (live_a ? tokens[0] : 0);
-                const auto* src_b = kv + (live_b ? tokens[1] : 0);
+                const bool live_a = kGuardedPv ? tokens[0] >= 0 : tokens[0] != kInvalidSlotOffset;
+                const bool live_b = kGuardedPv ? tokens[1] >= 0 : tokens[1] != kInvalidSlotOffset;
+                auto src = [&](SlotOffset offset, bool live, int slice) -> const void* {
+                    if constexpr (kGuardedPv) {
+                        static_assert(sizeof(Element) == 2 && kHeadDim == 512);
+                        // The K640 selector bounds the last element in every row by INT32_MAX.
+                        // INT32_MIN becomes a zero row offset when scaled to uint32_t bytes.
+                        const uint32_t row_bytes = static_cast<uint32_t>(offset) * 2u;
+                        const uint32_t lane_slice_bytes = (lane & 15u) * 16u
+                            + static_cast<uint32_t>(slice) * 256u;
+                        const uint32_t byte_offset = row_bytes + lane_slice_bytes;
+                        return static_cast<const uint8_t*>(params.kv) + byte_offset;
+                    } else {
+                        return kv + (live ? offset : 0) + slice * 128;
+                    }
+                };
                 #pragma unroll
                 for (int slice = 0; slice < kHeadDim / 128; ++slice) {
                     constexpr int kSliceStride = 2 * kBlockN * kCubeWidth;
                     __ppu_pipeline_memcpy_async_zfill(dst + slice * kSliceStride,
-                        src_a + slice * 128, 16, live_a ? 0 : 16, 1);
+                        src(tokens[0], live_a, slice), 16, live_a ? 0 : 16, 1);
                     __ppu_pipeline_memcpy_async_zfill(dst + slice * kSliceStride + 4 * kRowsPerBand * kCubeWidth,
-                        src_b + slice * 128, 16, live_b ? 0 : 16, 1);
+                        src(tokens[1], live_b, slice), 16, live_b ? 0 : 16, 1);
                 }
                 if (commit) cute::cp_async_fence();
                 return;
@@ -546,27 +571,64 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             auto* rope = reinterpret_cast<float*>(head_scratch + Kernel_traits::kStagedRoPEOffset);
             const int position = __ldg(params.fused.token_positions + s_q_idx);
             const float* rope_source = params.fused.cos_sin_cache + int64_t(position) * 64;
+            const int thread = int(threadIdx.x);
+            constexpr int kTailSlots = Kernel_traits::kPairedTopK - RoleBarriers::kThreads;
+            int tail_token = -1;
+            if constexpr (kSingleQuery) {
+                static_assert(kTailSlots == 128);
+                // The four tail warps issue their index read before the first
+                // query and KV copies. Its result is consumed at slot publish.
+                const int* tail_index = indices + RoleBarriers::kThreads + (thread & (kTailSlots - 1));
+                asm volatile("{ .reg .pred reads_tail; "
+                             "setp.lt.u32 reads_tail, %1, %2; "
+                             "@reads_tail ld.global.nc.s32 %0, [%3]; }"
+                    : "+r"(tail_token)
+                    : "r"(thread), "n"(kTailSlots), "l"(tail_index));
+            }
             if (tidx < 16) {
                 __ppu_pipeline_memcpy_async_zfill(rope + 4 * tidx, rope_source + 4 * tidx, 16, 0, 1);
             }
             // Later queries have a committed Q copy from the previous output.
-            if (s_q_idx == first_query)
-                Kernel_traits::stage_splitd_q(sQ, query, params.h_q, m_block, tidx);
+            if (kSingleQuery || s_q_idx == first_query)
+                Kernel_traits::stage_splitd_q(sQ, query, num_heads, m_block, tidx);
             issue_warp_panel(0, 0, _1{});
 
-            const int thread = int(threadIdx.x);
-            auto cache_slot = [&](int slot) {
-                const int token = __ldg(indices + slot);
+            auto cache_slot = [&](int slot, int token) {
                 const bool valid = uint32_t(token) < uint32_t(params.s_kv);
                 const uint32_t mask = __ballot_sync(0xffffffffu, valid);
-                paired_slot_offsets[slot] = valid ? token * params.stride_kv_s_kv : kInvalidSlotOffset;
+                if constexpr (kSingleQuery) {
+                    static_assert(kNarrowSlotOffsets && Kernel_traits::kPairedTopK == 640);
+                    // Invalid tokens are multiplied modulo 2^32, then replaced
+                    // with the same INT32_MIN sentinel without lane divergence.
+                    uint32_t offset_bits;
+                    asm(
+                        "{ .reg .b32 product; .reg .pred live; "
+                        "mul.lo.u32 product, %1, %2; "
+                        "setp.lt.u32 live, %1, %3; "
+                        "selp.b32 %0, product, %4, live; }"
+                        : "=r"(offset_bits)
+                        : "r"(uint32_t(token)), "r"(uint32_t(params.stride_kv_s_kv)),
+                          "r"(uint32_t(params.s_kv)), "r"(uint32_t(kInvalidSlotOffset)));
+                    SlotOffset offset;
+                    __builtin_memcpy(&offset, &offset_bits, sizeof(offset));
+                    paired_slot_offsets[slot] = offset;
+                } else {
+                    paired_slot_offsets[slot] = valid ? token * params.stride_kv_s_kv : kInvalidSlotOffset;
+                }
                 if (lane_idx == 0) paired_masks[slot / 32] = mask;
             };
-            cache_slot(thread);
-            if constexpr (Kernel_traits::kPairedTopK == 2 * RoleBarriers::kThreads) {
-                cache_slot(thread + RoleBarriers::kThreads);
-            } else if (thread < Kernel_traits::kPairedTopK - RoleBarriers::kThreads) {
-                cache_slot(thread + RoleBarriers::kThreads);
+            cache_slot(thread, __ldg(indices + thread));
+            if constexpr (kSingleQuery) {
+                if (thread < kTailSlots) {
+                    cache_slot(thread + RoleBarriers::kThreads, tail_token);
+                }
+            } else {
+                const int slot = thread + RoleBarriers::kThreads;
+                if constexpr (kTailSlots == RoleBarriers::kThreads) {
+                    cache_slot(slot, __ldg(indices + slot));
+                } else if (thread < kTailSlots) {
+                    cache_slot(slot, __ldg(indices + slot));
+                }
             }
 
             asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -1246,7 +1308,15 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             load_q_step(Int<kEarlyQSteps + decltype(remaining)::value>{}, _0{});
         });
 
-        flash::M32PairedSoftmax paired_softmax;
+        using PairedSoftmax = flash::M32PairedSoftmax<kGuardedPv>;
+        PairedSoftmax paired_softmax;
+        // The resident route gets masks from paired_masks. Its separate
+        // legacy validity plane can hold eight independent warp flag bytes.
+        auto* const p_guard_flags = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(smem_valid_indices.data()));
+        static_assert(!kGuardedPv || Kernel_traits::kScratchOffset >=
+            2 * Kernel_traits::kSmemPSize + 5 * kBlockM * sizeof(float) + 16);
+        auto* const min_scores = reinterpret_cast<float*>(p_guard_flags + 16);
+        float speculative_max_log2 = -0x1.fffffep+127f;
         #pragma unroll 1
         for (int tile = 0; tile < paired_tiles; tile += 2) {
             auto s_a = make_tensor<float>(Shape<_4, _2>{});
@@ -1282,7 +1352,14 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             // Publish B's KV and A's split-QK stores together. Previous PV(B)
             // readers have retired before the next A can recycle their bank.
             wait_panel();
-            qk_publish();
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+            if constexpr (kGuardedPv) {
+                __ppu_barrier_sync(14, SparsePrefillLaunchShape<Kernel_traits>::kThreads, 15u);
+            } else
+#endif
+            {
+                qk_publish();
+            }
             qk_panel(s_b, bank_b, exchange_b, _0{}, std::bool_constant<kPrefetchNextA>{},
                 [&] {
                     merge_panel(s_a, exchange_a, tile);
@@ -1337,12 +1414,44 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 }
 #endif
             };
-            if (tile == 0) {
-                paired_softmax.update<true, kContiguousQkN>(s_a, s_b, smem_row_via_warp, row_scale,
-                    p_a, p_b, params.sm_scale_div_log2, warp_idx, lane_idx, publish_first_p, max_barrier);
+            auto full_update = [&] {
+                if constexpr (kGuardedPv) {
+                    paired_softmax.update<false, kContiguousQkN>(s_a, s_b, smem_row_via_warp, row_scale,
+                        p_a, p_b, params.sm_scale_div_log2, warp_idx, lane_idx, publish_first_p, max_barrier,
+                        min_scores, speculative_max_log2);
+                } else if (tile == 0) {
+                    paired_softmax.update<true, kContiguousQkN>(s_a, s_b, smem_row_via_warp, row_scale,
+                        p_a, p_b, params.sm_scale_div_log2, warp_idx, lane_idx, publish_first_p, max_barrier);
+                } else {
+                    paired_softmax.update<false, kContiguousQkN>(s_a, s_b, smem_row_via_warp, row_scale,
+                        p_a, p_b, params.sm_scale_div_log2, warp_idx, lane_idx, publish_first_p, max_barrier);
+                }
+            };
+            const bool speculative_pair = kGuardedPv && tile != 0;
+            float trial_sum = 0.f;
+            if (speculative_pair) {
+                static_assert(!kGuardedPv || kNWarps == 8);
+                const float local_max_log2 = PairedSoftmax::panel_local_maximum(s_a, s_b)
+                    * params.sm_scale_div_log2;
+                speculative_max_log2 = MaxOp<float>{}(speculative_max_log2, local_max_log2);
+                const float reference = paired_softmax.normalization_max_log2();
+                // A finite supported anchor is at most 64 + 8 in magnitude.
+                // Sentinel, huge and non-finite references use full_update.
+                // Even a flagged warp writes provisional P. Test a lower
+                // bound on all packed exponents before publishing the flags.
+                // Bitwise AND cannot exceed either unsigned exponent field.
+                // Masked zeros conservatively select full_update.
+                uint32_t packed_exponent_bound;
+                trial_sum = paired_softmax.template pack_probabilities<kContiguousQkN, kGuardedPv>(
+                    s_a, s_b, p_a, p_b, reference, params.sm_scale_div_log2, warp_idx, lane_idx,
+                    publish_first_p, &packed_exponent_bound);
+                const uint32_t exponent = packed_exponent_bound & (packed_exponent_bound >> 16) & 0x7f80u;
+                const bool unsafe_lane = !(fabsf(reference) <= 72.f) || !(local_max_log2 <= reference)
+                    || (reference > paired_softmax.row_max && exponent <= 0x0180u);
+                const bool warp_rebase = __any_sync(0xffffffffu, unsafe_lane);
+                if (lane_idx == 0) p_guard_flags[warp_idx] = warp_rebase;
             } else {
-                paired_softmax.update<false, kContiguousQkN>(s_a, s_b, smem_row_via_warp, row_scale,
-                    p_a, p_b, params.sm_scale_div_log2, warp_idx, lane_idx, publish_first_p, max_barrier);
+                full_update();
             }
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
             if constexpr (kQkPvRoles) {
@@ -1353,12 +1462,41 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             auto v_a = bank_a == 0 ? tOsVt : (bank_a == 1 ? tOsVt_double : tOsVt_third);
             const uint32_t v_a_units = pv_bank_units(bank_a);
             // A is already published. Only P and the O scale need this CTA rendezvous.
-            flash::prime_pv_v_m32(tOrVt, v_a, smem_tiled_copy_V, smem_thr_copy_V, v_a_units, warp_idx);
+            flash::prime_pv_v_m32<kGuardedPv>(
+                tOrVt, v_a, smem_tiled_copy_V, smem_thr_copy_V, v_a_units, warp_idx);
             if constexpr (kResidentHeadGroups) {
                 __ppu_barrier_sync(group_barrier, RoleBarriers::kRoleThreads, 15u);
             } else {
                 __syncthreads();
             }
+
+            bool rescale_o = tile != 0;
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+            if (speculative_pair) {
+                // All warps read the same eight disjoint bytes. Issue the
+                // first two P(A) fragments while this status load returns.
+                static_assert(kNWarps == 8 && Kernel_traits::kSmemPSize % 8 == 0);
+                const uint32_t flags_address = cute::cast_smem_ptr_to_uint(p_guard_flags);
+                uint32_t flags_low, flags_high;
+                asm volatile("ppu.ld.shared.v2.u32 {%0, %1}, [%2];"
+                    : "=r"(flags_low), "=r"(flags_high) : "r"(flags_address) : "memory");
+                flash::load_pv_p_m32_step(tOrP, tOsP, smem_tiled_copy_P, smem_thr_copy_P, sP, _0{});
+                __ppu_sched_bound();
+                const bool group_rebase = __builtin_ppu_to_uniform_b32(flags_low | flags_high) != 0;
+                if (group_rebase) {
+                    // Retire every warp's speculative P reads before any
+                    // thread can overwrite the group-shared P tiles.
+                    __ppu_wait_tsmcnt(0);
+                    __ppu_barrier_sync(group_barrier, RoleBarriers::kRoleThreads, 0u);
+                    full_update();
+                    __ppu_wait_tsmcnt(0);
+                    __ppu_barrier_sync(group_barrier, RoleBarriers::kRoleThreads, 0u);
+                } else {
+                    paired_softmax.row_sum += trial_sum;
+                    rescale_o = false;
+                }
+            }
+#endif
 
             cute::array<SlotOffset, 4> next_b_slots;
             auto overlap_tail = [&](auto phase) {
@@ -1384,18 +1522,29 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     }
                 }
             };
-            if (tile == 0) {
-                flash::gemm_pv_rescale_m32<false, true>(acc_o, tOrP, tOrVt, tOsP, v_a, tiled_mma_o,
+            if constexpr (kGuardedPv) {
+                // Rebase only the accumulator on the rare branch. Both paths
+                // then use the same P/V ring and the same MMA sequence.
+                flash::gemm_pv_rescale_m32<true, true, true, kGuardedPv>(
+                    acc_o, tOrP, tOrVt, tOsP, v_a, tiled_mma_o,
                     smem_tiled_copy_P, smem_tiled_copy_V, smem_thr_copy_P, smem_thr_copy_V,
-                    smem_row_scale, sP, v_a_units, warp_idx, overlap_tail);
+                    smem_row_scale, sP, v_a_units, warp_idx, overlap_tail,
+                    true, speculative_pair && !rescale_o, rescale_o);
+            } else if (!rescale_o) {
+                flash::gemm_pv_rescale_m32<false, true>(
+                    acc_o, tOrP, tOrVt, tOsP, v_a, tiled_mma_o,
+                    smem_tiled_copy_P, smem_tiled_copy_V, smem_thr_copy_P, smem_thr_copy_V,
+                    smem_row_scale, sP, v_a_units, warp_idx, overlap_tail, true, speculative_pair);
             } else {
-                flash::gemm_pv_rescale_m32<true, true>(acc_o, tOrP, tOrVt, tOsP, v_a, tiled_mma_o,
+                flash::gemm_pv_rescale_m32<true, true>(
+                    acc_o, tOrP, tOrVt, tOsP, v_a, tiled_mma_o,
                     smem_tiled_copy_P, smem_tiled_copy_V, smem_thr_copy_P, smem_thr_copy_V,
                     smem_row_scale, sP, v_a_units, warp_idx, overlap_tail);
             }
 
             auto v_b = bank_b == 0 ? tOsVt : (bank_b == 1 ? tOsVt_double : tOsVt_third);
-            flash::gemm_pv_rescale_m32<false, false>(acc_o, tOrP, tOrVt, tOsP_pair, v_b, tiled_mma_o,
+            flash::gemm_pv_rescale_m32<false, false, false, kGuardedPv>(
+                acc_o, tOrP, tOrVt, tOsP_pair, v_b, tiled_mma_o,
                 smem_tiled_copy_P, smem_tiled_copy_V, smem_thr_copy_P, smem_thr_copy_V,
                 smem_row_scale, sP_pair, pv_bank_units(bank_b), warp_idx);
             }
@@ -1406,7 +1555,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         }
 
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-        if constexpr (kResidentHeadGroups) {
+        if constexpr (kResidentHeadGroups && !kSingleQuery) {
             const index_t next_query = s_q_idx + query_step;
             if (next_query < end_query) {
                 // After five or eight pairs, A is the old Q slot and B is bank 0.
@@ -1416,7 +1565,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     + head_group * Kernel_traits::kSmemQSize;
                 auto next_sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element*>(next_raw_q)), sQ.layout());
                 const auto* query = reinterpret_cast<const Element*>(params.q) + next_query * params.stride_q_s_q;
-                Kernel_traits::stage_splitd_q(next_sQ, query, params.h_q, m_block, tidx);
+                Kernel_traits::stage_splitd_q(next_sQ, query, num_heads, m_block, tidx);
                 cute::cp_async_fence();
             }
         }
@@ -1430,31 +1579,54 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         const bool quad_leader = lane_idx % 4 == 0;
         SumOp<float> sum_op;
         const float quad_sum = Allreduce<4>::run(paired_softmax.row_sum, sum_op);
+        // B score exchange retired at the last P publication. The first
+        // kBlockM floats can hold the final O scales, so put maxima above.
+        auto* const split_n_max = reinterpret_cast<float*>(
+            head_scratch + Kernel_traits::kSecondScoreOffset + kBlockM * sizeof(float));
+        if constexpr (kGuardedPv) {
+            MaxOp<float> max_op;
+            const float quad_max = Allreduce<4>::run(speculative_max_log2, max_op);
+            if (quad_leader) split_n_max[2 * row + n_warp] = quad_max;
+        }
         if (quad_leader) smem_row_via_warp(row, n_warp) = quad_sum;
         __ppu_barrier_sync((kResidentHeadGroups ? max_barrier : 9) + m_warp, 128, 15u);
 
         auto* valid_row = reinterpret_cast<bool*>(head_scratch + Kernel_traits::kScratchOffset);
         if (quad_leader && n_warp == 0) {
             const float sum = quad_sum + smem_row_via_warp(row, 1);
-            const float row_max = paired_softmax.row_max;
+            float row_max = paired_softmax.row_max;
+            if constexpr (kGuardedPv) {
+                MaxOp<float> max_op;
+                row_max = max_op(row_max, max_op(split_n_max[2 * row], split_n_max[2 * row + 1]));
+            }
+            const float normalization_max = paired_softmax.normalization_max_log2();
             const bool empty_sum = sum == 0.f || sum != sum;
             const int head = m_block * kBlockM + row;
             float norm = empty_sum ? 1.f : 1.f / sum;
             if (params.attn_sink != nullptr) {
                 const float sink = params.attn_sink[head] * CUDART_L2E_F;
-                const float max_safe = row_max == -INFINITY ? 0.f : row_max;
-                norm = 1.f / ((empty_sum ? 1.f : sum)
-                    + exp2f(sink - max_safe * params.sm_scale_div_log2));
+                const float max_safe_log2 = kGuardedPv
+                    ? (empty_sum ? 0.f : normalization_max)
+                    : (row_max == -INFINITY ? 0.f : row_max) * params.sm_scale_div_log2;
+                norm = 1.f / ((empty_sum ? 1.f : sum) + exp2f(sink - max_safe_log2));
             }
-            const float lse = empty_sum ? INFINITY : row_max * params.sm_scale + __logf(sum);
-            const float lse_log2 = lse * float(M_LOG2E);
+            const float lse_log2 = empty_sum ? INFINITY : kGuardedPv
+                ? normalization_max + __log2f(sum)
+                : (row_max * params.sm_scale + __logf(sum)) * float(M_LOG2E);
             const bool live = topk_length > 0 && (__float_as_uint(lse_log2) & 0x7f800000u) != 0x7f800000u;
-            const index_t out_index = s_q_idx * params.h_q + head;
+            const index_t out_index = s_q_idx * num_heads + head;
             params.fused.lse[out_index] = live ? lse_log2 * CUDART_LN2_F : INFINITY;
-            const float max_log2 = row_max * params.sm_scale_div_log2;
+            const float max_log2 = kGuardedPv ? row_max : row_max * params.sm_scale_div_log2;
             params.fused.max_logits[out_index] = live ? max_log2 * CUDART_LN2_F : -INFINITY;
-            valid_row[row] = live;
-            final_o_scale(16 * m_warp + 2 * (lane_idx / 4) + d_group) = norm;
+            if constexpr (kGuardedPv) {
+                // The reciprocal denominator is nonnegative. Use -1 for an
+                // invalid row so the output pass can read scale and validity together.
+                const int packet_slot = 4 * (lane_idx / 4) + 2 * m_warp + d_group;
+                final_o_scale(packet_slot) = live ? norm : -1.f;
+            } else {
+                valid_row[row] = live;
+                final_o_scale(16 * m_warp + 2 * (lane_idx / 4) + d_group) = norm;
+            }
         }
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
         if constexpr (kQkPvRoles) {
@@ -1468,10 +1640,12 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         } else {
             __syncthreads();
         }
-        softmax.template softmax_rescale_o(acc_o, final_o_scale);
-        Kernel_traits::template store_splitd_register_output<Kernel_traits>(
+        if constexpr (!kGuardedPv) {
+            softmax.template softmax_rescale_o(acc_o, final_o_scale);
+        }
+        Kernel_traits::template store_splitd_register_output<Kernel_traits, false, kGuardedPv, kFixedHeads>(
             params, acc_o, head_scratch, tidx, m_block, s_q_idx, staged_q_inputs);
-        if constexpr (kResidentHeadGroups) {
+        if constexpr (kResidentHeadGroups && !kSingleQuery) {
             // Both groups must retire the final scratch consumers before the
             // next query reuses the shared RoPE, score and KV storage.
             if (s_q_idx + query_step < end_query) {
