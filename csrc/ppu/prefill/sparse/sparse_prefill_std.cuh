@@ -1259,14 +1259,6 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         auto qk_panel = [&](auto& owned_scores, int bank, float4* exchange,
                             auto prime_a, auto six_fragment_ring, auto before_first_mma, auto after_first_mma,
                             auto a_midpoint) {
-            if (!qk_owns_heads) {
-                // Every warp helps stage KV. Only the warps that own the
-                // requested heads compute scores and exchange across D.
-                before_first_mma();
-                after_first_mma();
-                a_midpoint();
-                return;
-            }
             auto scores = partition_fragment_C(tiled_mma_s, Shape<Int<kBlockM>, Int<kBlockN>>{});
             clear(scores);
             CUTE_STATIC_ASSERT_V(size(scores) == Int<kScoresPerThread>{});
@@ -1409,8 +1401,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #else
         constexpr bool kContiguousQkN = false;
 #endif
-        auto merge_panel = [&](auto& owned_scores, const float4* exchange, int tile) {
-            const int peer = tidx ^ kScoreThreads;
+        auto merge_panel = [&](auto& owned_scores, const float4* exchange, int tile, int panel_warp = 0) {
+            const int peer = tidx ^ kScoreThreads ^ panel_warp;
             static_assert(kBlockN == 64);
             if (warp_idx < kNWarps0) {
                 sparse_pair_merge_rows<0, 0>(owned_scores, exchange + peer);
@@ -1444,7 +1436,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         CUTE_STATIC_ASSERT_V(size<1>(q_copy_view) == _1{});
         static_assert(kBlockM == 32 && Kernel_traits::kBlockKSmem == kKCubeD);
         constexpr int kQCubeUnits = kBlockM * kKRowUnits;
-        const int first_q_row = (qk_warp_idx % AtomLayoutQ) * kRowsPerMma;
+        const int first_q_row = (kSplitPvHeads ? pv_head_repeat : qk_warp_idx % AtomLayoutQ) * kRowsPerMma;
         const uint32_t q_base = cute::cast_smem_ptr_to_uint(cute::raw_pointer_cast(sQ.data())) / kTsmUnitBytes
             + (first_d_step / kStepsPerCube) * kQCubeUnits + first_q_row * kKRowUnits;
         auto load_q_step = [&](auto step, auto before_wait) {
@@ -1510,7 +1502,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             if (warp_idx >= kNWarps0) load_tail(_1{});
             else load_tail(_0{});
         } else {
-            if (staged_q_inputs && qk_owns_heads) {
+            if (staged_q_inputs) {
                 // The first prologue barrier published staged Q. These fragments
                 // cover D0–127 and D256–383, outside the final D64 RoPE writes.
                 for_each(make_seq<kEarlyQSteps>{}, [&](auto step) { load_q_step(step, _1{}); });
@@ -1526,16 +1518,20 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             if constexpr (!kEarlyFirstB) {
                 issue_warp_panel(bank_b, 1, _0{});
             }
-            if (qk_owns_heads) {
-                if (!staged_q_inputs) {
-                    for_each(make_seq<kEarlyQSteps>{}, [&](auto step) { load_q_step(step, _0{}); });
-                }
-                for_each(make_seq<kSteps - kEarlyQSteps>{}, [&](auto remaining) {
-                    load_q_step(Int<kEarlyQSteps + decltype(remaining)::value>{}, _0{});
-                });
+            if (!staged_q_inputs) {
+                for_each(make_seq<kEarlyQSteps>{}, [&](auto step) { load_q_step(step, _0{}); });
             }
+            for_each(make_seq<kSteps - kEarlyQSteps>{}, [&](auto remaining) {
+                load_q_step(Int<kEarlyQSteps + decltype(remaining)::value>{}, _0{});
+            });
         }
 
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+        if constexpr (kSplitPvHeads) {
+            // Retire all Q fragment loads before reusing that storage for B scores.
+            __ppu_wait_tsmcnt(0);
+        }
+#endif
         using PairedSoftmax = flash::M32PairedSoftmax<kGuardedPv>;
         PairedSoftmax paired_softmax;
         auto prefetch_k128_q = [&] {
@@ -1602,81 +1598,131 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             const bool has_next_pair = !kResidentK128 && tile + 2 < paired_tiles;
             cute::array<SlotOffset, 4> next_a_slots;
 
-            if constexpr (kQkPvRoles) {
-                if (tile != 0) {
-                    // Only the QK role issued the C panel that now becomes A.
-                    wait_panel();
-                    qk_publish();
-                }
-            }
-            constexpr bool kPersistentK640SixA = kEarlyFirstB && !kSingleQuery;
-            qk_panel(s_a, bank_a, exchange_a,
-                std::bool_constant<kUseQkOperandRing && !kPersistentK640SixA>{},
-                std::bool_constant<kPersistentK640SixA>{}, [] {}, [&] {
-                if constexpr (kPrefetchNextA) {
-                    // The last pair reads its own published offsets. The next
-                    // panel copy below only consumes offsets for a live pair.
-                    const int safe_tile = has_next_pair ? tile + 2 : tile;
-                    next_a_slots = read_warp_panel_slots(safe_tile, _0{}, head_group);
-                }
-            }, [&] {
-#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+            if constexpr (kSplitPvHeads) {
+                static_assert(kThreads == 256 && kScoreThreads == 128);
+                // Both warp groups read the selected H16 and compute different KV panels.
+                // The full CTA rendezvous also retires the last pair's V readers.
+                wait_panel();
+                __ppu_barrier_sync(14, kThreads, 15u);
+                qk_panel(s_a, qk_owns_heads ? bank_a : bank_b,
+                    qk_owns_heads ? exchange_a : exchange_b, _0{}, _1{},
+                    [&] {
+                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0);
+                    },
+                    [&] {
+                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
+                    }, [] {});
+            } else {
                 if constexpr (kQkPvRoles) {
                     if (tile != 0) {
-                        // B reuses the preceding A after that PV has read it.
-                        __ppu_barrier_sync(RoleBarriers::kAReleased, RoleBarriers::kThreads, 15u);
-                        issue_warp_panel(bank_b, tile + 1, _0{});
+                        // Only the QK role issued the C panel that now becomes A.
+                        wait_panel();
+                        qk_publish();
                     }
                 }
-#endif
-            });
-            // Publish B's KV and A's split-QK stores together. Previous PV(B)
-            // readers have retired before the next A can recycle their bank.
-            wait_panel();
+                constexpr bool kPersistentK640SixA = kEarlyFirstB && !kSingleQuery;
+                qk_panel(s_a, bank_a, exchange_a,
+                    std::bool_constant<kUseQkOperandRing && !kPersistentK640SixA>{},
+                    std::bool_constant<kPersistentK640SixA>{}, [] {}, [&] {
+                    if constexpr (kPrefetchNextA) {
+                        // The last pair reads its own published offsets. The next
+                        // panel copy below only consumes offsets for a live pair.
+                        const int safe_tile = has_next_pair ? tile + 2 : tile;
+                        next_a_slots = read_warp_panel_slots(safe_tile, _0{}, head_group);
+                    }
+                }, [&] {
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-            if constexpr (kGuardedPv) {
-                __ppu_barrier_sync(14, SparsePrefillLaunchShape<Kernel_traits>::kThreads, 15u);
-            } else
+                    if constexpr (kQkPvRoles) {
+                        if (tile != 0) {
+                            // B reuses the preceding A after that PV has read it.
+                            __ppu_barrier_sync(RoleBarriers::kAReleased, RoleBarriers::kThreads, 15u);
+                            issue_warp_panel(bank_b, tile + 1, _0{});
+                        }
+                    }
 #endif
-            {
-                qk_publish();
-            }
-            qk_panel(s_b, bank_b, exchange_b, _0{}, std::bool_constant<kUseQkOperandRing>{},
-                [&] {
-                    if (qk_owns_heads) merge_panel(s_a, exchange_a, tile);
-                    if (has_next_pair) {
+                });
+                // Publish B's KV and A's split-QK stores together. Previous PV(B)
+                // readers have retired before the next A can recycle their bank.
+                wait_panel();
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-                        if constexpr (kQkPvRoles) {
-                            if (tile != 0) {
-                                // C reuses the preceding B, once that entire PV pair is done.
-                                __ppu_barrier_sync(RoleBarriers::kPairDone, RoleBarriers::kThreads, 15u);
+                if constexpr (kGuardedPv) {
+                    __ppu_barrier_sync(14, SparsePrefillLaunchShape<Kernel_traits>::kThreads, 15u);
+                } else
+#endif
+                {
+                    qk_publish();
+                }
+                qk_panel(s_b, bank_b, exchange_b, _0{}, std::bool_constant<kUseQkOperandRing>{},
+                    [&] {
+                        merge_panel(s_a, exchange_a, tile);
+                        if (has_next_pair) {
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+                            if constexpr (kQkPvRoles) {
+                                if (tile != 0) {
+                                    // C reuses the preceding B, once that entire PV pair is done.
+                                    __ppu_barrier_sync(RoleBarriers::kPairDone, RoleBarriers::kThreads, 15u);
+                                }
+                            }
+#endif
+                            if constexpr (kPrefetchNextA) {
+                                issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, head_group, next_a_slots);
+                            } else {
+                                issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0);
                             }
                         }
-#endif
-                        if constexpr (kPrefetchNextA) {
-                            issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, head_group, next_a_slots);
-                        } else {
-                            issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0);
+                    },
+                    [&] {
+                        if constexpr (!kResidentHeadGroups) {
+                            if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
                         }
-                    }
-                },
-                [&] {
-                    if constexpr (!kResidentHeadGroups) {
-                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
-                    }
-                }, [] {});
+                    }, [] {});
+            }
             auto v_a = bank_a == 0 ? tOsVt : (bank_a == 1 ? tOsVt_double : tOsVt_third);
             const uint32_t v_a_units = pv_bank_units(bank_a);
             if constexpr (kSplitPvHeads) {
-                // Preload V from the published A bank while B crosses D
-                // and the selected head warps publish the pair's probabilities.
+                // Preload V from A while the panel groups exchange scores
+                // and the selected head warps publish their probabilities.
                 flash::prime_pv_v_m32<kGuardedPv>(
                     tOrVt, v_a, smem_tiled_copy_V, smem_thr_copy_V, v_a_units, warp_idx);
             }
-            if (qk_owns_heads) {
+            if constexpr (kSplitPvHeads) {
+                // Q is resident in registers. Its old storage can carry B's
+                // own D half while exchange_b still holds B's peer D half.
+                static_assert(!Kernel_traits::Share_Q_K_smem && Kernel_traits::kSmemQSize >=
+                              2 * kScoreThreads * sizeof(float4));
+                auto* const b_self = reinterpret_cast<float4*>(q_storage)
+                    + (warp_idx >> 1) * 32 + lane_idx;
+                if (!qk_owns_heads) {
+                    for_each(make_seq<2>{}, [&](auto panel) {
+                        const uint32_t address = cute::cast_smem_ptr_to_uint(b_self + panel * kScoreThreads);
+                        const float4 score = {s_a(_0{}, panel), s_a(_1{}, panel),
+                                              s_a(_2{}, panel), s_a(_3{}, panel)};
+                        asm volatile("st.shared.v4.f32 [%0], {%1, %2, %3, %4};"
+                            :: "r"(address), "f"(score.x), "f"(score.y), "f"(score.z), "f"(score.w) : "memory");
+                    });
+                }
+                // One N group contains its two D peers for both A and B.
+                __ppu_barrier_sync(4 + ((warp_idx & 3) >> 1), 128, 15u);
+                if (qk_owns_heads) {
+                    merge_panel(s_a, exchange_a, tile);
+                    for_each(make_seq<2>{}, [&](auto panel) {
+                        const uint32_t address = cute::cast_smem_ptr_to_uint(b_self + panel * kScoreThreads);
+                        float4 score;
+                        asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+                            : "=f"(score.x), "=f"(score.y), "=f"(score.z), "=f"(score.w)
+                            : "r"(address) : "memory");
+                        s_b(_0{}, panel) = score.x;
+                        s_b(_1{}, panel) = score.y;
+                        s_b(_2{}, panel) = score.z;
+                        s_b(_3{}, panel) = score.w;
+                    });
+                    merge_panel(s_b, exchange_b, tile + 1, 32);
+                }
+            } else {
                 __ppu_barrier_sync((kResidentHeadGroups ? 5 + 4 * head_group : 4) + qk_warp_idx, 64, 15u);
                 merge_panel(s_b, exchange_b, tile + 1);
-
+            }
+            if (qk_owns_heads) {
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
                 if constexpr (kNarrowSlotOffsets) {
                     // Both panels are ready. Check their masks together before softmax.
