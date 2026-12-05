@@ -73,11 +73,9 @@ inline bool has_h32n64_supported_softmax_scale(const Params& p) {
         && p.sm_scale_log2 <= std::numeric_limits<float>::max();
 }
 
-inline bool use_h64_resident_head_prefill(const Params& p) {
+inline bool has_h64_resident_head_prefill_inputs(const Params& p) {
     constexpr int max_stride = std::numeric_limits<int>::max();
-    const bool supported_shape = (p.topk == 640 && p.s_q >= 20)
-        || (p.topk == 1024 && p.s_q == 48);
-    return p.arch == 89 && p.d_qk == 512 && p.h_q == 64 && supported_shape
+    return p.arch == 89 && p.d_qk == 512 && p.h_q == 64
         && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
         && has_h32n64_supported_softmax_scale(p)
         && p.topk_length == nullptr && p.s_kv > 0
@@ -86,6 +84,11 @@ inline bool use_h64_resident_head_prefill(const Params& p) {
         && p.stride_kv_s_kv >= 512 && p.stride_kv_s_kv <= max_stride && p.stride_kv_s_kv % 8 == 0
         && p.stride_indices_s_q >= p.topk && p.stride_indices_s_q <= max_stride
         && has_h32n64_narrow_kv_offsets(p);
+}
+
+inline bool use_h64_resident_head_prefill(const Params& p) {
+    return ((p.topk == 640 && p.s_q >= 20) || (p.topk == 1024 && p.s_q == 48))
+        && has_h64_resident_head_prefill_inputs(p);
 }
 
 inline bool use_h32n64_splitd_prefill(const Params& p) {
@@ -133,6 +136,10 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& params);
 
 template<bool Norm>
 void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& params);
+
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_k128(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_small(const Params& params);
 
 struct SplitKVParams {
     int* tile_scheduler_metadata;

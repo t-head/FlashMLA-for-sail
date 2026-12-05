@@ -227,28 +227,33 @@ template<typename TensorA, typename TensorSrc, typename TiledCopyA, typename Thr
          typename PPanel, typename K>
 __forceinline__ __device__ void load_pv_p_m32_step(
     TensorA& tCrA, const TensorSrc& tCsA, TiledCopyA const& smem_tiled_copy_A,
-    ThrCopyA const& smem_thr_copy_A, PPanel const& p_panel, K k) {
+    ThrCopyA const& smem_thr_copy_A, PPanel const& p_panel, K k, int pv_head_repeat = 0) {
     auto copy_a = smem_thr_copy_A.retile_D(tCrA);
+    constexpr int kRepeats = decltype(size<1>(tCrA))::value;
+    static_assert(kRepeats == 1 || kRepeats == 2);
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
     using PAtom = decltype(composition(Swizzle<3, 3, 3>{},
         Layout<Shape<_32, _64>, Stride<_64, _1>>{}));
     using PLayout = decltype(tile_to_shape(PAtom{}, Shape<_32, _64>{}));
     static_assert(std::is_same_v<std::decay_t<decltype(p_panel.layout())>, PLayout>);
     CUTE_STATIC_ASSERT_V(size<0>(copy_a) == _8{});
-    CUTE_STATIC_ASSERT_V(size<1>(copy_a) == _2{});
+    CUTE_STATIC_ASSERT_V(size<1>(copy_a) == Int<kRepeats>{});
     CUTE_STATIC_ASSERT_V(size<2>(copy_a) == _4{});
     const uint32_t base = cute::cast_smem_ptr_to_uint(cute::raw_pointer_cast(p_panel.data())) >> 4;
-    for_each(make_seq<2>{}, [&](auto m) {
+    for_each(make_seq<kRepeats>{}, [&](auto m) {
         auto dst = copy_a(_, m, k);
         // Both head repeats are shared by all PV warps. TSM addresses
         // are in 16-byte units, with 128-byte rows and BF16 columns.
-        const uint32_t address = base + 128 * int(m) + 2 * int(k);
+        const uint32_t address = base + 128 * (kRepeats == 1 ? pv_head_repeat : int(m)) + 2 * int(k);
         cute::PPU0015_TSM_LD_SWZL_IMPL<cutlass::bfloat16_t, false>()(
             reinterpret_cast<int*>(cute::raw_pointer_cast(dst.data())),
             static_cast<int>(address), 1, 64, 0);
     });
 #else
-    cute::copy(smem_tiled_copy_A, tCsA(_, _, k), copy_a(_, _, k));
+    if constexpr (kRepeats == 1)
+        cute::copy(smem_tiled_copy_A, tCsA(_, pv_head_repeat, k), copy_a(_, _0{}, k));
+    else
+        cute::copy(smem_tiled_copy_A, tCsA(_, _, k), copy_a(_, _, k));
 #endif
 }
 
@@ -263,14 +268,17 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
     TiledMma tiled_mma, TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
     ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, RowScale const& smem_row_scale,
     PPanel const& p_panel, uint32_t v_bank_units, int pv_warp, TailHook overlap_tail = nullptr,
-    bool allow_identity_skip = true, bool first_p_primed = false, bool need_rescale = true) {
+    bool allow_identity_skip = true, bool first_p_primed = false, bool need_rescale = true,
+    int pv_head_repeat = 0) {
+    constexpr int kRepeats = decltype(size<1>(acc))::value;
+    static_assert(kRepeats == 1 || kRepeats == 2);
     using NativeCLayout = Layout<Shape<Shape<_4, _8>, Shape<_2, _2, _2>>,
         Stride<Stride<_32, _1>, Stride<_16, _8, _128>>>;
     static_assert(std::is_same_v<typename TiledMma::LayoutC_TV, NativeCLayout>);
     static_assert(std::is_same_v<TiledMma, TiledMMA<typename TiledMma::Atom,
         Layout<Shape<_1, _8, _1>>, Tile<_16, _128, _16>>>);
     CUTE_STATIC_ASSERT_V(size<0>(acc) == _8{});
-    CUTE_STATIC_ASSERT_V(size<1>(acc) == _2{});
+    CUTE_STATIC_ASSERT_V(size<1>(acc) == Int<kRepeats>{});
     CUTE_STATIC_ASSERT_V(size<2>(acc) == _4{});
     CUTE_STATIC_ASSERT_V(size<2>(tCrA) == _4{});
     CUTE_STATIC_ASSERT_V(size<2>(tCrB) == _4{});
@@ -279,7 +287,7 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
     CUTE_STATIC_ASSERT_V(size<1>(copy_b) == _4{});
     const uint32_t v_warp_units = v_bank_units + 128u * (pv_warp >> 2) + 2u * (pv_warp & 3);
     auto load_p = [&](auto k) {
-        load_pv_p_m32_step(tCrA, tCsA, smem_tiled_copy_A, smem_thr_copy_A, p_panel, k);
+        load_pv_p_m32_step(tCrA, tCsA, smem_tiled_copy_A, smem_thr_copy_A, p_panel, k, pv_head_repeat);
     };
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
     if constexpr (SixVSlots && !FirstVPrimed) {
@@ -301,15 +309,16 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
     const int scale_lane = (threadIdx.x % 32 / 4) * 2;
     if constexpr (Rescale && SkipIdentityWarp) {
         if (need_rescale) {
-            const float scale00 = smem_row_scale(scale_lane);
-            const float scale01 = smem_row_scale(scale_lane + 1);
-            const float scale10 = smem_row_scale(scale_lane + 16);
-            const float scale11 = smem_row_scale(scale_lane + 17);
+            const int row0 = scale_lane + (kRepeats == 1 ? 16 * pv_head_repeat : 0);
+            const float scale00 = smem_row_scale(row0);
+            const float scale01 = smem_row_scale(row0 + 1);
+            const float scale10 = kRepeats == 1 ? 1.f : smem_row_scale(scale_lane + 16);
+            const float scale11 = kRepeats == 1 ? 1.f : smem_row_scale(scale_lane + 17);
             const bool lane_identity = scale00 == 1.f && scale01 == 1.f && scale10 == 1.f && scale11 == 1.f;
-            // All 32 lanes and all four rows must agree before bypassing MULs.
+            // All rows in this warp's PV tile must agree before bypassing MULs.
             const bool warp_identity = __all_sync(0xffffffffu, lane_identity);
             if (!allow_identity_skip || !warp_identity) {
-                for_each(make_seq<2>{}, [&](auto m) {
+                for_each(make_seq<kRepeats>{}, [&](auto m) {
                     constexpr bool kFirstRepeat = decltype(m)::value == 0;
                     const float scale0 = kFirstRepeat ? scale00 : scale10;
                     const float scale1 = kFirstRepeat ? scale01 : scale11;
@@ -333,11 +342,11 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
             load_p(Int<next>{});
         }
         if constexpr (next < 4 || overlap_step || SixVSlots) {
-            for_each(make_seq<2>{}, [&](auto m) {
+            for_each(make_seq<kRepeats>{}, [&](auto m) {
                 // At the second tail hook, the first repeat has consumed every final V fragment.
                 if constexpr (overlap_step) overlap_tail(m);
                 // Each M16 repeat has two rows per lane with separate scales.
-                const int row = scale_lane + int(m) * 16;
+                const int row = scale_lane + (kRepeats == 1 ? pv_head_repeat : int(m)) * 16;
                 const float scale0 = rescale_step ? smem_row_scale(row) : 1.f;
                 const float scale1 = rescale_step ? smem_row_scale(row + 1) : 1.f;
                 for_each(make_seq<4>{}, [&](auto n) {
@@ -364,7 +373,7 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
 #endif
                     if constexpr (SixVSlots) {
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-                        if constexpr (decltype(m)::value == 1 && fragment + 6 < 16) {
+                        if constexpr (decltype(m)::value == kRepeats - 1 && fragment + 6 < 16) {
                             // Both M repeats have read f. Refill only its now
                             // free slot with the next fragment six positions ahead.
                             __ppu_sched_bound();
@@ -378,6 +387,10 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
                     }
                 });
             });
+            if constexpr (!std::is_same_v<TailHook, decltype(nullptr)> && kRepeats == 1) {
+                // Keep the bank retirement after the single M16 repeat.
+                if constexpr (next == 4) overlap_tail(_1{});
+            }
         } else {
             cute::gemm(tiled_mma, tCrA(_, _, k), tCrB(_, _, k), acc);
         }
