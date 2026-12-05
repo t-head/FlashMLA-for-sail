@@ -191,7 +191,11 @@ void launch_fused(const Params& p) {
                 && logical_sm_count() == 39) {
                 if (use_resident_heads && p.topk == 640
                     && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)) {
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(p);
+                    if (p.s_q >= 512) {
+                        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_large(p);
+                    } else {
+                        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(p);
+                    }
                 } else {
                     fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
                 }

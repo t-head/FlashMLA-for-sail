@@ -210,6 +210,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #endif
 
     constexpr bool kEarlyFirstB = kResidentHeadGroups && kGuardedPv;
+    constexpr bool kStageRawSlots = [] {
+        if constexpr (kEarlyFirstB && !kSingleQuery) return Kernel_traits::kStageRawSlots;
+        else return false;
+    }();
     static_assert(!kSplitPvHeads || (!kResidentHeadGroups && kBlockM == 32));
     const int pv_head_repeat = kSplitPvHeads ? blockIdx.x & 1 : 0;
     const bool qk_owns_heads = !kSplitPvHeads || (warp_idx & 1) == pv_head_repeat;
@@ -665,8 +669,20 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             // Later queries have a committed Q copy from the previous output.
             if (kSingleQuery || s_q_idx == first_query)
                 Kernel_traits::stage_splitd_q(sQ, query, num_heads, m_block, tidx);
+            int32_t* raw_slots = nullptr;
+            if constexpr (kStageRawSlots) {
+                // The previous query retired both groups' scratch. The A
+                // exchange plane remains free until the first QK(A).
+                static_assert(std::is_same_v<SlotOffset, int32_t> && Kernel_traits::kScratchOffset % 16 == 0);
+                static_assert(Kernel_traits::kPairedTopK * sizeof(int32_t) <= Kernel_traits::kSplitQDScoresBytes);
+                raw_slots = reinterpret_cast<int32_t*>(smem_ + 3 * Kernel_traits::kKVBankBytes
+                    + Kernel_traits::kScratchOffset);
+                if (thread < Kernel_traits::kPairedTopK / 4) {
+                    __ppu_pipeline_memcpy_async_zfill(raw_slots + 4 * thread, indices + 4 * thread, 16, 0, 1);
+                }
+            }
             if constexpr (kEarlyFirstB) {
-                // Q and RoPE must publish independently of the first A copy.
+                // Keep Q, RoPE and any raw indices in a group older than A.
                 cute::cp_async_fence();
             }
             if constexpr (kResidentK128) {
@@ -716,6 +732,24 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 }
                 if (lane_idx == 0) paired_masks[slot / 32] = mask;
             };
+            auto cache_slots = [&](auto staged) {
+                auto read_slot = [&](int slot) {
+                    if constexpr (decltype(staged)::value) return raw_slots[slot];
+                    else return __ldg(indices + slot);
+                };
+                cache_slot(thread, read_slot(thread));
+                if constexpr (kSingleQuery) {
+                    if (thread < kTailSlots)
+                        cache_slot(thread + RoleBarriers::kThreads, tail_token);
+                } else {
+                    const int slot = thread + RoleBarriers::kThreads;
+                    if constexpr (kTailSlots == RoleBarriers::kThreads) {
+                        cache_slot(slot, read_slot(slot));
+                    } else if (thread < kTailSlots) {
+                        cache_slot(slot, read_slot(slot));
+                    }
+                }
+            };
             if constexpr (kResidentK128) {
                 // The previous query staged raw slots. Only the validity
                 // masks need to be published at this point.
@@ -724,20 +758,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     const uint32_t mask = __ballot_sync(0xffffffffu, valid);
                     if (lane_idx == 0) paired_masks[thread / 32] = mask;
                 }
-            } else {
-                cache_slot(thread, __ldg(indices + thread));
-                if constexpr (kSingleQuery) {
-                    if (thread < kTailSlots) {
-                        cache_slot(thread + RoleBarriers::kThreads, tail_token);
-                    }
-                } else {
-                    const int slot = thread + RoleBarriers::kThreads;
-                    if constexpr (kTailSlots == RoleBarriers::kThreads) {
-                        cache_slot(slot, __ldg(indices + slot));
-                    } else if (thread < kTailSlots) {
-                        cache_slot(slot, __ldg(indices + slot));
-                    }
-                }
+            } else if constexpr (!kStageRawSlots) {
+                cache_slots(_0{});
             }
 
             if constexpr (kEarlyFirstB || kResidentK128) {
@@ -748,7 +770,21 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             }
             __ppu_wait_tsmcnt(0);
             __syncthreads();
-            if constexpr (kEarlyFirstB) {
+            if constexpr (kStageRawSlots) {
+                // B consumes two raw shared slots per half warp. Convert
+                // them for the existing narrow gather before publishing the cache.
+                const int column = 2 * warp_idx + (lane_idx >> 4);
+                const int slot = kBlockN + column + head_group * kWarpGatherColumns;
+                auto to_offset = [&](int raw) -> SlotOffset {
+                    return uint32_t(raw) < uint32_t(params.s_kv)
+                        ? raw * params.stride_kv_s_kv : kInvalidSlotOffset;
+                };
+                cute::array<SlotOffset, 4> b_slots{};
+                b_slots[0] = to_offset(raw_slots[slot]);
+                b_slots[1] = to_offset(raw_slots[slot + 2 * kWarpGatherColumns]);
+                issue_warp_panel_plane_from_slots(3 - q_bank, 1, _0{}, head_group, b_slots);
+                cache_slots(_1{});
+            } else if constexpr (kEarlyFirstB) {
                 // Cached offsets are visible. A and B use different banks
                 // and both copies can stay outstanding through RoPE.
                 issue_warp_panel(3 - q_bank, 1, _0{});
@@ -1700,7 +1736,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 // Bitwise AND cannot exceed either unsigned exponent field.
                 // Masked zeros conservatively select full_update.
                 uint32_t packed_exponent_bound;
-                trial_sum = paired_softmax.template pack_probabilities<kContiguousQkN, kGuardedPv>(
+                trial_sum = paired_softmax.template pack_probabilities<kContiguousQkN, kGuardedPv, kSplitPvHeads>(
                     s_a, s_b, p_a, p_b, reference, params.sm_scale_div_log2, warp_idx, lane_idx,
                     publish_first_p, &packed_exponent_bound);
                 const uint32_t exponent = packed_exponent_bound & (packed_exponent_bound >> 16) & 0x7f80u;
@@ -1783,9 +1819,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                         // Slots are read-only. Fetch the first plane while the
                         // current A bank is still in use and next A is in flight.
                         next_b_slots = read_warp_panel_slots(tile + 3, _0{}, head_group);
-                        // Wait for next A while this PV still has its final K16 to compute.
-                        wait_panel();
+                        if constexpr (!kStageRawSlots) wait_panel();
                     } else {
+                        // Let the first M16 repeat run while the next A copy is in flight.
+                        if constexpr (kStageRawSlots) wait_panel();
                         // Every warp has issued its last reads of the old A bank.
                         // Drain those reads before giving the bank to next B.
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500

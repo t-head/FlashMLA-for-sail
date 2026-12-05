@@ -10,7 +10,7 @@ struct FusedH32N64SplitDH16GuardedFusedPrefillTraits : FusedH32N64SplitDNarrowOf
 
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_small(const Params& p) {
     using T = FusedH32N64SplitDH16GuardedFusedPrefillTraits;
-    // Four CTAs split one query across pairs of 16 output heads.
+    // Each of the four CTAs writes 16 of the query's 64 output heads.
     launch_fused_h64_fixed_prefill<T>(p, 4 * p.s_q);
 }
 

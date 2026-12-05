@@ -550,7 +550,7 @@ struct M32PairedSoftmax {
         return fmaf(min_score, scale, -reference) < -124.f;
     }
 
-    template<bool ContiguousN, bool ProbePackedRange = false, typename Scores, typename P, typename PublishFirstP>
+    template<bool ContiguousN, bool ProbePackedRange = false, bool ParallelPanels = false, typename Scores, typename P, typename PublishFirstP>
     __forceinline__ __device__ float pack_probabilities(
         const Scores& scores_a, const Scores& scores_b, P& p_a, P& p_b, float max_scaled,
         float scale, int warp_idx, int lane_idx, PublishFirstP publish_first_p,
@@ -559,11 +559,12 @@ struct M32PairedSoftmax {
         const int n_warp = (warp_idx & 3) >> 1;
         const int d_group = warp_idx >> 2;
         const int row = 16 * m_warp + 8 * d_group + lane_idx / 4;
-        float panel_sum = 0.f;
+        // H16 can schedule the two panels independently and combine their sums at the end.
+        float panel_sum = 0.f, other_sum = 0.f;
         constexpr int kWarpColumns = ContiguousN ? 32 : 16;
         constexpr int kRepeatColumns = ContiguousN ? 16 : 32;
         const int col_swizzled = (kWarpColumns * n_warp + 2 * (lane_idx & 3)) ^ ((row & 7) * 8);
-        auto write_panel = [&](const Scores& scores, P& p) {
+        auto write_panel = [&](const Scores& scores, P& p, float& sum) {
             uint32_t exponent_bound = 0xffffffffu;
             auto* dst = reinterpret_cast<uint32_t*>(cute::raw_pointer_cast(p.data())) + row * 32;
             #pragma unroll
@@ -579,7 +580,7 @@ struct M32PairedSoftmax {
                     const float high = exp2f(scores(v + 1, n) * scale - max_scaled);
                     #endif
                     if constexpr (GuardedPv) {
-                        panel_sum += low + high;
+                        sum += low + high;
                     } else {
                         row_sum += low;
                         row_sum += high;
@@ -587,7 +588,7 @@ struct M32PairedSoftmax {
                     uint32_t packed;
                     auto* word = dst + ((col_swizzled ^ (kRepeatColumns * n + 8 * pair)) >> 1);
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-                    if constexpr (ProbePackedRange) {
+                    if constexpr (ProbePackedRange && !ParallelPanels) {
                         const uint32_t address = cute::cast_smem_ptr_to_uint(word);
                         // Keep each probability store attached to its conversion
                         // while accumulating the exponent bound independently.
@@ -606,14 +607,14 @@ struct M32PairedSoftmax {
             }
             return exponent_bound;
         };
-        const uint32_t bound_a = write_panel(scores_a, p_a);
+        const uint32_t bound_a = write_panel(scores_a, p_a, panel_sum);
         publish_first_p();
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-        if constexpr (ProbePackedRange) __ppu_sched_bound();
+        if constexpr (ProbePackedRange && !ParallelPanels) __ppu_sched_bound();
 #endif
-        const uint32_t bound_b = write_panel(scores_b, p_b);
+        const uint32_t bound_b = write_panel(scores_b, p_b, ParallelPanels ? other_sum : panel_sum);
         if constexpr (ProbePackedRange) *packed_exponent_bound = bound_a & bound_b;
-        return panel_sum;
+        return ParallelPanels ? panel_sum + other_sum : panel_sum;
     }
 
     template<bool IsFirst, bool ContiguousN, typename Scores, typename WarpRows, typename RowScale,

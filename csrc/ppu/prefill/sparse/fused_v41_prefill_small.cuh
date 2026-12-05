@@ -940,6 +940,7 @@ struct FusedH32N64SplitDNarrowOffsetPrefillTraits : FusedH32N64SplitDPrefillTrai
 };
 
 struct FusedH64ResidentHeadPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillTraits {
+    static constexpr bool kStageRawSlots = false;
     static constexpr bool kSeparateQkPv = false;
     static constexpr bool kResidentHeadGroups = true;
     static constexpr bool kGuardedPv = false;
