@@ -47,6 +47,12 @@ using namespace cute;
 
 #if ACOMPUTE_VERSION >= 10500
 namespace cute {
+struct SparseTsmAddressUnit16 {
+    uint32_t base_units;
+    int leading_offset;
+    int stride_offset;
+};
+
 // Keep the SDK paired-cube descriptor, but calculate offsets in its native
 // 16-byte address units. All shared-memory bases are 16-byte aligned.
 template<class Element, int BlockH, bool Swap, bool Trans, int OddTile>
@@ -77,11 +83,16 @@ struct SparsePairedTsmUnit16 {
             if constexpr (Swap) sbo += (stg & 1u) ? -1 : 1;
             else lbo += (stg & 1u) ? -1 : 1;
         }
-        PPU0015_TSM_LD_SWZL_IMPL<Element, Trans, false>()(
-            reinterpret_cast<int*>(dst), static_cast<int>(units), lbo, sbo, 0);
+        copy_units(dst, {units, lbo, sbo});
 #else
         CUTE_RUNTIME_ASSERT("Paired TSM unit address requires PPU1.5");
 #endif
+    }
+
+    CUTE_HOST_DEVICE static void copy_units(void* dst, const SparseTsmAddressUnit16& address) {
+        PPU0015_TSM_LD_SWZL_IMPL<Element, Trans, false>{}(
+            reinterpret_cast<int*>(dst), static_cast<int>(address.base_units),
+            address.leading_offset, address.stride_offset, 0);
     }
 };
 
@@ -97,9 +108,17 @@ struct Copy_Traits<SparsePairedTsmUnit16<Element, BlockH, Swap, Trans, OddTile>>
     template<class TS, class LS, class TD, class LD>
     CUTE_HOST_DEVICE friend void copy_unpack(
         Copy_Traits const& traits, Tensor<TS, LS> const& src, Tensor<TD, LD>& dst) {
-        static_assert(is_mix_iterator<typename TS::iterator>::value);
-        traits.unpack(raw_pointer_cast(dst.data()), src.data().ptr_.get(),
-                      src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+        if constexpr (is_mix_iterator<typename TS::iterator>::value) {
+            traits.unpack(raw_pointer_cast(dst.data()), src.data().ptr_.get(),
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+        } else {
+            // A caller can reuse an address across a sequence of MMA fragments.
+            CUTE_STATIC_ASSERT_V(size(src) == _1{});
+            CUTE_STATIC_ASSERT_V(size(dst) == _8{});
+            auto words = recast<int>(dst);
+            SparsePairedTsmUnit16<Element, BlockH, Swap, Trans, OddTile>::copy_units(
+                raw_pointer_cast(words.data()), src(_0{}));
+        }
     }
 };
 } // namespace cute

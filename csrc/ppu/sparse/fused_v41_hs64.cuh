@@ -92,6 +92,7 @@ struct FusedHs64Params : Flash_fwd_mla_params {
     int64_t stride_out_sf_token;
     int64_t stride_out_sf_group;
     int64_t stride_out_sf_word;
+    bool enable_q_norm = false;
 };
 
 template<bool Norm, typename Base, bool WideOutput = false, bool SkipNextKPrefetch = false,
@@ -119,6 +120,8 @@ struct FusedHs64Traits : Base {
     static constexpr int kFixedPrefillBlocks = 0;
     static constexpr bool kCachePrefillRope = false;
     static constexpr bool kDeferPrefillSink = false;
+    static constexpr bool kSwaPairedSoftmax = false;
+    static constexpr bool kSwaAllShort = false;
     static constexpr bool kFusedPackedFp4 =
         Base::kExtraFP4 && flashmla::dsa::hs64::kPackedMain<Base> != 0;
     // Native PV register coordinates differ; SM80 rotates adjacent columns
@@ -489,21 +492,24 @@ struct FusedHs64Traits : Base {
         if constexpr (!kFusedPackedFp4 && !T::kPersistentPrefillQueries) __syncthreads();
     }
 
+    static __forceinline__ __device__ float q_rms_factor(
+        const float4* partials, int head, float epsilon) {
+        // XOR permutes the eight partials within the same balanced tree.
+        const float4 low = partials[2 * head];
+        const float4 high = partials[2 * head + 1];
+        const float squared_sum = ((low.x + low.y) + (low.z + low.w))
+                                + ((high.x + high.y) + (high.z + high.w));
+        return rsqrtf(squared_sum / 512.0f + epsilon);
+    }
+
     static __forceinline__ __device__ float2 load_rms(
         const Flash_fwd_mla_params& params, int idx_in_warpgroup) {
         extern __shared__ char wksp_buf[];
         const auto& fused = static_cast<const FusedParams&>(params);
         const auto* partials = reinterpret_cast<const float4*>(wksp_buf + kNormScratchOffset);
         const int row = flashmla::dsa::hs64::get_AorC_row_idx<Base::kAtomLayoutM>(0, idx_in_warpgroup);
-        auto rms = [&](int head) {
-            // XOR permutes the eight partials within the same balanced tree.
-            const float4 low = partials[2 * head];
-            const float4 high = partials[2 * head + 1];
-            const float sqr = ((low.x + low.y) + (low.z + low.w))
-                            + ((high.x + high.y) + (high.z + high.w));
-            return rsqrtf(sqr / 512.0f + fused.rms_norm_eps);
-        };
-        return {rms(row), rms(row + 8)};
+        return {q_rms_factor(partials, row, fused.rms_norm_eps),
+                q_rms_factor(partials, row + 8, fused.rms_norm_eps)};
     }
 
     template<typename T, typename TensorP>
@@ -530,6 +536,249 @@ struct FusedHs64Traits : Base {
         }
     }
 
+    template<int Pairs, int Stride = 1, typename ReadPair>
+    static __forceinline__ __device__ void store_fp8_pairs(
+        uint16_t* dst, float inverse, ReadPair read_pair) {
+        #pragma unroll
+        for (int i = 0; i < Pairs; ++i) {
+            const float2 value = read_pair(i);
+            dst[i * Stride] = splitkv::fp8_pair_from_float(value.x * inverse, value.y * inverse);
+        }
+    }
+
+#if ACOMPUTE_VERSION >= 10500
+    // Each warpgroup owns all columns of its heads. Reuse the packed output
+    // conversion and exchange only the scale partials needed by its layout.
+    template<typename T>
+    static __forceinline__ __device__ void store_fused_output(
+        const FusedParams& p, int query, const float* rope, float (&acc)[2][4][8],
+        const float (&normalizers)[4], float* peaks, int pv_warp, int lane, int wg) {
+        static_assert(T::kBlockM == 64 && T::kHeadDim == 512 && T::kArch == 89);
+        using flashmla::dsa::hs64::hs64_scoped_barrier_sync;
+        using flashmla::dsa::hs64::Hs64BarrierScope;
+        constexpr int kRows = T::kBlockM;
+        constexpr int kHeadDim = T::kHeadDim;
+        constexpr unsigned full = 0xffffffffu;
+        float cosine[4] = {}, sine[4] = {};
+        const bool rotate = pv_warp >= 6;
+        if (rotate) {
+            constexpr bool kWarpBlock32 = T::kHeadSplitWarpBlock32;
+            const int first = (pv_warp & 1) * (kWarpBlock32 ? 16 : 4) + (lane & 3);
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int pos = first + n * (kWarpBlock32 ? 4 : 8);
+                cosine[n] = rope[pos];
+                sine[n] = -rope[32 + pos];
+            }
+        }
+
+        if constexpr (T::kHeadSplitBf16Output) {
+            // PV already owns disjoint adjacent pairs in the packed output layout.
+            auto *out = reinterpret_cast<__ppu_bfloat162 *>(p.out_fp8) + int64_t(query) * kRows * kHeadDim / 2;
+            const int lane_offset = 16 * (lane / 4) + (pv_warp / 2) * 512
+                + (pv_warp & 1) * 4 + (lane & 3);
+            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                constexpr int group = decltype(group_id)::value;
+                constexpr int m = group / 2;
+                constexpr int row = 2 * (group % 2);
+                const float inv = normalizers[group];
+                auto *dst = out + (wg * 4 + group) * (8 * kHeadDim / 2) + lane_offset;
+                cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                    constexpr int n = decltype(column_id)::value;
+                    constexpr int offset = (n / 2) * 128 + (n & 1) * 8;
+                    const float2 low{acc[m][n][row] * inv, acc[m][n][row + 1] * inv};
+                    float2 high{acc[m][n][row + 4] * inv, acc[m][n][row + 5] * inv};
+                    if (rotate) high = splitkv::apply_rope(high, cosine[n], sine[n]);
+                    output::store_bf16(dst, offset, low);
+                    output::store_bf16(dst, offset + 256, high);
+                });
+            });
+        } else if constexpr (PerTokenScale) {
+            auto* group_peaks = peaks;
+            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                constexpr int group = decltype(group_id)::value;
+                constexpr int m = group / 2;
+                constexpr int row = group % 2;
+                const float inv = normalizers[group];
+                float peak_x = 1e-4f, peak_y = 1e-4f, peak_u = 1e-4f, peak_v = 1e-4f;
+                cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                    constexpr int n = decltype(column_id)::value;
+                    float2 lo{acc[m][n][row * 2] * inv, acc[m][n][row * 2 + 1] * inv};
+                    float2 hi{acc[m][n][row * 2 + 4] * inv, acc[m][n][row * 2 + 5] * inv};
+                    if (rotate) hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
+                    acc[m][n][row * 2] = lo.x == lo.x ? lo.x : 0.f;
+                    acc[m][n][row * 2 + 1] = lo.y == lo.y ? lo.y : 0.f;
+                    acc[m][n][row * 2 + 4] = hi.x == hi.x ? hi.x : 0.f;
+                    acc[m][n][row * 2 + 5] = hi.y == hi.y ? hi.y : 0.f;
+                    peak_x = fmaxf(peak_x, fabsf(lo.x));
+                    peak_y = fmaxf(peak_y, fabsf(lo.y));
+                    peak_u = fmaxf(peak_u, fabsf(hi.x));
+                    peak_v = fmaxf(peak_v, fabsf(hi.y));
+                });
+                const float peak = fmaxf(fmaxf(peak_x, peak_y), fmaxf(peak_u, peak_v));
+                const auto peak_bits = __reduce_max_sync(full, __float_as_uint(peak));
+                if (lane == 0) group_peaks[(wg * 4 + group) * 8 + pv_warp] = __uint_as_float(peak_bits);
+            });
+            hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+
+            float amax = group_peaks[wg * 32 + lane];
+            #pragma unroll
+            for (int distance = 1; distance <= 4; distance *= 2)
+                amax = fmaxf(amax, __shfl_xor_sync(full, amax, distance, 8));
+            const float scale = output::quant_scale(amax, OutputFormat::FP8);
+            const float inv = __fdividef(1.f, scale);
+            if (pv_warp == 0 && (lane & 7) == 0) {
+                const int group = wg * 4 + lane / 8;
+                auto *scales = reinterpret_cast<float *>(p.out_sf);
+                scales[int64_t(query) * p.stride_out_sf_token + group * p.stride_out_sf_group] = scale;
+            }
+            auto *out = p.out_fp8 + int64_t(query) * kRows * kHeadDim;
+            const int lane_offset = 32 * (lane / 4) + (pv_warp / 2) * 1024
+                + (pv_warp & 1) * 8 + 2 * (lane & 3);
+            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                constexpr int group = decltype(group_id)::value;
+                constexpr int m = group / 2;
+                constexpr int row = group % 2;
+                const float inv_scale = __shfl_sync(full, inv, group * 8);
+                auto *base = reinterpret_cast<uint16_t *>(out + (wg * 4 + group) * 4096 + lane_offset);
+                cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                    constexpr int side = decltype(side_id)::value;
+                    auto *dst = base + side * 256;
+                    uint16_t packed[4];
+                    constexpr int i = 2 * row + 4 * side;
+                    store_fp8_pairs<4>(packed, inv_scale,
+                        [&](int n) { return float2{acc[m][n][i], acc[m][n][i + 1]}; });
+                    #pragma unroll
+                    for (int n = 0; n < 4; ++n)
+                        dst[(n / 2) * 128 + (n & 1) * 8] = packed[n];
+                });
+            });
+        } else if constexpr (T::kHeadSplitWarpBlock32) {
+            constexpr int kGroupElements = 8 * kHeadDim;
+            auto *out = p.out_fp8 + int64_t(query) * kRows * kHeadDim;
+            auto *scales = p.out_sf + int64_t(query) * p.stride_out_sf_token;
+            const int head = lane / 4;
+            const int base_block = (pv_warp / 2) * 32 + (pv_warp & 1) * 8 + head;
+            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                constexpr int group = decltype(group_id)::value;
+                constexpr int m = group / 2;
+                const int output_group = wg * 4 + group;
+                const float inv = normalizers[group];
+                cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                    constexpr int side = decltype(side_id)::value;
+                    constexpr int i = (group % 2) * 2 + side * 4;
+                    float2 values[4];
+                    float amax = 1e-4f;
+                    cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                        constexpr int n = decltype(column_id)::value;
+                        float2 pair{acc[m][n][i] * inv, acc[m][n][i + 1] * inv};
+                        if (rotate && side == 1) pair = splitkv::apply_rope(pair, cosine[n], sine[n]);
+                        values[n] = {pair.x == pair.x ? pair.x : 0.f, pair.y == pair.y ? pair.y : 0.f};
+                        amax = fmaxf(amax, fmaxf(fabsf(pair.x), fabsf(pair.y)));
+                    });
+                    amax = fmaxf(amax, __shfl_xor_sync(full, amax, 1, 4));
+                    amax = fmaxf(amax, __shfl_xor_sync(full, amax, 2, 4));
+                    const auto scale = output::block32_scale(amax, OutputFormat::FP8);
+                    const int block = base_block + 16 * side;
+                    auto* dst = reinterpret_cast<uint16_t*>(
+                        out + output_group * kGroupElements + block * 32 + 2 * (lane & 3));
+                    store_fp8_pairs<4, 4>(dst, scale.inverse, [&](int n) { return values[n]; });
+                    if constexpr (!T::kPackedHasExtra) {
+                        // Each group of four lanes owns a distinct scale byte.
+                        if ((lane & 3) == 0) {
+                            auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
+                                + int64_t(block / 4) * p.stride_out_sf_word;
+                            reinterpret_cast<uint8_t*>(word)[head & 3] = static_cast<uint8_t>(scale.exponent);
+                        }
+                    } else {
+                        uint32_t word = scale.exponent << (8 * (head & 3));
+                        word |= __shfl_xor_sync(full, word, 4, 16);
+                        word |= __shfl_xor_sync(full, word, 8, 16);
+                        if ((lane & 15) == 0)
+                            scales[int64_t(output_group) * p.stride_out_sf_group
+                                + int64_t(block / 4) * p.stride_out_sf_word] = word;
+                    }
+                });
+            });
+        } else {
+            auto* block_peaks = peaks;
+            constexpr int kGroupElements = 8 * kHeadDim;
+            constexpr int kBlocksPerGroup = kGroupElements / 32;
+            const int head = lane / 4;
+            const int warp_side = pv_warp & 1;
+            const int first_block = (pv_warp / 2) * 32 + head;
+
+            auto for_each_block = [&](auto body) {
+                cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                    constexpr int group = decltype(group_id)::value;
+                    cute::for_each(cute::make_seq<4>{}, [&](auto block_id) {
+                        constexpr int part = decltype(block_id)::value;
+                        constexpr int n = (part % 2) * 2;
+                        constexpr int i = (group % 2) * 2 + (part / 2) * 4;
+                        const int output_group = wg * 4 + group;
+                        const int block = first_block + part * 8;
+                        body(acc[group / 2][n] + i, acc[group / 2][n + 1] + i,
+                             group, part >= 2, n, output_group, block);
+                    });
+                });
+            };
+
+            for_each_block([&](float *first, float *second, int group, bool high, int n,
+                               int output_group, int block) {
+                const float inv = normalizers[group];
+                float2 a{first[0] * inv, first[1] * inv};
+                float2 b{second[0] * inv, second[1] * inv};
+                if (rotate && high) {
+                    a = splitkv::apply_rope(a, cosine[n], sine[n]);
+                    b = splitkv::apply_rope(b, cosine[n + 1], sine[n + 1]);
+                }
+                first[0] = a.x == a.x ? a.x : 0.f;
+                first[1] = a.y == a.y ? a.y : 0.f;
+                second[0] = b.x == b.x ? b.x : 0.f;
+                second[1] = b.y == b.y ? b.y : 0.f;
+                float peak = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+                peak = fmaxf(peak, __shfl_xor_sync(full, peak, 1, 4));
+                peak = fmaxf(peak, __shfl_xor_sync(full, peak, 2, 4));
+                if ((lane & 3) == 0)
+                    block_peaks[2 * (output_group * kBlocksPerGroup + block) + warp_side] = peak;
+            });
+            // Two PV warps contribute the two 16-byte halves of each output block.
+            // The final PV barrier has retired all eight D-score rendezvous.
+            if constexpr (T::kHeadSplitFixedWidth) {
+                const int pair_barrier = 4 + flashmla::dsa::hs64::hs64_warp_uniform(threadIdx.x >> 6);
+                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(pair_barrier, 64);
+            } else {
+                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+            }
+
+            auto *out = p.out_fp8 + int64_t(query) * kRows * kHeadDim;
+            auto *scales = p.out_sf + int64_t(query) * p.stride_out_sf_token;
+            for_each_block([&](const float *first, const float *second, int, bool, int,
+                               int output_group, int block) {
+                const float2 peaks = *reinterpret_cast<const float2 *>(
+                    block_peaks + 2 * (output_group * kBlocksPerGroup + block));
+                const float amax = fmaxf(1e-4f, fmaxf(peaks.x, peaks.y));
+                const auto scale = output::block32_scale(amax, OutputFormat::FP8);
+                auto *dst = reinterpret_cast<uint16_t *>(
+                    out + output_group * kGroupElements + block * 32 + warp_side * 8 + 2 * (lane & 3));
+                store_fp8_pairs<2, 8>(dst, scale.inverse, [&](int i) {
+                    const auto* pair = i == 0 ? first : second;
+                    return float2{pair[0], pair[1]};
+                });
+                if (warp_side == 0) {
+                    // Four adjacent heads occupy the four scale bytes of an aligned word.
+                    uint32_t word = scale.exponent << (8 * (head & 3));
+                    word |= __shfl_xor_sync(full, word, 4, 16);
+                    word |= __shfl_xor_sync(full, word, 8, 16);
+                    if ((lane & 15) == 0)
+                        scales[int64_t(output_group) * p.stride_out_sf_group
+                            + int64_t(block / 4) * p.stride_out_sf_word] = word;
+                }
+            });
+        }
+    }
+#endif
+
     template<typename T, typename TensorO>
     static __forceinline__ __device__ void store_fused_output(
         TensorO& rO, const float* rNorm, char* sO_addr,
@@ -555,7 +804,7 @@ struct FusedHs64Traits : Base {
         static_assert(decltype(size<1>(rowcol))::value == 16);
         const bool deferred_sink = T::kDeferPrefillSink &&
             ((Base::kIsPrefill && Base::kArch == 89) || T::kAlignedQWithSink ||
-             params.attn_sink_ptr != nullptr);
+             T::kSwaPairedSoftmax || params.attn_sink_ptr != nullptr);
         // The SM80 prefill caller already applies the sink scale and sets
         // all four rNorm entries to 1 before reaching this no-split hook.
         constexpr bool kSinkNormalizedInCaller =
@@ -578,7 +827,9 @@ struct FusedHs64Traits : Base {
         if constexpr (!kV32Layout) rope = q_rope<T>(fused, batch_idx);
         extern __shared__ char wksp_buf[];
         auto& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
-        auto* sink_scales = reinterpret_cast<float*>(wksp_buf + kNormOffset);
+        auto* sink_scales = T::kSwaPairedSoftmax
+            ? reinterpret_cast<float*>(plan.smem_sP.data()) + warpgroup_idx * 64
+            : reinterpret_cast<float*>(wksp_buf + kNormOffset);
         if constexpr (T::kDeferPrefillSink) {
             static_assert(!Norm && WideOutput);
             if (deferred_sink && item < 64) {
@@ -1023,6 +1274,30 @@ struct FusedHs64Traits : Base {
                 __ppu_barrier_sync(8 + warpgroup_idx, T::NUM_THREADS / 2, 15u);
                 const int first_tile = warpgroup_idx * 8;
                 quantize_half(stage, first_tile, std::false_type{});
+                if constexpr (T::kSwaPairedSoftmax && !T::kSwaAllShort) {
+                    static_assert(HalfLayout{}(0, 128) * sizeof(float) == T::kBlockN * 512);
+                    const int next = batch_idx + int(gridDim.z);
+                    if (warpgroup_idx == 1 && next < params.b && (params.k_batch_stride & 15) == 0 &&
+                        (reinterpret_cast<uintptr_t>(params.k_ptr) & 15) == 0) {
+                        // Columns 0–127 are retired by this warpgroup before staging next K1.
+                        __ppu_barrier_sync(9, T::NUM_THREADS / 2, 15u);
+                        using namespace flashmla::dsa::hs64;
+                        int tokens[T::kGmemPasses] = {};
+                        hs64_prefetch_next_indices<false, T>(params, next, idx_in_warpgroup, -1, tokens, 1, 2);
+                        const int next_len = params.topk_len_ptr ? __ldg(params.topk_len_ptr + next) : params.topk;
+                        typename T::InputT* pointers[T::kGmemPasses];
+                        bool valid[T::kGmemPasses];
+                        auto indices = make_tensor(make_smem_ptr(plan.smem_valid_indices.data()),
+                            Shape<_4, Int<T::kValidWords>>{}, Stride<Int<T::kValidWords>, _1>{});
+                        compute_K_addr_bf16<0, false, T, false, false>(params, next, 1, next_len, idx_in_warpgroup,
+                            -1, indices, 2, tokens, 0, pointers, valid);
+                        auto* payload = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(stage.data()));
+                        auto* scales = reinterpret_cast<uint8_t*>(plan.smem_sP.data()) +
+                            2 * T::kBlockM * sizeof(float) + T::kBlockN * 16;
+                        hs64_stage_v41_fp8_even<T>(
+                            params, payload, scales, idx_in_warpgroup, false, pointers, valid, tokens);
+                    }
+                }
                 quantize_half(stage, first_tile + 4, std::false_type{});
             } else {
                 __ppu_barrier_sync(0, T::NUM_THREADS, 15u);
