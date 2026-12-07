@@ -10,6 +10,7 @@ NATIVE_FP8_CHANNELWISE_OUTPUT = bool(
 
 NATIVE_FP8_ROTATED_QUERY = bool(getattr(_backend, "supports_native_fp8_rotated_query", False))
 NATIVE_FP8_PREPARED_ROWS = hasattr(_backend, "fused_norm_rope_attn_rope_cast_decode_fp8_rows")
+NATIVE_FP8_PREFILL = hasattr(_backend, "fused_norm_rope_attn_rope_cast_fwd_fp8")
 
 
 class NativeFP8SparseRows:
@@ -51,6 +52,9 @@ def prefill(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    use_fp8_compute: bool = False,
+    q_scale: float = 1.0,
+    kv_scale: float = 1.0,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
@@ -60,6 +64,12 @@ def prefill(
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
     D576 H64 requires positive topk divisible by 128.
+    ``use_fp8_compute=True`` selects native E4M3 QK/PV on PPU0015 for
+    D512/H64 or H128. KV must contain raw E4M3 values, with one positive
+    scalar ``kv_scale`` for the entire pool. Q stays in the permuted BF16
+    projection layout and is quantized after RoPE using ``q_scale``.
+    FP8 block32 and channel4096 output formats are supported. The returned
+    max_logits is the unrounded score maximum; LSE excludes the sink.
 
     Args (Norm):
         enable_q_norm: bool, whether to apply Q RMSNorm
@@ -81,7 +91,8 @@ def prefill(
 
     Args (Core Attn):
         q: [s_q, h_q, d_qk], bfloat16, with d_qk=512 or 576
-        kv: [s_kv, h_kv, d_qk], bfloat16, with the same d_qk as Q
+        kv: [s_kv, h_kv, d_qk], BF16, or raw E4M3 for native FP8 compute.
+            Native KV rows require a 16-byte-aligned base and row stride.
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to < 0, or >= s_kv
         sm_scale: float, scaling factor for attention scores
         d_v: value dimension, must be 512
@@ -99,12 +110,20 @@ def prefill(
         - lse: [s_q, h_q], float
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
-    results = _backend.fused_norm_rope_attn_rope_cast_fwd(
+    if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
+        raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
+    if use_fp8_compute and not NATIVE_FP8_PREFILL:
+        raise RuntimeError("Native FP8 Mega prefill requires a matching FlashMLA extension")
+    backend_prefill = (_backend.fused_norm_rope_attn_rope_cast_fwd_fp8
+                       if use_fp8_compute else _backend.fused_norm_rope_attn_rope_cast_fwd)
+    scale_args = (q_scale, kv_scale) if use_fp8_compute else ()
+    results = backend_prefill(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
 
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
+        *scale_args
     )
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse

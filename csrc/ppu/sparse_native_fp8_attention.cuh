@@ -701,8 +701,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     constexpr int BlockN = KeyTilePolicy<KeyTile>::Width;
     constexpr bool DeferredVUnpack = KeyTilePolicy<KeyTile>::DeferredV;
     constexpr bool ResidentQ = KeyTilePolicy<KeyTile>::ResidentQ;
-    constexpr bool WideScan = BM == 64 && DQK == 576 && DenseThreads == 256 &&
-        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual && !QBF16 &&
+    constexpr bool WideScan = BM == 64 && (DQK == 576 || DQK == 512) && DenseThreads == 256 &&
+        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual && (!QBF16 || DQK == 512) &&
         !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
     static_assert(!DeferredVUnpack || WideScan);
     constexpr bool PrivateDenominator = WideScan && !DeferredVUnpack;
@@ -829,7 +829,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         Tensor gQt = make_tensor(make_gmem_ptr(gQ), Shape<Int<BM>, Int<DQK>>{}, GenRowMajor{});
         for (int i = tid; i < BM * (DQK / 16); i += NTHR) {
             int r = i / (DQK / 16), g = i % (DQK / 16);
-            if constexpr (PairedPV) {
+            if constexpr (PairedPV && !QBF16) {
                 static_assert(LogicalHeads == BM && !Dual && !QBF16);
                 // Q and full-width indices share one committed startup group.
                 cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
@@ -855,7 +855,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     // The per-tile index load was a *dependent* gmem round-trip: the token id had
     // to arrive before any cp.async address could be formed, so nothing hid it.
     // Hoist only the prefix whose tiles can contain a valid index into smem once.
-    if constexpr (PairedPV) {
+    if constexpr (PairedPV && !QBF16) {
         auto stage_scalar_indices = [&] {
             for (int i = tid; i < active_tiles * BN; i += NTHR) {
                 if constexpr (TRUSTED_FULL_TOPK) {
@@ -1023,7 +1023,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             PPU_LDM((uint32_t *)&rQ(0, 0, k), qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2, qk_lbo_a,
                 qk_sbo_a);
     }
-    constexpr int ResidentQDepth = 2;
+    constexpr int ResidentQDepth = DQK == 512 ? 0 : 2;
     if constexpr (ResidentQ) {
         CUTE_UNROLL
         for (int k = 0; k < ResidentQDepth; ++k) {
@@ -1475,18 +1475,20 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
 // One-stage N128 scan. The resident-Q schedule reuses the same Q/K and PV
 // tiles across KV pool sizes and grid widths. Keep the legacy schedule when
 // the device does not report cache properties.
-template <bool Trusted>
+template <bool Trusted, int D = 576, bool QBF16 = false>
 void launch_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params) {
-    constexpr int Shared = 64 * 576 + 128 * 576 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
-    static_assert(Shared == 130560);
+    constexpr int Shared = 64 * D + 128 * D + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
+    static_assert(D == 576 ? Shared == 130560 : Shared == 118272);
     const int64_t grid = int64_t(params.queries) * (params.heads / 64);
-    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
-                                                 WideScanTile::DeferredVUnpackResidentQ, false, 4>;
+    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, D, Trusted, 256, 0, false, 64,
+                                                 WideScanTile::DeferredVUnpackResidentQ, false, 4,
+                                                 false, false, QBF16>;
     if (params.cache_bytes <= 0) {
         kernel = grid <= 64LL * params.compute_units
-            ? flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
-                                             WideScanTile::DeferredVUnpack, false, 4>
-            : flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64, 128, false, 4>;
+            ? flash_fwd_sparse_fp8_std_kernel<64, D, Trusted, 256, 0, false, 64,
+                                             WideScanTile::DeferredVUnpack, false, 4, false, false, QBF16>
+            : flash_fwd_sparse_fp8_std_kernel<64, D, Trusted, 256, 0, false, 64, 128, false, 4,
+                                             false, false, QBF16>;
     }
     hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
     kernel<<<dim3(grid), 256, Shared, params.stream>>>(

@@ -346,7 +346,8 @@ def test_prefill_lengths_sink_preallocated(heads, dim, bf16):
 
 
 @pytest.mark.parametrize(
-    "queries,width", [(3, 64), (17, 128), (64, 640), (257, 640), (257, 2048)]
+    "queries,width",
+    [(3, 64), (17, 128), (64, 640), (128, 640), (257, 640), (257, 2048), (4096, 640)],
 )
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("heads", [16, 64])

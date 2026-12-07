@@ -485,6 +485,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM>::Threads,
 
 // ---------------------------------------------------------------------------
 bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params);
+bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params,
+                        bool for_prefill);
 bool try_sparse_prefill_fp8_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
 void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
 // Host launcher: head count, Q layout and sparse width select a tile.
@@ -558,7 +560,7 @@ void run_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionPara
         (!params.qbf || (params.dim == 512 &&
                          (reinterpret_cast<uintptr_t>(params.q) & 15u) == 0)) &&
         params.qst == params.heads * params.dim && params.qsh == params.dim) {
-        if (try_sparse_fp8_std(params) || try_sparse_prefill_fp8_ws(params))
+        if (try_sparse_fp8_std(params, true) || try_sparse_prefill_fp8_ws(params))
             return;
     }
     // Partial head groups cannot use the full-head prefill kernels. Reuse
@@ -897,7 +899,8 @@ bool try_sparse_fp8_short_decode(const flashmla::sparse_native_fp8::AttentionPar
     return true;
 }
 
-bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params) {
+bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params,
+                        bool for_prefill) {
     if (params.queries <= 0 || (params.width / 64) <= 0 || (params.width / 64) > 34 ||
         (params.dim != 512 && params.dim != 576) ||
         (params.qbf && params.dim != 512) ||
@@ -918,9 +921,24 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
     if ((params.width / 64) < 8 || (long)params.queries * (params.heads / 64) <= device->compute_units ||
         device->max_threads < 256 || device->registers < 131072 || device->shared_bytes < Shared)
         return false;
-    if (params.dim == 512)
-        flashmla_fp8_std::dispatch<256, 4>(params);
-    else {
+    if (params.dim == 512) {
+        constexpr int WideShared = 3 * 64 * 512 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
+        if (for_prefill && params.heads == 64 && params.queries >= 128 && params.width % 128 == 0 &&
+            device->shared_bytes >= size_t(WideShared)) {
+            if (params.qbf) {
+                if (params.trusted_full_topk)
+                    flashmla_fp8_std::launch_wide_scan<true, 512, true>(params);
+                else
+                    flashmla_fp8_std::launch_wide_scan<false, 512, true>(params);
+            } else if (params.trusted_full_topk) {
+                flashmla_fp8_std::launch_wide_scan<true, 512>(params);
+            } else {
+                flashmla_fp8_std::launch_wide_scan<false, 512>(params);
+            }
+        } else {
+            flashmla_fp8_std::dispatch<256, 4>(params);
+        }
+    } else {
         // Output-only prefill favors four-lane gathers. For statistics-producing
         // calls, wide gathers repay their extra row passes only with enough CTAs
         // and a sparse scan of the backing pool; repeated verify queries favor
@@ -1001,6 +1019,10 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
 }
 
 // Native FP8 sparse prefill warp-specialized kernel and launch selection.
+bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params) {
+    return try_sparse_fp8_std(params, false);
+}
+
 // Producer/consumer pipeline components are shared with decode.
 
 
