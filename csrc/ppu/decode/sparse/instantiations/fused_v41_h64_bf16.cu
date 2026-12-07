@@ -172,7 +172,7 @@ constexpr int kMainScaleBytes = 16;
 // An A/B scale pair and the subsequent FP4 scale row share one warp owner.
 constexpr int kMainScaleRowBytes = 2 * kMainScaleBytes;
 
-enum class Fp8CopyPart { All, LowToScratch, High, FuturePass0, FuturePass1 };
+enum class Fp8CopyPart { All, LowToScratch, High, HighToScratch, FirstCaLow, FutureBoth };
 
 template<int RowUnit, bool Extra = false, bool WideCa = false, bool StreamCa = WideCa,
          Fp8CopyPart Part = Fp8CopyPart::All, bool TightPitch = false, bool ScalesPreloaded = false, typename Params>
@@ -180,12 +180,10 @@ __device__ __forceinline__ void stage_main(
     const Params &p, const PairedKvBank &dst, uint8_t *scales,
     uint2 rows, int tid, uint32_t lane_offset, uint8_t* low_scratch = nullptr) {
     const int lane = tid & 15;
-    constexpr int kFirst = Part == Fp8CopyPart::FuturePass1 ? 1 : 0;
-    constexpr int kEnd = Part == Fp8CopyPart::FuturePass0 ? 1 : 2;
     const uint8_t *rows_data[2];
     bool valid[2];
     #pragma unroll
-    for (int pass = kFirst; pass < kEnd; ++pass) {
+    for (int pass = 0; pass < 2; ++pass) {
         const uint32_t row_offset = pass == 0 ? rows.x : rows.y;
         valid[pass] = row_offset != kInvalidRow;
         const uint32_t row = valid[pass] ? row_offset : 0;
@@ -210,28 +208,35 @@ __device__ __forceinline__ void stage_main(
         rows_data[pass] = reinterpret_cast<const uint8_t *>(Extra ? p.extra_k_ptr : p.k_ptr) + byte_offset;
         auto *low = kv_data(dst) + lane_offset + pass * kTile * 64;
         auto *high = low + kTile * kHeadDim / 2;
-        constexpr bool kScratch = Part == Fp8CopyPart::LowToScratch || (Part == Fp8CopyPart::FuturePass0 || Part == Fp8CopyPart::FuturePass1);
-        if constexpr (Part != Fp8CopyPart::High) {
+        constexpr bool kScratch = Part == Fp8CopyPart::LowToScratch ||
+            Part == Fp8CopyPart::FirstCaLow || Part == Fp8CopyPart::FutureBoth;
+        constexpr bool kHighOnly = Part == Fp8CopyPart::High || Part == Fp8CopyPart::HighToScratch;
+        if constexpr (!kHighOnly) {
+            constexpr bool kPlanar = Part == Fp8CopyPart::FirstCaLow;
+            const int scratch_slot = kPlanar ? tid + pass * kThreads : tid * 2 + pass;
             auto* destination = kScratch
-                ? low_scratch + (tid * 2 + pass) * 16 : reinterpret_cast<uint8_t*>(low);
+                ? low_scratch + scratch_slot * 16 : reinterpret_cast<uint8_t*>(low);
             copy_kv_vector<StreamCa ? 3 : 1, RowUnit>(destination, rows_data[pass] + lane * 16, valid[pass]);
         }
-        if constexpr (!kScratch)
+        if constexpr (!kScratch) {
+            auto *destination = Part == Fp8CopyPart::HighToScratch
+                ? low_scratch + (tid + pass * kThreads) * 16 : reinterpret_cast<uint8_t *>(high);
             copy_kv_vector<StreamCa ? 3 : 1, RowUnit>(
-                high, rows_data[pass] + kHeadDim / 2 + lane * 16, valid[pass]);
+                destination, rows_data[pass] + kHeadDim / 2 + lane * 16, valid[pass]);
+        }
     }
-    if (!ScalesPreloaded && Part != Fp8CopyPart::High && lane == 0) {
+    if (!ScalesPreloaded && Part != Fp8CopyPart::High && Part != Fp8CopyPart::HighToScratch && lane == 0) {
         #pragma unroll
-        for (int pass = kFirst; pass < kEnd; ++pass) {
+        for (int pass = 0; pass < 2; ++pass) {
             const int token = (tid / 16) + pass * (kTile / 2);
             copy_kv_vector<1, RowUnit>(scales + token * kMainScaleRowBytes,
                 rows_data[pass] + kHeadDim, valid[pass]);
         }
     }
-    if constexpr (Part != Fp8CopyPart::FuturePass0) FLASH_MLA_PIPE_COMMIT();
+    FLASH_MLA_PIPE_COMMIT();
 }
 
-template<bool High, int Pass, typename T, bool CompactLow = false>
+template<bool High, int Pass, typename T, bool CompactLow = false, bool PlanarScratch = false>
 __device__ __forceinline__ void expand_main(
     const PairedKvBank &dst, const uint8_t *scales, int tid, uint32_t lane_offset,
     const uint8_t* low_scratch = nullptr) {
@@ -240,7 +245,7 @@ __device__ __forceinline__ void expand_main(
     const uint32_t offset = lane_offset + Pass * kTile * 64
         + (High ? kTile * kHeadDim / 2 : 0);
     uint4 packed;
-    const auto* source = CompactLow ? low_scratch + (2 * tid + Pass) * 16
+    const auto* source = CompactLow ? low_scratch + ((High || PlanarScratch) ? tid + Pass * kThreads : 2 * tid + Pass) * 16
         : reinterpret_cast<const uint8_t*>(kv_data(dst) + offset);
     cutlass::arch::shared_load<16>(&packed, cute::cast_smem_ptr_to_uint(source));
     const uint8_t scale = scales[token * kMainScaleRowBytes + (High ? 8 : 0) + lane / 2];
@@ -459,6 +464,8 @@ __device__ __forceinline__ void run_query(
     constexpr bool kWarpRowCopy = kWideRowCopy ||
         (DeeperQkPipeline && (!PreloadCaScales || SmallCaSingleTail));
     constexpr bool kUseScopedPublication = DeeperQkPipeline || kWideRowCopy;
+    constexpr bool kPublishInPvTail = kWideRowCopy || T::kHeadSplitCaTailPublish;
+    constexpr bool kCacheCa = DeeperQkPipeline && !PreloadCaScales && SmallCaSingleTail;
     constexpr bool kVariableTopk = T::kHeadSplitVariableTopk;
     static_assert(!kFp8CaLookahead || (!kExtraFP4 && !kVariableTopk));
     static_assert(!DeeperQkPipeline || (kFp8CaLookahead && AlignedQueryInputs));
@@ -496,6 +503,7 @@ __device__ __forceinline__ void run_query(
     static_assert(kMaskOffset % alignof(uint2) == 0);
     static_assert(kRowAddressOffset % alignof(uint32_t) == 0);
     static_assert(kRowAddressOffset + kRowAddressBytes <= sizeof(Plan));
+    auto *rebase_votes = raw + kRawBytes;
     auto *reduction = reinterpret_cast<float *>(wksp_buf + kReductionOffset);
     auto *cached_rope = reduction + 2 * kRows;
     auto *correction = cached_rope + 64;
@@ -692,7 +700,7 @@ __device__ __forceinline__ void run_query(
             }
         }
         rotate_query<T>(q, cached_rope, q_head, q_dim);
-        if constexpr (!kPureSwa) {
+        if constexpr (!kPureSwa && !kWideRowCopy) {
             if constexpr (kUseScopedPublication)
                 hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
             else
@@ -913,61 +921,86 @@ __device__ __forceinline__ void run_query(
                     *reinterpret_cast<uint32_t *>(&panel(score_head, token0 + pair * 8)) = values;
                 }
             };
-            pack(panel_a, scores[0], std::bool_constant<!clear_empty>{});
+            pack(panel_a, scores[0], std::bool_constant<!clear_empty && !kWideRowCopy>{});
             if (!skip_swa_b) pack(panel_b, scores[1], std::false_type{});
             return result;
         };
 
-        auto warpgroup_cooperative_pv_gemm = [&](const auto &sK, const auto &panel, auto first_side,
-                            auto check_markers, auto on_rebase, auto stage_microchunk, int tail_tiles) {
-            constexpr bool first_panel = decltype(first_side)::value;
-            constexpr bool marked = decltype(check_markers)::value;
-            const uint32_t k_base = matrix_base(kv_data(sK));
-            const uint32_t p_base = matrix_base(cute::raw_pointer_cast(panel.data())) + wg * 32 * 8;
+        auto pv_loader = [&](const auto &sK) {
             constexpr bool kWarpBlock32 = T::kHeadSplitWarpBlock32;
-            const uint32_t v_base = k_base + (pv_warp / 2) * 1024
+            const uint32_t v_base = matrix_base(kv_data(sK)) + (pv_warp / 2) * 1024
                 + (pv_warp & 1) * (kWarpBlock32 ? 4 : 1);
-
-            auto load_value = [&](int fragment) {
+            return [v_base](int fragment) {
                 const uint32_t address = v_base + 256 * (fragment / 4)
                     + (fragment % 4) * (kWarpBlock32 ? 1 : 2);
                 return read_paired_matrix<true>(address, 128, 64);
             };
+        };
+        auto warpgroup_cooperative_pv_gemm = [&](const auto &sK, const auto &panel, auto first_side,
+                            auto check_markers, auto on_rebase, auto after_publish, auto stage_microchunk, int tail_tiles,
+                            const uint4 (&prefix)[3], auto use_prefix) {
+            constexpr bool first_panel = decltype(first_side)::value;
+            constexpr bool marked = decltype(check_markers)::value;
+            const uint32_t p_base = matrix_base(cute::raw_pointer_cast(panel.data())) + wg * 32 * 8;
+            const auto load_value = pv_loader(sK);
             uint4 p0, p1, p02, p12;
             auto load_probabilities = [&] {
-                if constexpr (first_panel) hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+                if constexpr (first_panel) {
+                    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+                    after_publish();
+                }
                 p0 = read_matrix(p_base);
                 p1 = read_matrix(p_base + 128);
-                if constexpr (marked) {
+                if constexpr (marked && !kWideRowCopy) {
                     p02 = read_matrix(p_base + 4);
                     p12 = read_matrix(p_base + 132);
                 }
             };
-            if constexpr (marked) {
+            auto sync_marked_probabilities = [&] {
                 hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
-                load_probabilities();
-                // K0/K2 are the first columns of the two N32 score groups.
-                // In each M16 atom, lane 0 gets heads 0 and 8 at K%16==0
-                // in the low BF16 halves of the first two registers.
-                const uint32_t flags = p0.x | p0.y | p1.x | p1.y
-                    | p02.x | p02.y | p12.x | p12.y;
-                const bool rebase = hs64_warp_uniform(flags & kPRebaseMarker) != 0;
-                if (__builtin_expect(rebase, false)) {
-                    // Everyone reads both M16 groups. Retire those reads
-                    // across the WG before either group can rewrite P.
-                    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
-                    on_rebase();
+                if constexpr (kWideRowCopy) {
+                    // Read the first probability slice while the rebase vote is in flight.
+                    uint2 votes;
+                    cutlass::arch::shared_load<8>(&votes, cute::cast_smem_ptr_to_uint(rebase_votes + 8 * wg));
                     load_probabilities();
+                    after_publish();
+                    if (__builtin_expect(hs64_warp_uniform(votes.x | votes.y) != 0, false)) {
+                        // Retire every speculative reader before rewriting the P panel.
+                        hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+                        on_rebase();
+                        load_probabilities();
+                    }
+                } else {
+                    after_publish();
+                    load_probabilities();
+                    // K0/K2 are the first columns of the two N32 score groups.
+                    // In each M16 atom, lane 0 gets heads 0 and 8 at K%16==0
+                    // in the low BF16 halves of the first two registers.
+                    const uint32_t flags = p0.x | p0.y | p1.x | p1.y
+                        | p02.x | p02.y | p12.x | p12.y;
+                    const bool rebase = hs64_warp_uniform(flags & kPRebaseMarker) != 0;
+                    if (__builtin_expect(rebase, false)) {
+                        // Everyone reads both M16 groups. Retire those reads
+                        // across the WG before either group can rewrite P.
+                        hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+                        on_rebase();
+                        load_probabilities();
+                    }
                 }
-            }
+            };
+            if constexpr (marked && !kWideRowCopy) sync_marked_probabilities();
             auto pv_tiles = [&](auto tile_count) {
                 constexpr int kSlices = decltype(tile_count)::value;
                 constexpr int kDepth = DeeperQkPipeline ? 3 : (kSlices == 1 ? 4 : 6);
                 uint4 values[kDepth];
                 cute::for_each(cute::make_seq<kDepth>{}, [&](auto i) {
                     constexpr int fragment = decltype(i)::value;
-                    values[fragment] = load_value(fragment);
+                    if constexpr (decltype(use_prefix)::value && fragment < 3)
+                        values[fragment] = prefix[fragment];
+                    else
+                        values[fragment] = load_value(fragment);
                 });
+                if constexpr (marked && kWideRowCopy) sync_marked_probabilities();
                 if constexpr (!marked) load_probabilities();
 
                 if constexpr (DeeperQkPipeline) {
@@ -985,7 +1018,7 @@ __device__ __forceinline__ void run_query(
                             if constexpr (fragment + kDepth < kSlices * 4)
                                 values[fragment % kDepth] = load_value(fragment + kDepth);
                             if constexpr (n == 0 && k + 1 < kSlices) {
-                                if constexpr (marked && k + 1 == 2) {
+                                if constexpr (marked && !kWideRowCopy && k + 1 == 2) {
                                     next_p0 = p02;
                                     next_p1 = p12;
                                 } else {
@@ -1009,7 +1042,7 @@ __device__ __forceinline__ void run_query(
                             constexpr int fragment = 4 * k + n;
                             bf16_mma(acc[0][n], p0, values[fragment % kDepth]);
                             if constexpr (n == 0) {
-                                if constexpr (marked && k == 2)
+                                if constexpr (marked && !kWideRowCopy && k == 2)
                                     p1 = p12;
                                 else if constexpr (k > 0)
                                     p1 = read_matrix(p_base + 128 + 2 * k);
@@ -1026,7 +1059,7 @@ __device__ __forceinline__ void run_query(
                             if constexpr (fragment >= 1 && fragment + kDepth - 1 < kSlices * 4)
                                 values[(fragment - 1) % kDepth] = load_value(fragment + kDepth - 1);
                             if constexpr (n == 0 && k + 1 < kSlices) {
-                                if constexpr (marked && k + 1 == 2)
+                                if constexpr (marked && !kWideRowCopy && k + 1 == 2)
                                     p0 = p02;
                                 else
                                     p0 = read_matrix(p_base + 2 * (k + 1));
@@ -1104,9 +1137,11 @@ __device__ __forceinline__ void run_query(
         constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::All> copy_all{};
         constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::LowToScratch> copy_low{};
         constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::High> copy_high{};
-        constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::FuturePass0> copy_future0{};
-        constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::FuturePass1> copy_future1{};
-        auto stage_ca_fp8 = [&](const PairedKvBank &dst, int tile, auto copy_part) {
+        constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::HighToScratch> copy_high_scratch{};
+        auto *retired_scores = reinterpret_cast<uint8_t *>(wksp_buf + kExchangeOffset);
+        constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::FirstCaLow> copy_first_ca_low{};
+        constexpr std::integral_constant<Fp8CopyPart, Fp8CopyPart::FutureBoth> copy_future{};
+        auto stage_ca_fp8 = [&](const PairedKvBank &dst, int tile, auto copy_part, const uint2 *cached_rows = nullptr) {
             constexpr auto part = decltype(copy_part)::value;
             uint2 rows;
             const auto *tile_rows = kv_rows + tile * kTile;
@@ -1133,7 +1168,7 @@ __device__ __forceinline__ void run_query(
                     const auto layout_token = make_coord(token & 15, token / 16, _0{});
                     const uint32_t offset = PairedKvLayout{}(layout_token, dim) + pass * kTile * 64
                         + (warp_lane / 16) * kTile * kHeadDim / 2;
-                    copy_kv_vector<3, kCaRowUnit>(kv_data(dst) + offset, data + warp_lane * 16, valid);
+                    copy_kv_vector<kCacheCa ? 7 : 3, kCaRowUnit>(kv_data(dst) + offset, data + warp_lane * 16, valid);
                 }
                 if (!PreloadCaScales && warp_lane < 4) {
                     const int token = token_base + (warp_lane & 1);
@@ -1147,12 +1182,15 @@ __device__ __forceinline__ void run_query(
                 FLASH_MLA_PIPE_COMMIT();
                 return;
             }
-            cutlass::arch::shared_load<8>(&rows,
+            if (cached_rows) rows = *cached_rows;
+            else cutlass::arch::shared_load<8>(&rows,
                 cute::cast_smem_ptr_to_uint(tile_rows + 2 * (tid >> 4)));
             stage_main<kCaRowUnit, true, kWideCa, T::kHeadSplitStreamCa, part,
                        T::kHeadSplitTightPitch, PreloadCaScales>(
-                p, dst, (part == Fp8CopyPart::All || part == Fp8CopyPart::FuturePass0 || part == Fp8CopyPart::FuturePass1) ? raw : base_b_scales,
-                rows, tid, swa_lane_offset, next_b_low);
+                p, dst, (part == Fp8CopyPart::All || part == Fp8CopyPart::FirstCaLow ||
+                         part == Fp8CopyPart::FutureBoth) ? raw : base_b_scales,
+                rows, tid, swa_lane_offset, (part == Fp8CopyPart::HighToScratch ||
+                    part == Fp8CopyPart::FirstCaLow) ? retired_scores : next_b_low);
         };
         auto expand_ca_fp8 = [&](const PairedKvBank &dst, auto chunk, auto previous_low) {
             constexpr int c = decltype(chunk)::value;
@@ -1170,6 +1208,7 @@ __device__ __forceinline__ void run_query(
             constexpr bool has_next = decltype(produce_next)::value;
             constexpr bool prefetch_next = has_next && !kVariableTopk;
             constexpr bool swa = decltype(first_pair)::value;
+            constexpr bool stage_b_high_early = kWideRowCopy && prefetch_next && !swa;
             const int tail_tiles_b = kPureSwa && swa ? swa_b_tiles : 0;
             constexpr bool use_retired_raw = !has_next && !swa;
             // The final CA pair can exchange scores in retired KV staging,
@@ -1193,12 +1232,19 @@ __device__ __forceinline__ void run_query(
                     }
                 }
             }
-            // Publish both input banks and the next pair's scale rows.
-            if constexpr (kUseScopedPublication)
-                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
-            else
-                __syncthreads();
-            if constexpr (kPureSwa && swa) {
+            // When the previous PV tail publishes KV, no pair-entry
+            // rendezvous is needed after the initial SWA pair.
+            if constexpr (!kPublishInPvTail || swa) {
+                if constexpr (kUseScopedPublication)
+                    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
+                else
+                    __syncthreads();
+            }
+            if constexpr (kWideRowCopy && swa && prefetch_next) {
+                // Use the idle score exchange while the remaining Q fragments are live.
+                stage_ca_fp8(next_tile_a, first + 2, copy_first_ca_low);
+            }
+            if constexpr ((kPureSwa || kWideRowCopy) && swa) {
                 // The pair-entry barrier also publishes the rotated Q tail.
                 #pragma unroll
                 for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
@@ -1209,10 +1255,11 @@ __device__ __forceinline__ void run_query(
             auto *first_ca_scales = raw + kFirstCaScales;
             if constexpr (prefetch_next) {
                 if constexpr (!kExtraFP4) {
-                    if constexpr (kWideRowCopy && !swa)
-                        stage_ca_fp8(next_tile_a, first + 2, copy_high);
-                    else
+                    if constexpr (kWideRowCopy) {
+                        if constexpr (!swa) stage_ca_fp8(next_tile_a, first + 2, copy_high);
+                    } else {
                         stage_ca_fp8(next_tile_a, first + 2, copy_all);
+                    }
                     if constexpr (kFp8CaLookahead && !swa && !PreloadCaScales &&
                                   !DeeperQkPipeline && !kWideRowCopy)
                         stage_ca_fp8(tile_a, first + 3, copy_low);
@@ -1224,6 +1271,7 @@ __device__ __forceinline__ void run_query(
                 }
             }
             float scores[2][8];
+            uint2 next_b_rows;
             Fp4Row next_a_low;
             // QK A occupies the two retired P panels; each M16 group only
             // reuses its own rows after the 128-thread softmax rendezvous.
@@ -1253,7 +1301,13 @@ __device__ __forceinline__ void run_query(
                     // Let QK(A) run while the first CA copy group is in flight.
                     if constexpr (c == (PreloadCaScales ? 0 : 2)) {
                         if constexpr (kWideRowCopy) __syncwarp();
-                        stage_ca_fp8(tile_a, first + 3, copy_low);
+                        if constexpr (stage_b_high_early) {
+                            cutlass::arch::shared_load<8>(&next_b_rows,
+                                cute::cast_smem_ptr_to_uint(kv_rows + (first + 3) * kTile + 2 * (tid >> 4)));
+                            stage_ca_fp8(tile_a, first + 3, copy_low, &next_b_rows);
+                        } else {
+                            stage_ca_fp8(tile_a, first + 3, copy_low);
+                        }
                     }
                 } else if constexpr (kExtraFP4 && prefetch_next && !swa) {
                     if constexpr (c == 0) next_a_low = load_extra_row<0>(raw, tid);
@@ -1266,9 +1320,14 @@ __device__ __forceinline__ void run_query(
                     hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
                 else if constexpr (!kPureSwa)
                     __syncthreads();
-                if constexpr (kFp8CaLookahead && prefetch_next)
+                if constexpr (kFp8CaLookahead && prefetch_next) {
+                    // All Q fragments are resident in registers now.
+                    if constexpr (kWideRowCopy) stage_ca_fp8(next_tile_a, first + 2, copy_high);
                     stage_ca_fp8(tile_a, first + 3, copy_low);
+                }
             }
+            uint4 prefix_a[3], prefix_b[3];
+            constexpr bool kPrefetchPV = kWideRowCopy && !swa;
             Fp4Row next_a_high;
             uint2 masks;
             if (skip_swa_b) {
@@ -1289,7 +1348,23 @@ __device__ __forceinline__ void run_query(
                 }, [&](auto chunk) {
                     constexpr int c = decltype(chunk)::value;
                     if constexpr (!kExtraFP4 && prefetch_next) {
-                        expand_ca_fp8(next_tile_a, chunk, std::bool_constant<kWideRowCopy && !swa>{});
+                        if constexpr (kWideRowCopy && swa) {
+                            if constexpr (c == 0) {
+                                FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                                __syncwarp();
+                            }
+                            if constexpr (c == 0 || c == 2)
+                                expand_main<false, c / 2, T, true, true>(next_tile_a, raw, tid,
+                                    swa_lane_offset, retired_scores);
+                            if constexpr (c == 5) {
+                                FLASH_MLA_PIPE_WAIT_PRIOR(1);
+                                __syncwarp();
+                            }
+                            if constexpr (c == 5 || c == 7)
+                                expand_main<true, (c == 7 ? 1 : 0), T>(next_tile_a, raw, tid, swa_lane_offset);
+                        } else {
+                            expand_ca_fp8(next_tile_a, chunk, std::bool_constant<kWideRowCopy && !swa>{});
+                        }
                     } else if constexpr (swa && prefetch_next) {
                         if constexpr (c == 0)
                             next_a_low = load_extra_row<0, true>(first_ca_raw, tid, fp4_lane_offset, first_ca_scales);
@@ -1306,6 +1381,11 @@ __device__ __forceinline__ void run_query(
                             stage_extra<kCaRowUnit>(p, raw, kv_rows + (first + 3) * kTile, tid);
                         }
                         expand_extra_word<1, c / 2>(next_tile_a, next_a_high, fp4_lane_offset);
+                    }
+                    if constexpr (kPrefetchPV && c == 7) {
+                        const auto load = pv_loader(tile_a);
+                        #pragma unroll
+                        for (int i = 0; i < 3; ++i) prefix_a[i] = load(i);
                     }
                 }, tail_tiles_b);
                 // The CA pair writes to two disjoint buffers, both published here.
@@ -1342,8 +1422,12 @@ __device__ __forceinline__ void run_query(
                 sum = finish_sum(proposed);
                 const bool unsafe = !isfinite(max_so_far) || !(proposed <= 0x1p60f);
                 const bool rejected = __any_sync(full, unsafe);
-                const uint32_t marker = lane == 0 && rejected ? kPRebaseMarker : 0u;
-                *reinterpret_cast<uint32_t *>(&panel_a(score_head, token0)) = provisional.first_a | marker;
+                if constexpr (kWideRowCopy) {
+                    if (lane == 0) rebase_votes[warp] = rejected;
+                } else {
+                    const uint32_t marker = lane == 0 && rejected ? kPRebaseMarker : 0u;
+                    *reinterpret_cast<uint32_t *>(&panel_a(score_head, token0)) = provisional.first_a | marker;
+                }
             }
             auto on_rebase = [&] {
                 if constexpr (!swa) {
@@ -1368,29 +1452,39 @@ __device__ __forceinline__ void run_query(
                     }
                 }
             };
-            warpgroup_cooperative_pv_gemm(tile_a, panel_a, std::bool_constant<swa>{}, std::bool_constant<!swa>{}, on_rebase,
-                     [&](auto chunk) {
+            warpgroup_cooperative_pv_gemm(tile_a, panel_a, std::bool_constant<swa>{}, std::bool_constant<!swa>{}, on_rebase, [&] {
+                // The WG publication retires the B score exchange for these lanes.
+                if constexpr (stage_b_high_early) stage_ca_fp8(tile_a, first + 3, copy_high_scratch, &next_b_rows);
+            }, [&](auto chunk) {
                 // A's P-lane barrier also publishes the final partial sums.
                 if constexpr (!has_next && decltype(chunk)::value == 1)
                     write_head_normalizer<kDeferLse>(
                         p, query, max_so_far, sum, final_peer_sums, head_inv,
                         score_head, n_pair, lane, deferred_lse);
-            }, false);
+                if constexpr (kPrefetchPV && decltype(chunk)::value == 5) {
+                    const auto load = pv_loader(tile_b);
+                    #pragma unroll
+                    for (int i = 0; i < 3; ++i) prefix_b[i] = load(i);
+                }
+            }, false, prefix_a, std::bool_constant<kPrefetchPV>{});
             if constexpr (decltype(correct_probability)::value) {
                 if (refine_pv()) add_probability_residual(tile_a, scores[0]);
             }
 
-            // All A reads feed its PV MMAs before retirement. The pair-entry
-            // CTA barrier still publishes the following pair's new KV.
+            // The wide path retires A after priming PV(B), before writing
+            // the next B fragments into A's old bank.
             if constexpr (prefetch_next) {
-                hs64_scoped_barrier_sync<Hs64BarrierScope::Rendezvous>(1, kThreads);
+                if constexpr (!stage_b_high_early)
+                    hs64_scoped_barrier_sync<Hs64BarrierScope::Rendezvous>(1, kThreads);
                 if constexpr (!kExtraFP4) {
                     // The next A scale rows have retired and the old A bank
                     // can now hold the next B payload.
-                    if constexpr (kFp8CaLookahead)
-                        stage_ca_fp8(tile_a, first + 3, copy_high);
-                    else
-                        stage_ca_fp8(tile_a, first + 3, copy_all);
+                    if constexpr (!stage_b_high_early) {
+                        if constexpr (kFp8CaLookahead)
+                            stage_ca_fp8(tile_a, first + 3, copy_high);
+                        else
+                            stage_ca_fp8(tile_a, first + 3, copy_all);
+                    }
                 }
             }
             auto load_head_inverses = [&] {
@@ -1405,12 +1499,14 @@ __device__ __forceinline__ void run_query(
                 return;
             }
             Fp4Row next_b;
-            warpgroup_cooperative_pv_gemm(tile_b, panel_b, std::false_type{}, std::false_type{}, [] {},
+            warpgroup_cooperative_pv_gemm(tile_b, panel_b, std::false_type{}, std::false_type{}, [] {}, [] {},
                      [&](auto chunk) {
                 if constexpr (!kExtraFP4 && prefetch_next) {
                     if constexpr (kFp8CaLookahead) {
                         constexpr int c = decltype(chunk)::value;
                         if constexpr (c == 0) {
+                            if constexpr (stage_b_high_early)
+                                hs64_scoped_barrier_sync<Hs64BarrierScope::Rendezvous>(1, kThreads);
                             FLASH_MLA_PIPE_WAIT_PRIOR(1);
                             __syncwarp();
                         }
@@ -1423,16 +1519,21 @@ __device__ __forceinline__ void run_query(
                             }
                             __syncwarp();
                         }
-                        if constexpr (c % 2 == 0) {
-                            expand_main<(c >= 4), (c / 2) % 2, T, (c < 4)>(
-                                tile_a, next_b_scales, tid, swa_lane_offset, next_b_low);
+                        if constexpr (kPublishInPvTail && c == 7) {
+                            // The next KV stores and the old B TSM reads are
+                            // complete. The final MMA inputs are in registers.
+                            hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
                         }
-                        if constexpr (kWideRowCopy && (c == 0 || c == 2)) {
+                        if constexpr (c % 2 == 0) {
+                            expand_main<(c >= 4), (c / 2) % 2, T, (c < 4) || stage_b_high_early>(
+                                tile_a, next_b_scales, tid, swa_lane_offset,
+                                c >= 4 && stage_b_high_early ? retired_scores : next_b_low);
+                        }
+                        if constexpr (kWideRowCopy && c == 2) {
                             if (first + 4 < last_tile) {
-                                // Each lane refills its scratch as its B-low pass retires.
+                                // Both old B-low passes have retired from the scratch.
                                 __syncwarp();
-                                if constexpr (c == 0) stage_ca_fp8(next_tile_a, first + 4, copy_future0);
-                                else stage_ca_fp8(next_tile_a, first + 4, copy_future1);
+                                stage_ca_fp8(next_tile_a, first + 4, copy_future);
                             }
                         }
                     } else {
@@ -1454,7 +1555,7 @@ __device__ __forceinline__ void run_query(
                     // the final PV(B) can cover the four shared reads.
                     load_head_inverses();
                 }
-            }, tail_tiles_b);
+            }, tail_tiles_b, prefix_b, std::bool_constant<kPrefetchPV>{});
         };
         using Refine = std::bool_constant<T::kUseTopkLengths>;
         auto process_ca = [&](auto tile_count, auto correct_probability) {
@@ -1574,7 +1675,8 @@ __device__ __forceinline__ void run_query(
         }
         auto* output_peaks = T::kPerTokenScale ? group_peaks
             : reinterpret_cast<float*>(wksp_buf + kExchangeOffset);
-        T::template store_fused_output<T>(
+        constexpr bool kStoreScaleBytes = kCacheCa && !T::kHeadSplitCaTailPublish;
+        T::template store_fused_output<T, kStoreScaleBytes>(
             p, query, cached_rope, acc, output_normalizers, output_peaks, pv_warp, lane, wg);
         if constexpr (kDeferLse) {
             // Keep the final PV and peak barriers independent of the LSE
@@ -1656,8 +1758,14 @@ struct FusedHs64HeadSplitWiTraits : Packed {
     static constexpr bool kHeadSplitStreamCa = StreamCa;
     static constexpr bool kHeadSplitFp8CaLookahead = Fp8CaLookahead;
     static constexpr bool kHeadSplitTightPitch = TightPitch;
+    static constexpr bool kHeadSplitCaTailPublish = false;
     static_assert(!TightPitch || WideCa);
     static_assert(!Bf16Output || !Packed::kPerTokenScale);
+};
+
+template<typename Base>
+struct FusedHs64CaTailPublishTraits : Base {
+    static constexpr bool kHeadSplitCaTailPublish = true;
 };
 
 struct FusedHs64V4SwaK128Traits
@@ -1796,9 +1904,17 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
                 constexpr bool kDeeperPipeline = !T::kHeadSplitWideCa;
                 constexpr bool kPreloadCaScales = Order == Hs64QueryOrder::SmallCaTwoWaveRanges;
                 for (int query = first; query < last; ++query) {
-                    flashmla::dsa::hs64::head_split::run_query<T, kPreloadCaScales, true, kDeeperPipeline>(
-                        params, query, wksp_buf);
-                    if (query + 1 < last) __syncthreads();
+                    constexpr bool kDeferLse = Order == Hs64QueryOrder::UpperTwoWaveRanges;
+                    flashmla::dsa::hs64::head_split::run_query<T, kPreloadCaScales, true,
+                        kDeeperPipeline, kDeferLse>(params, query, wksp_buf);
+                    if (query + 1 < last) {
+                        // Adjacent queries reuse TSM but write disjoint output rows.
+                        if constexpr (Order == Hs64QueryOrder::UpperTwoWaveRanges)
+                            flashmla::dsa::hs64::hs64_scoped_barrier_sync<
+                                flashmla::dsa::hs64::Hs64BarrierScope::Shared>(0, T::NUM_THREADS);
+                        else
+                            __syncthreads();
+                    }
                 }
                 return;
             } else if constexpr (Order == Hs64QueryOrder::ClusteredWithCaScales ||
@@ -1912,6 +2028,43 @@ static bool has_aligned_hs64_query_inputs(const FusedParams& params) {
     return params.extra_topk == 512 && (alignment & 15) == 0;
 }
 
+template<typename T>
+static auto two_wave_fp8_range_kernel(const typename T::FusedParams& params) {
+    using TailPublish = FusedHs64CaTailPublishTraits<T>;
+    // Use early KV publication with smaller CA pages, where the next
+    // async group spans more pages for the same number of tokens.
+    if (params.extra_page_block_size <= 128)
+        return &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+            TailPublish, Hs64QueryOrder::UpperTwoWaveRanges, true>;
+    return &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+        T, Hs64QueryOrder::UpperTwoWaveRanges, true>;
+}
+
+template<int Cores>
+static bool use_two_wave_fp8_ranges(int queries) {
+    const int rows_per_core = (queries + Cores - 1) / Cores;
+    const int two_wave_rows = (rows_per_core + 1) / 2 * 2;
+    if (queries >= 64 * Cores && queries < 128 * Cores) {
+        // Keep nearby queries on the same CTA without adding a row to the longest wave.
+        return two_wave_rows == rows_per_core;
+    }
+    // Two ranges add at most one query per SM over a single range
+    // and launch fewer CTAs than the 22-query tiles.
+    if (queries >= 128 * Cores && queries < 256 * Cores) return true;
+    // At high Q, two waves reduce CTA starts if they leave no more queries on
+    // the busiest SM than either of the existing range schedules.
+    return queries >= 256 * Cores && two_wave_rows <= (rows_per_core + 2) / 3 * 3;
+}
+
+template<int Cores>
+static bool use_two_wave_fp8_large_cache(int queries, int page_size, int grouped_stripe_rows) {
+    if (page_size > 128) return false;
+    const int pair_tail = queries % (2 * Cores);
+    // Contiguous ranges distribute a partial paired wave across all cores.
+    return (queries < grouped_stripe_rows && pair_tail > 0 && pair_tail <= Cores) ||
+        (queries >= 128 * Cores && queries < 256 * Cores);
+}
+
 template<typename T, auto Kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T>,
          bool CacheSmemAttribute = false>
 static void launch_fused_hs64_wi(
@@ -1976,6 +2129,13 @@ static void launch_fused_hs64_wi(
                         has_aligned_hs64_query_inputs(params)) {
                         if (params.b < 2 * kMinFp8StripeRows) {
                             kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T, Hs64QueryOrder::Linear, true>;
+                        } else if ((cache_bytes <= kFourWaveStripeCacheBytes &&
+                                    use_two_wave_fp8_ranges<kCores>(params.b)) ||
+                                   (cache_bytes > kFourWaveStripeCacheBytes &&
+                                    use_two_wave_fp8_large_cache<kCores>(
+                                        params.b, params.extra_page_block_size, kMinGroupedStripeRows))) {
+                            kernel = two_wave_fp8_range_kernel<T>(params);
+                            grid_rows = 2 * kCores;
                         } else if (cache_bytes > kFourWaveStripeCacheBytes &&
                                    params.b < 2 * kMinGroupedStripeRows) {
                             const int rows_per_core = (params.b + kCores - 1) / kCores;
