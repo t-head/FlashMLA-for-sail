@@ -186,6 +186,10 @@ def decode(
             disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
             defaults to "all" and accepts "1" for mixed layers only or "0"
             for FP32 PV. All modes use the supplied scalar Q and KV scales.
+            For the optional direct BF16-query exponent reuse, also set
+            FLASHMLA_NATIVE_FP8_BF16_Q_GUARD=1 with guarded softmax set to
+            "strict". This requires 1024 query rows, 128+512 candidates,
+            and a positive attention scale.
         k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 and V4 use native FP8 rows
             of 656 and 584 bytes respectively. Both require SM89, 8 or 64 query heads, disabled Q norm,
             and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.
