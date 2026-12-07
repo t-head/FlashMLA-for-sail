@@ -549,7 +549,7 @@ struct FusedHs64Traits : Base {
 #if ACOMPUTE_VERSION >= 10500
     // Each warpgroup owns all columns of its heads. Reuse the packed output
     // conversion and exchange only the scale partials needed by its layout.
-    template<typename T>
+    template<typename T, bool StoreScaleBytes = false>
     static __forceinline__ __device__ void store_fused_output(
         const FusedParams& p, int query, const float* rope, float (&acc)[2][4][8],
         const float (&normalizers)[4], float* peaks, int pv_warp, int lane, int wg) {
@@ -683,7 +683,7 @@ struct FusedHs64Traits : Base {
                     auto* dst = reinterpret_cast<uint16_t*>(
                         out + output_group * kGroupElements + block * 32 + 2 * (lane & 3));
                     store_fp8_pairs<4, 4>(dst, scale.inverse, [&](int n) { return values[n]; });
-                    if constexpr (!T::kPackedHasExtra) {
+                    if constexpr (!T::kPackedHasExtra || StoreScaleBytes) {
                         // Each group of four lanes owns a distinct scale byte.
                         if ((lane & 3) == 0) {
                             auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
