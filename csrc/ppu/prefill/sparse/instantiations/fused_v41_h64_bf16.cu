@@ -2,6 +2,7 @@
 #include <cmath>
 
 #include "sparse/fused_v41_hs64.cuh"
+#include "prefill/sparse/sparse_prefill_wipc.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
@@ -457,7 +458,38 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
 }
 
 template<bool EnableNorm>
+bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc(const Params& p) {
+    namespace wipc = flashmla::sparse_prefill::wipc;
+    if (p.arch != 89 || p.h_q != 64 || p.enable_q_norm != EnableNorm) return false;
+    if (p.s_q == 0) return true;
+    if (p.d_qk == 576) {
+        if constexpr (!EnableNorm) {
+            if (p.per_token_scale && p.output_format == OutputFormat::FP8 && wipc::can_launch_wipc_fused<576>(p)) {
+                wipc::launch_fused_prefill_wipc<576, false, OutputFormat::FP8, true, 64>(p);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (p.d_qk == 512 && wipc::can_launch_wipc_fused<512>(p)) {
+        if (p.output_format == OutputFormat::FP8) {
+            if (p.per_token_scale)
+                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, true, 64>(p);
+            else
+                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, false, 64>(p);
+            return true;
+        }
+        if (p.output_format == OutputFormat::BF16 && !p.per_token_scale) {
+            wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::BF16, false, 64>(p);
+            return true;
+        }
+    }
+    return false;
+}
+
+template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_hs64(const Params& p) {
+    if (try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<EnableNorm>(p)) return;
     if (p.per_token_scale) {
         run_fused_prefill_hs64_output<EnableNorm>(OutputParams<true>{p});
     } else {
@@ -467,7 +499,9 @@ void run_fused_norm_rope_attn_rope_cast_prefill_hs64(const Params& p) {
 
 template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<FwdMode::Prefill, 64, false, false>(const Params&);
 template void run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(const Params&);
+template bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<false>(const Params&);
 template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<FwdMode::Prefill, 64, true, false>(const Params&);
 template void run_fused_norm_rope_attn_rope_cast_prefill_hs64<true>(const Params&);
+template bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<true>(const Params&);
 
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn

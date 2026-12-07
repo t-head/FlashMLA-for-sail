@@ -210,6 +210,7 @@ def bench_fused(fn, num_runs):
         "fused_norm_rope_attn_rope_cast_wi_kernel",
         "fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel",
         "fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel",
+        "fused_norm_rope_attn_rope_cast_prefill_wipc_kernel",
         "flash_sparse_prefill_fwd_wg_kernel",
         "flash_sparse_prefill_fwd_kernel",
         "flash_sparse_decode_wg_kernel",
@@ -228,7 +229,7 @@ def bench_fused(fn, num_runs):
 
 
 @torch.inference_mode()
-def run_test(p: TestParam, *, scale_gran=None) -> bool:
+def run_test(p: TestParam, *, scale_gran=None, enable_q_norm=None) -> bool:
     if p.seed == -1:
         global _counter
         p.seed = _counter.next()
@@ -247,7 +248,8 @@ def run_test(p: TestParam, *, scale_gran=None) -> bool:
     # TODO Make q weight non-contiguous
 
     o_scale_gran = output_scale_gran if scale_gran is None else scale_gran
-    enable_q_norm = p.d_qk == 512 and random.choice([False, True])
+    if enable_q_norm is None:
+        enable_q_norm = p.d_qk == 512 and random.choice([False, True])
     token_positions = torch.randint(0, max_token_position, (p.s_q, ), dtype=torch.int32)
 
     wv_group_size = 8
@@ -562,13 +564,42 @@ def run_native_tests(run_to_finish):
             failed.append(case)
             if not run_to_finish:
                 return failed
+    # Exercise SM89 WIPC fused prefill across contiguous/strided KV, H64/H128, D512/D576, block32/ch4096, and Q-norm.
+    wipc_fused_cases = [
+        (TestParam(40, 512, 384, h_q, d_qk=512, seed=400 + i, num_runs=0,
+                   have_attn_sink=True, have_topk_length=True, is_all_indices_invalid=True,
+                   contiguous_inputs=(i % 2 == 0)), gran, qnorm)
+        for i, (h_q, gran, qnorm) in enumerate([
+            (64,  32,   False),
+            (64,  32,   True),
+            (64,  4096, False),
+            (64,  4096, True),
+            (128, 32,   False),
+            (128, 32,   True),
+            (128, 4096, False),
+            (128, 4096, True),
+        ])
+    ] + [
+        (TestParam(80, 512, 512, h_q, d_qk=576, seed=420 + i, num_runs=0,
+                   have_attn_sink=True, have_topk_length=True, is_all_indices_invalid=True,
+                   contiguous_inputs=contig), 4096, False)
+        for i, (h_q, contig) in enumerate([(64, True), (64, False), (128, True), (128, False)])
+    ] + [
+        (TestParam(1, 256, 256, 128, d_qk=576, seed=430, num_runs=0,
+                   have_attn_sink=True, contiguous_inputs=False), 4096, False),
+    ]
+    for case, gran, qnorm in wipc_fused_cases:
+        if not run_test(case, scale_gran=gran, enable_q_norm=qnorm):
+            failed.append(case)
+            if not run_to_finish:
+                return failed
     with pytest.raises(RuntimeError, match="V3.2 fused Prefill requires SM89"):
         flash_mla.fused_norm_rope_attn_rope_cast.prefill(
             False, rms_norm_eps, torch.zeros(1, dtype=torch.int32), False, 64, cos_sin_cache,
             8, 32, True, True, True, torch.zeros((1, 64, 576)), torch.zeros((1, 1, 576)),
             torch.zeros((1, 1, 1), dtype=torch.int32), sm_scale=1.0,
         )
-    total = len(decode_cases) + len(prefill_cases)
+    total = len(decode_cases) + len(prefill_cases) + len(wipc_fused_cases)
     print(f"{total - len(failed)}/{total} extra numerical cases passed, plus 5 admission checks")
     return failed
 

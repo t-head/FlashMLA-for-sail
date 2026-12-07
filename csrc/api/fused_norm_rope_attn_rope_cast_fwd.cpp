@@ -158,7 +158,8 @@ int logical_sm_count();
 template<FwdMode Mode, int Heads, bool EnableNorm>
 void launch_fused(const Params& p) {
     if constexpr (Mode == FwdMode::Prefill) {
-        if (p.arch == 89 && p.s_q < logical_sm_count() && p.topk == 128) {
+        if (p.arch == 89 && p.s_q > 0 && p.s_kv > 0
+            && int64_t(p.s_q) * (Heads / 16) <= logical_sm_count() && p.topk == 128) {
             fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
             return;
         }
@@ -170,6 +171,10 @@ void launch_fused(const Params& p) {
         }
     }
     if constexpr (Mode == FwdMode::Prefill && Heads == 64) {
+        // WIPC supports arbitrary topk >= 0 and strided KV; check before legacy topk % 128 guard.
+        if (p.arch == 89 && fused::core_attn::try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<EnableNorm>(p)) {
+            return;
+        }
         const bool aligned_kv = (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0;
         if constexpr (!EnableNorm) {
             if (p.arch == 80 && !p.per_token_scale && p.s_q == 1 && p.topk == 640
@@ -541,15 +546,16 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
     if (p.d_qk == 576) {
-        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64) && !p.enable_q_norm
+        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || p.h_q == 128) && !p.enable_q_norm
                     && p.per_token_scale && p.output_format == OutputFormat::FP8,
-                    "V3.2 fused Prefill requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output");
+                    "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output");
         TORCH_CHECK(p.stride_q_s_q % 8 == 0 && reinterpret_cast<uintptr_t>(p.q) % 16 == 0
                     && p.stride_kv_s_kv % 8 == 0 && reinterpret_cast<uintptr_t>(p.kv) % 16 == 0,
                     "V3.2 fused Prefill requires 16-byte-aligned Q and KV rows");
-        const int topk_alignment = p.h_q == 8 ? 64 : 128;
-        TORCH_CHECK(p.topk > 0 && p.topk % topk_alignment == 0,
-                    "V3.2 fused Prefill requires positive topk divisible by ", topk_alignment);
+        if (p.h_q == 8) {
+            TORCH_CHECK(p.topk > 0 && p.topk % 64 == 0,
+                        "V3.2 fused Prefill requires positive topk divisible by 64");
+        }
     }
 
     auto [out, out_sf] = allocate_fused_output(p, q);
@@ -559,6 +565,8 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     p.lse = lse.data_ptr<float>();
     if (p.d_qk == 576 && p.h_q == 64) {
         fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(p);
+    } else if (p.d_qk == 576 && p.h_q == 128) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h128<false>(p);
     } else if (p.h_q == 8) {
         if (p.enable_q_norm) fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<true>(p);
         else fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);

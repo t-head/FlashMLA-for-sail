@@ -60,6 +60,9 @@ template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_hs64(const Params& params);
 
 template<bool EnableNorm>
+bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc(const Params& params);
+
+template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& params);
 
 template<bool Norm>

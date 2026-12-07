@@ -20,6 +20,13 @@ void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params);
 
 } // namespace flashmla::dsa::hs64
 
+namespace flashmla::sparse_prefill::wipc {
+
+template<int HeadDim>
+bool try_run_flash_sparse_prefill_fwd_wipc(SparsePrefillParams &params);
+
+} // namespace flashmla::sparse_prefill::wipc
+
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
     // constexpr int B_H = 64; // kBlockM
@@ -44,6 +51,18 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
             }
         }
     }
+    if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
+        if (is_sm89_or_newer() && params.h_q >= 64 && params.h_q % 64 == 0 &&
+            params.h_kv == 1 && params.d_v == 512 &&
+            (params.d_qk == 512 || params.d_qk == 576)) {
+            bool launched = false;
+            DISPATCH_HEAD_DIM(params.d_qk, HEAD_DIM_QK, [&]() {
+                launched = flashmla::sparse_prefill::wipc::try_run_flash_sparse_prefill_fwd_wipc<HEAD_DIM_QK>(params);
+            });
+            if (launched) return;
+        }
+    }
+
     FLASH_ASSERT(params.topk % (2*B_TOPK) == 0);   // To save some boundry checkings
     FLASH_ASSERT(params.topk > 0);
     // FLASH_ASSERT(params.h_q % B_H == 0);

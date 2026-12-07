@@ -217,6 +217,21 @@ def main(loops=1):
             TestParam(274, 95, 128, h_q=8, seed=8103, num_runs=0, is_fp8=False,
                       have_attn_sink=True, have_topk_length=True, is_all_indices_invalid=True),
         ])
+        # Exercise SM89 WIPC sparse prefill with contiguous inputs across D512/D576 and H64/H128/H192.
+        wipc_seed = 8200
+        for d_qk in (512, 576):
+            for h_q in (64, 128, 192):
+                for s_q, s_kv, topk, have_len, have_sink, all_inv in (
+                    (1,  256, 128, False, True,  False),
+                    (78, 512, 384, True,  True,  True),
+                    (80, 512, 640, False, False, False),
+                ):
+                    testcases.append(TestParam(
+                        s_q, s_kv, topk, h_q=h_q, d_qk=d_qk, seed=wipc_seed,
+                        num_runs=0, have_attn_sink=have_sink, have_topk_length=have_len,
+                        is_all_indices_invalid=all_inv, contiguous_inputs=True,
+                    ))
+                    wipc_seed += 1
     # testcases = first_case
 
     is_no_cooldown = lib.is_no_cooldown()

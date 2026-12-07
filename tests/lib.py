@@ -183,10 +183,11 @@ def generate_testcase(t: TestParam) -> Testcase:
     # print(f'top_k:\n {t.topk}\n')
     # print(f'topk_length:\n {topk_length}\n')
 
-    q = kk.non_contiguousify(q)
-    kv = kk.non_contiguousify(kv)
-    do = kk.non_contiguousify(do)
-    indices = kk.non_contiguousify(indices)
+    if not t.contiguous_inputs:
+        q = kk.non_contiguousify(q)
+        kv = kk.non_contiguousify(kv)
+        do = kk.non_contiguousify(do)
+        indices = kk.non_contiguousify(indices)
 
     return Testcase(
         p=t,
