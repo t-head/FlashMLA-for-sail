@@ -105,8 +105,8 @@ sparse_attn_prefill_interface(
                 // Read profiling parameters on a side stream to avoid synchronizing the capture stream.
                 hggcStream_t side_stream;
                 if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                    auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
                     topk_len_str = fmha_prof_params.nvtx_param2str<int>(params.topk_length, params.s_q, side_stream);
-                    hggcStreamDestroy(side_stream);
                 }
             } else {
                 topk_len_str = fmha_prof_params.nvtx_param2str<int>(params.topk_length, params.s_q, params.stream);
@@ -121,8 +121,12 @@ sparse_attn_prefill_interface(
         );
     }
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
     run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    profiling_guard.release();
 
     return {out, max_logits, lse};
 }
