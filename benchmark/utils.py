@@ -1,21 +1,31 @@
 import os
 import csv
 import subprocess
+import sys
 import re
 import time
-import torch
-device_name = torch.cuda.get_device_name()
 dev_name_mapping = {
     "PPU-ZW810E": "810e", "PPU-ZW810": "810", "PPU-ZW610": "610",
     "ZW-M890P": "890P", "ZW-M890L": "890L", "ZW-M530": "530", 
 }
 
 
+def get_profiler_device_name():
+    """Identify the device without creating a CUDA context in the profiler parent."""
+    override = os.environ.get("FLASH_MLA_BENCH_DEVICE_NAME")
+    if override:
+        return override
+    probe = [sys.executable, "-c", "import torch; print(torch.cuda.get_device_name())"]
+    names = subprocess.check_output(probe, text=True, timeout=30).splitlines()
+    return names[-1].strip()
+
+
 def run_cmd(cmd: str, timeout=3600, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
     print(f"Run command: {cmd}, timeout: {timeout}")
-    ret = subprocess.run(args=cmd, timeout=timeout, shell=True, stdout=stdout, stderr=stderr, encoding="utf-8")
+    ret = subprocess.run(args=["bash", "-o", "pipefail", "-c", cmd], timeout=timeout,
+                         stdout=stdout, stderr=stderr, encoding="utf-8")
     if stdout:
-        for line in ret.stdout.splitlines() + ret.stderr.splitlines():
+        for line in (ret.stdout or "").splitlines() + (ret.stderr or "").splitlines():
             print(line)
     if ret.returncode != 0:
         print(f"Run command failed!")
@@ -124,9 +134,7 @@ def read_cycle_from_nculog(filename):
         # fwd unit case
         return fwd_cycle_sum, fwd_tc, fwd_l2, fwd_hbm, fwd_cycle, duration, op_cycles
     else:
-        print("Not valid CSV file!")
-        return 0, 0, 0, 0, 0, 0, []
-        #exit(-1)
+        raise RuntimeError(f"No profiler metrics found in {filename}")
 
 def batch_read_cycle_from_nculog(filename, fa_cases):
     '''
@@ -176,6 +184,7 @@ def batch_read_cycle_from_nculog(filename, fa_cases):
     start_flag, end_flag = False, False
 
     j = 0
+    fwd_cycle = fwd_cycle_sum = duration = fwd_tc = fwd_l2 = fwd_hbm = extra_duration = 0
     for i in range(len(kernel_list)):
         op = kernel_list[i]
         cycle = cycles_list[i]
@@ -217,7 +226,8 @@ def batch_read_cycle_from_nculog(filename, fa_cases):
                 "get_mla_metadata_kernel": extra_duration,
             })
             j += 1
-    # return statistics data
+    if len(output_list) != len(fa_cases):
+        raise RuntimeError(f"Profiler returned {len(output_list)} cases; expected {len(fa_cases)}")
     return output_list
 
 def clean_casename(name):
@@ -230,11 +240,13 @@ def clean_casename(name):
     return name
 
 def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, backend="flash_mla", args=None):
+    device_name = get_profiler_device_name()
     mode = args.mode
     consecutive = args.consecutive
     output_lines = list()
+    failures = []
     # headers = ["casename","cycle","tc efficiency", "hbm efficiency", "cmd", "detail"]
-    headers = ["casename","cycles(sm__cycles_elapsed.max)","tc_pct(TensorCell efficiency %)","L2_hit_pct(L2 hit rate %)","hbm_pct(HBM bandwidth efficiency %)","inner_cycles","duration_us(gpu__time_duration.sum)","ncu_cmd","detail"]
+    headers = ["casename","cycles(sm__cycles_elapsed.max)","tc_pct(TensorCell efficiency %)","L2_hit_pct(L2 hit rate %)","hbm_pct(HBM bandwidth efficiency %)","inner_cycles","duration_us(gpu__time_duration.sum)","ncu_cmd","detail","status"]
     # new_row=["casename"]  metrics.get("name", [])  ["detail"]
     # output_lines.append(new_row)
     if not os.path.exists("./logs"):
@@ -248,7 +260,7 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
             exit(1)
         # run by caselist
         if mode == "full":
-            output_name = clean_casename(case) + backend
+            output_name = clean_casename(os.path.basename(args.caselist)) + backend
             cmd = '{} --set full {} -o {} python ./run_flash_mla.py --backend={} --caselist="{}" \
                 2>&1 | tee -a {}'.format("ncu" if dev == "gpu" else "acu", kernel_pattern, output_name, backend, args.caselist, log_file)
         else:
@@ -263,14 +275,18 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
         if mode != "full":
             if ret.returncode == 0:
                 output_list = batch_read_cycle_from_nculog(log_file, fa_cases)
-                output_file = f'{os.path.basename(args.caselist).split(".")[0]}_{dev_name_mapping[device_name]}_flashmla_acu_result.csv'
+                for row in output_list:
+                    row["status"] = "pass"
+                output_file = f'{os.path.basename(args.caselist).split(".")[0]}_{dev_name_mapping.get(device_name, clean_casename(device_name))}_flashmla_acu_result.csv'
                 with open(output_file, 'w', encoding='utf-8', newline='') as f:
                     writer = csv.DictWriter(f, fieldnames=output_list[0].keys())
                     writer.writeheader()
                     writer.writerows(output_list)
 
             else:
-                print("ERROR: failed to run cmd, please check!!")
+                raise RuntimeError(f"Profiler batch failed with exit code {ret.returncode}: {cmd}")
+        elif ret.returncode != 0:
+            raise RuntimeError(f"Profiler batch failed with exit code {ret.returncode}: {cmd}")
         return
     for case in fa_cases:
         timestamp = str(round(time.time() * 1000))
@@ -294,9 +310,14 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
         ret = run_cmd(cmd)
 
         if mode != "full":
+            parse_error = None
             if ret.returncode == 0:
-                cycles, tc, l2, hbm, inner_cycle, duration, detail = read_cycle_from_nculog(log_file)
-                row = [case.replace(",","_"), str(cycles), str(tc), str(l2), str(hbm), str(inner_cycle), str(duration), str(cmd), str(detail)]
+                try:
+                    cycles, tc, l2, hbm, inner_cycle, duration, detail = read_cycle_from_nculog(log_file)
+                except (ValueError, RuntimeError, AssertionError, IndexError) as error:
+                    parse_error = str(error)
+            if ret.returncode == 0 and parse_error is None:
+                row = [case.replace(",","_"), str(cycles), str(tc), str(l2), str(hbm), str(inner_cycle), str(duration), str(cmd), str(detail), "pass"]
                 output_lines.append(row)
                 csv_path = f"{output_file}_{backend}.csv"
                 file_is_new = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
@@ -307,9 +328,17 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
                     writer.writerow(row)
                     print("write result succeed")
             else:
-                print("ERROR: failed to run cmd, please check!!")
-                if len(fa_cases) == 1:
-                    exit(-1) # only one case, fail and exit
+                failures.append(case)
+                csv_path = f"{output_file}_{backend}.csv"
+                file_is_new = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
+                with open(csv_path, "a", newline="") as stream:
+                    writer = csv.writer(stream)
+                    if file_is_new:
+                        writer.writerow(headers)
+                    writer.writerow([case.replace(",", "_"), *([""] * 6), cmd,
+                                     parse_error or f"Profiler exited {ret.returncode}", "failed"])
+        elif ret.returncode != 0:
+            failures.append(case)
 
     output_file = output_file + '_' + backend + '.csv'
     if len(fa_cases) == 1:
@@ -318,12 +347,16 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
             for row in output_lines:
                 writer.writerow(row)
             print("write result to local.log succeed")
-    if run_local:
+    if run_local and not failures:
         with open(output_file, "w") as f:
             writer = csv.writer(f)
+            writer.writerow(headers)
             for row in output_lines:
                 writer.writerow(row)
             print("write result succeed")
+
+    if failures:
+        raise RuntimeError(f"{len(failures)} profiler case(s) failed; see logs and output CSV")
 
 def read_cmds_from_file(casefile):
     test_cases = list()

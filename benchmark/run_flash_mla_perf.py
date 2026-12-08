@@ -1,10 +1,9 @@
 import argparse
 import os
-import torch
-from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_cmds_from_file
+from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_cmds_from_file, get_profiler_device_name
 import multiprocessing as mp
 
-device_name = torch.cuda.get_device_name()
+device_name = get_profiler_device_name()
 USE_PPU = (device_name.lower().find("ppu") != -1) or (device_name.lower().find("zw") != -1)
 if not any(k in device_name.lower() for k in ['ppu', 'zw','nvidia']):
     print("Warning: Unrecognized device name: "+ device_name)
@@ -61,3 +60,8 @@ if __name__ == '__main__':
             p = mp.Process(target=worker, args=(num_gpus[i], fa_cases_groups[i], args.output, "ppu" if USE_PPU else "gpu", args.local, args.backend, args))
             p.start()
             processes.append(p)
+
+        for process in processes:
+            process.join()
+        if any(process.exitcode != 0 for process in processes):
+            raise SystemExit(1)
