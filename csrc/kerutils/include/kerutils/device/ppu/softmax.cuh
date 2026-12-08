@@ -10,8 +10,10 @@
 
 #include <cute/tensor.hpp>
 
+#include <cutlass/arch/memory.h>
 #include <cutlass/numeric_types.h>
 
+#include "kerutils/common/api_compat.h"
 #include "utils.h"
 
 // File Path: /usr/local/cuda/include/math_constants.h
@@ -495,6 +497,217 @@ struct SoftmaxBetweenWarps {
         return lse;
     };
 
+};
+
+// The two D groups retain different eight-head halves of each QK fragment.
+// Each lane owns one row, eight columns in each N64 panel, and a partial sum.
+template<bool GuardedPv>
+struct M32PairedSoftmax {
+    float row_max = GuardedPv ? -0x1.fffffep+127f : -INFINITY;
+    float row_sum = 0.f;
+    float reference_log2 = -0x1.fffffep+127f;
+
+    __forceinline__ __device__ float normalization_max_log2() const {
+        if constexpr (GuardedPv) return reference_log2;
+        else return row_max;
+    }
+
+    template<typename Scores>
+    static __forceinline__ __device__ float panel_local_maximum(const Scores& scores_a, const Scores& scores_b) {
+        MaxOp<float> max_op;
+        const auto max_for_column = [&](auto col) {
+            return max_op(max_op(scores_a(col, _0{}), scores_a(col, _1{})),
+                          max_op(scores_b(col, _0{}), scores_b(col, _1{})));
+        };
+        const float max_01 = max_op(max_for_column(_0{}), max_for_column(_1{}));
+        const float max_23 = max_op(max_for_column(_2{}), max_for_column(_3{}));
+        return max_op(max_01, max_23);
+    }
+
+    template<typename Scores>
+    static __forceinline__ __device__ float panel_local_minimum(const Scores& scores_a, const Scores& scores_b) {
+        auto min_column = [&](auto col) {
+            return fminf(fminf(scores_a(col, _0{}), scores_a(col, _1{})),
+                         fminf(scores_b(col, _0{}), scores_b(col, _1{})));
+        };
+        float result = fminf(fminf(min_column(_0{}), min_column(_1{})),
+                             fminf(min_column(_2{}), min_column(_3{})));
+        if (result == -INFINITY) {
+            // Masked scores contribute exactly zero in either reference.
+            result = INFINITY;
+            for_each(make_seq<8>{}, [&](auto i) {
+                constexpr int v = decltype(i)::value;
+                const float a = scores_a(Int<v % 4>{}, Int<v / 4>{});
+                const float b = scores_b(Int<v % 4>{}, Int<v / 4>{});
+                result = fminf(result, a == -INFINITY ? INFINITY : a);
+                result = fminf(result, b == -INFINITY ? INFINITY : b);
+            });
+        }
+        return result;
+    }
+
+    static __forceinline__ __device__ bool risks_headroom_underflow(float min_score, float scale, float reference) {
+        // The BF16 tensor input can flush values below 2^-126. Leave
+        // two log2 units of margin around score scaling and rounding.
+        return fmaf(min_score, scale, -reference) < -124.f;
+    }
+
+    template<bool ContiguousN, bool ProbePackedRange = false, bool ParallelPanels = false,
+             bool LimitPanelB = false, typename Scores, typename P, typename PublishFirstP>
+    __forceinline__ __device__ float pack_probabilities(
+        const Scores& scores_a, const Scores& scores_b, P& p_a, P& p_b, float max_scaled,
+        float scale, int warp_idx, int lane_idx, PublishFirstP publish_first_p,
+        uint32_t* packed_exponent_bound = nullptr, int panel_b_columns = 64) {
+        const int m_warp = warp_idx & 1;
+        const int n_warp = (warp_idx & 3) >> 1;
+        const int d_group = warp_idx >> 2;
+        const int row = 16 * m_warp + 8 * d_group + lane_idx / 4;
+        // H16 can schedule the two panels independently and combine their sums at the end.
+        float panel_sum = 0.f, other_sum = 0.f;
+        constexpr int kWarpColumns = ContiguousN ? 32 : 16;
+        constexpr int kRepeatColumns = ContiguousN ? 16 : 32;
+        const int col_swizzled = (kWarpColumns * n_warp + 2 * (lane_idx & 3)) ^ ((row & 7) * 8);
+        auto write_panel = [&](const Scores& scores, P& p, float& sum, auto repeats) {
+            uint32_t exponent_bound = 0xffffffffu;
+            auto* dst = reinterpret_cast<uint32_t*>(cute::raw_pointer_cast(p.data())) + row * 32;
+            #pragma unroll
+            for (int n = 0; n < decltype(repeats)::value; ++n) {
+                #pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int v = pair * 2;
+                    #ifdef UNFUSE_FMA
+                    const float low = exp2f(__fmul_rn(scores(v, n), scale) - max_scaled);
+                    const float high = exp2f(__fmul_rn(scores(v + 1, n), scale) - max_scaled);
+                    #else
+                    const float low = exp2f(scores(v, n) * scale - max_scaled);
+                    const float high = exp2f(scores(v + 1, n) * scale - max_scaled);
+                    #endif
+                    if constexpr (GuardedPv) {
+                        sum += low + high;
+                    } else {
+                        row_sum += low;
+                        row_sum += high;
+                    }
+                    const auto probability = FLASH_MLA_FLOAT22BF162_RN({low, high});
+                    uint32_t packed;
+                    __builtin_memcpy(&packed, &probability, sizeof(packed));
+                    auto* word = dst + ((col_swizzled ^ (kRepeatColumns * n + 8 * pair)) >> 1);
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+                    if constexpr (ProbePackedRange && !ParallelPanels) {
+                        const uint32_t address = cute::cast_smem_ptr_to_uint(word);
+                        cutlass::arch::shared_store<4>(address, &packed);
+                    } else
+#endif
+                    {
+                        *word = packed;
+                    }
+                    if constexpr (ProbePackedRange) exponent_bound &= packed;
+                }
+            }
+            return exponent_bound;
+        };
+        const uint32_t bound_a = write_panel(scores_a, p_a, panel_sum, _2{});
+        publish_first_p();
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+        if constexpr (ProbePackedRange && !ParallelPanels) __ppu_sched_bound();
+#endif
+        if constexpr (LimitPanelB) {
+            static_assert(ContiguousN && !GuardedPv && !ProbePackedRange && !ParallelPanels);
+            // PV reads only K16 from a narrow B panel. The padded scores
+            // would add zero to the already nonnegative first-panel sum.
+            if (panel_b_columns == 16) {
+                if (n_warp == 0) write_panel(scores_b, p_b, panel_sum, _1{});
+            } else if (panel_b_columns == 64) {
+                write_panel(scores_b, p_b, panel_sum, _2{});
+            }
+        } else {
+            const uint32_t bound_b = write_panel(scores_b, p_b, ParallelPanels ? other_sum : panel_sum, _2{});
+            if constexpr (ProbePackedRange) *packed_exponent_bound = bound_a & bound_b;
+        }
+        return ParallelPanels ? panel_sum + other_sum : panel_sum;
+    }
+
+    template<bool IsFirst, bool ContiguousN, bool LimitPanelB = false,
+             typename Scores, typename WarpRows, typename RowScale,
+             typename P, typename PublishFirstP>
+    __forceinline__ __device__ void update(
+        const Scores& scores_a, const Scores& scores_b, WarpRows& smem_row_via_warp,
+        RowScale& smem_row_scale, P& p_a, P& p_b, float scale, int warp_idx, int lane_idx,
+        PublishFirstP publish_first_p, int max_barrier = 1,
+        float* min_scores = nullptr, float previous_local_max_log2 = -0x1.fffffep+127f,
+        int panel_b_columns = 64) {
+        CUTE_STATIC_ASSERT_V(size<0>(scores_a) == _4{});
+        CUTE_STATIC_ASSERT_V(size<1>(scores_a) == _2{});
+        using PAtom = decltype(composition(Swizzle<3, 3, 3>{},
+            Layout<Shape<_32, _64>, Stride<_64, _1>>{}));
+        using PLayout = decltype(tile_to_shape(PAtom{}, Shape<_32, _64>{}));
+        static_assert(std::is_same_v<std::decay_t<decltype(p_a.layout())>, PLayout>);
+        const int m_warp = warp_idx & 1;
+        const int n_warp = (warp_idx & 3) >> 1;
+        const int d_group = warp_idx >> 2;
+        const int row = 16 * m_warp + 8 * d_group + lane_idx / 4;
+        const bool quad_leader = lane_idx % 4 == 0;
+
+        const float max_prev = row_max;
+        MaxOp<float> max_op;
+        float max_local = panel_local_maximum(scores_a, scores_b);
+        if constexpr (!GuardedPv) max_local = max_op(max_local, IsFirst ? -INFINITY : max_prev);
+        float min_local = INFINITY;
+        if constexpr (GuardedPv) {
+            // Fast pairs defer their exact maximum. A downward rebase must
+            // see all earlier logits, not just the last published row max.
+            max_local = max_op(max_local * scale, previous_local_max_log2);
+            auto min_op = [](float a, float b) { return fminf(a, b); };
+            min_local = Allreduce<4>::run(panel_local_minimum(scores_a, scores_b), min_op);
+            if (quad_leader) min_scores[2 * row + n_warp] = min_local;
+        }
+        max_local = Allreduce<4>::run(max_local, max_op);
+        if (quad_leader) smem_row_via_warp(row, n_warp) = max_local;
+        __ppu_barrier_sync(max_barrier + m_warp, 128, 15u);
+        const float panel_max = max_op(max_local, smem_row_via_warp(row, n_warp ^ 1));
+        float correction = 1.f;
+        float max_scaled;
+        if constexpr (GuardedPv) {
+            // A finite initializer keeps the correction and all-masked P well defined.
+            row_max = max_op(max_prev, panel_max);
+            const float previous_reference = reference_log2;
+            if (row_max != row_max) {
+                reference_log2 = row_max;
+            } else if (row_max > previous_reference) {
+                // Give ordinary finite rows room to grow before the next rescale.
+                const float headroom = fabsf(row_max) <= 64.f ? 8.f : 0.f;
+                reference_log2 = row_max + headroom;
+            }
+            if (reference_log2 > row_max) {
+                const float row_min = fminf(min_local, min_scores[2 * row + (n_warp ^ 1)]);
+                if (risks_headroom_underflow(row_min, scale, reference_log2)) {
+                    reference_log2 = row_max;
+                }
+            }
+            max_scaled = reference_log2;
+            correction = exp2f(previous_reference - max_scaled);
+        } else {
+            row_max = panel_max;
+            const float max_safe = row_max == -INFINITY ? 0.f : row_max;
+            max_scaled = row_max == -INFINITY ? 0.f : row_max * scale;
+            if constexpr (IsFirst) {
+                row_sum = 0.f;
+            } else {
+                correction = exp2f((max_prev - max_safe) * scale);
+                row_sum *= correction;
+            }
+        }
+        if constexpr (GuardedPv || !IsFirst) {
+            if (quad_leader && n_warp == 0) {
+                const int scale_row = 16 * m_warp + 2 * (lane_idx / 4) + d_group;
+                smem_row_scale(scale_row) = correction;
+            }
+        }
+        const float panel_sum = pack_probabilities<ContiguousN, false, false, LimitPanelB>(
+            scores_a, scores_b, p_a, p_b, max_scaled, scale, warp_idx, lane_idx, publish_first_p,
+            nullptr, panel_b_columns);
+        if constexpr (GuardedPv) row_sum = fmaf(row_sum, correction, panel_sum);
+    }
 };
 
 } // namespace flash
