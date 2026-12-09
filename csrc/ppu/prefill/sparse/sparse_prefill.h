@@ -23,6 +23,114 @@
 #define DSA_SIM_AIU 1
 #endif
 
+namespace flash {
+
+// Match the paired 16x64 cube mapping used by sparse prefill WG.
+// Offsets are in BF16 elements. The optional RoPE tile stays at the end.
+template <int Rows>
+CUTE_HOST_DEVICE constexpr int paired_k_offset(int tile, int row, int col) {
+    static_assert(Rows % 16 == 0);
+    if (tile == 8) {
+        return tile * Rows * 64 + row * 64 + col;
+    }
+    return (tile & ~1) * Rows * 64 + (row / 16) * (16 * 128) +
+           (tile & 1) * (16 * 64) + (row % 16) * 64 + col;
+}
+
+template <int Rows, int Tile, int End, typename Element, typename Source>
+__forceinline__ __device__ void copy_paired_k(
+        Source const& source, Element* base, int tid, bool valid) {
+    static_assert(Tile < End && End <= 9);
+    using Vector = cute::uint128_t;
+    auto word = cute::recast<Vector>(source(cute::_, cute::_, cute::Int<Tile>{}));
+    CUTE_STATIC_ASSERT_V(cute::size(word) == cute::Int<1>{});
+    const int row = tid / 8;
+    const int col = ((tid % 8) ^ (row % 8)) * 8;
+    auto* destination = reinterpret_cast<Vector*>(base + paired_k_offset<Rows>(Tile, row, col));
+    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<Vector>::copy(word[0], *destination, valid);
+    if constexpr (Tile + 1 < End) {
+        copy_paired_k<Rows, Tile + 1, End>(source, base, tid, valid);
+    }
+}
+
+// One issuing warp copies one eight-row slice in each Q tile.
+template <int Rows, int Tiles, typename Copy, typename Source, typename Destination>
+__forceinline__ __device__ void copy_paired_q(
+        Copy const& copy, Source const& source, Destination const& destination, int warp) {
+    static_assert(Rows % 16 == 0 && (Tiles == 8 || Tiles == 9));
+    CUTLASS_PRAGMA_UNROLL
+    for (int tile = 0; tile < Tiles; ++tile) {
+        auto target = destination(cute::_, warp, tile);
+        if (tile < 8) {
+            // Swap the middle two 1 KiB blocks of each pair in the Q view.
+            const int offset = (tile & ~1) * Rows * 64 +
+                               ((warp << 1) + (tile & 1)) * (8 * 64);
+            target.data() = destination.data() + offset;
+        }
+        cute::copy(copy, source(cute::_, warp, tile), target);
+    }
+}
+
+} // namespace flash
+
+#if USE_AIU && DSA_SIM_AIU && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+
+namespace flash {
+
+template <typename Element>
+struct PairedVLoad {
+    CUTE_HOST_DEVICE static void copy(void* fragment, Element* base, int row, int col, int tile) {
+        const int address = reinterpret_cast<uintptr_t>(base + paired_k_offset<64>(tile, row, col)) / 16;
+        // The fragment is wholly inside one 16x64 K cube. Keep the legacy
+        // transposed load so the PV accumulators preserve output columns.
+        cute::PPU0015_TSM_LD_SWZL_IMPL<Element, true>()(
+            reinterpret_cast<int*>(fragment), address, 1, 64, 0);
+    }
+};
+
+} // namespace flash
+
+namespace cute {
+
+template <typename Element>
+struct Copy_Traits<flash::PairedVLoad<Element>> {
+    using Legacy = Copy_Traits<PPU_TSM_LD_SWZL<Element, 64, 64, true, true, 8>>;
+    using ThrID = typename Legacy::ThrID;
+    using SrcLayout = typename Legacy::SrcLayout;
+    using DstLayout = typename Legacy::DstLayout;
+    using RefLayout = typename Legacy::RefLayout;
+
+    template <class TS, class SLayout, class TD, class DLayout>
+    CUTE_HOST_DEVICE friend constexpr void copy_unpack(
+            Copy_Traits const&, Tensor<TS, SLayout> const& src, Tensor<TD, DLayout>& dst) {
+        auto const& coord = src.data().coord_;
+        flash::PairedVLoad<Element>::copy(
+            cute::raw_pointer_cast(dst.data()), src.data().ptr_.get(),
+            get<0>(coord), get<1>(coord), get<2>(coord));
+    }
+};
+
+} // namespace cute
+
+namespace flash {
+
+template <typename Element>
+struct PairedTileCopies {
+    using AiuCopyQ = cute::PPU_AIU_LOAD<cute::C<8 * 64 * 16>, Element, false, 8, 64>;
+    using GmemQ = decltype(cute::make_tiled_copy(cute::Copy_Atom<AiuCopyQ, Element>{},
+        cute::Layout<cute::Shape<cute::_1, cute::_1>>{},
+        cute::Layout<cute::Shape<cute::_8, cute::_64>>{}));
+    using SmemQ = cute::Copy_Atom<
+        cute::PPU0015_TSM_LD_SWZL_CVT<Element, 16, 64, 64, 128, false, false, 1, true, 8>, Element>;
+    using SmemK = cute::Copy_Atom<
+        cute::PPU0015_TSM_LD_SWZL_CVT<Element, 16, 64, 64, 128, true, false, 1, true, 8>, Element>;
+    using SmemV = cute::Copy_Atom<PairedVLoad<Element>, Element>;
+};
+
+} // namespace flash
+
+#endif
+
 using namespace cute;
 
 namespace flash {
@@ -107,20 +215,22 @@ __device__ __forceinline__ void sparse_pair_mask_rows(Owned& owned, uint32_t mas
 }
 
 template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
-         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
+         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams, bool PAIRED_QK = false>
 __device__ __forceinline__ void flash_sparse_prefill_fwd(
     const PrefillParams& params, char* smem_) {
 #include "prefill/sparse/sparse_prefill_std.cuh"
 }
 
 template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
-         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams, bool SplitHeadWi = false>
+         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams,
+         bool SplitHeadWi = false, bool PAIRED_QK = false>
 __global__ void __launch_bounds__(SparsePrefillLaunchShape<Kernel_traits>::kThreads, 1, 1)
 flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     // Preserve HGGC code generation for the WI and compatibility instances.
     if constexpr (SplitHeadWi) {
         extern __shared__ char smem[];
-        flash_sparse_prefill_fwd<Kernel_traits, HAVE_TOPK_LENGTH, Is_causal, CrossCut, SINGLE_KV>(params, smem);
+        flash_sparse_prefill_fwd<Kernel_traits, HAVE_TOPK_LENGTH, Is_causal, CrossCut,
+                                 SINGLE_KV, PrefillParams, PAIRED_QK>(params, smem);
     } else {
         extern __shared__ char smem_[];
 #include "prefill/sparse/sparse_prefill_std.cuh"
@@ -133,7 +243,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #include <hggc_ad.h>
 #endif
 
-template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool SINGLE_KV = false>
+template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool SINGLE_KV = false, bool PAIRED_QK = false>
 void run_flash_sparse_prefill_fwd(SparsePrefillParams &params) {
     constexpr size_t smem_size = (SINGLE_KV
         ? std::max(Kernel_traits::kSmemQSize + Kernel_traits::kSmemKVSize / 2 +
@@ -141,7 +251,9 @@ void run_flash_sparse_prefill_fwd(SparsePrefillParams &params) {
         : Kernel_traits::kSmemSize) + Kernel_traits::kBlockN * 2 * sizeof(bool);
     const int num_m_block = params.s_q*cute::ceil_div(params.h_q, Kernel_traits::kBlockM);
 
-    auto kernel = &flash::flash_sparse_prefill_fwd_kernel<Kernel_traits, HAVE_TOPK_LENGTH, false, true, SINGLE_KV>;
+    auto kernel = &flash::flash_sparse_prefill_fwd_kernel<
+        Kernel_traits, HAVE_TOPK_LENGTH, false, true, SINGLE_KV,
+        SparsePrefillParams, false /*SplitHeadWi*/, PAIRED_QK>;
     flash::printf_prefill_show_log<Kernel_traits>(reinterpret_cast<const void*>(kernel), params, smem_size);
     CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 #ifdef __HGGCCC__
@@ -276,12 +388,22 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
                         }
                     }
                     constexpr int kNwarps0 = AtomLayoutQ * (reduce_qk_warps ? 2 : kBlockN / 16);
-                    run_flash_sparse_prefill_fwd<Flash_fwd_kernel_traits<
+                    using StdTraits = Flash_fwd_kernel_traits<
                         HEAD_DIM_QK/*Headdim*/, kBlockM, kBlockN, kNwarps,
                         Is_Q_in_regs/*Is_Q_in_regs*/, Is_Q_in_regs/*Share_Q_K_smem*/, T, 512/*Headdim_V*/,
                         1/*CrossCut*/, USE_MMA_M8/*USE_MMA_M8*/, AtomLayoutQ, AtomLayoutP,
                         kBlockN/*kBlockNPagedPerAiuLoad*/, 2/*kStages*/, kNwarps0
-                        >, HAVE_TOPK_LENGTH>(params);
+                        >;
+                    if constexpr (reduce_qk_warps) {
+                        const auto *props = at::cuda::getCurrentDeviceProperties();
+                        if (props->major == 8 && props->minor == 9) {
+                            // use PAIRED_QK to avoid group conflicts of QK mma.
+                            run_flash_sparse_prefill_fwd<StdTraits, HAVE_TOPK_LENGTH,
+                                false /*SINGLE_KV*/, true /*PAIRED_QK*/>(params);
+                            return;
+                        }
+                    }
+                    run_flash_sparse_prefill_fwd<StdTraits, HAVE_TOPK_LENGTH>(params);
                 });
             });
         });

@@ -78,6 +78,24 @@
     constexpr int MMA_ATOM_K_M = Kernel_traits::USE_MMA_M8 ? 1 : 2;
     constexpr int MMA_ATOM_M = USE_MMA_M8 ? 8 : 16;
 
+#if USE_AIU && DSA_SIM_AIU && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    constexpr bool kPairedQK = PAIRED_QK;
+    static_assert(!kPairedQK || (kBlockM == 64 && kBlockN == 64 &&
+        (kHeadDim == 512 || kHeadDim == 576) &&
+        kHeadDimV == 512 && std::is_same_v<typename Kernel_traits::InputT, cutlass::bfloat16_t> &&
+        !USE_MMA_M8 && !kFusedSmallPrefill && !SINGLE_KV && !Kernel_traits::Is_Q_in_regs &&
+        !Kernel_traits::Share_Q_K_smem && Kernel_traits::kStages == 2));
+    using PairedCopies = PairedTileCopies<Element>;
+    using GmemCopyQ = std::conditional_t<kPairedQK, typename PairedCopies::GmemQ,
+                                         typename Kernel_traits::GmemTiledCopyQ>;
+    using SmemCopyQ = std::conditional_t<kPairedQK, typename PairedCopies::SmemQ,
+                                         typename Kernel_traits::SmemCopyAtomQ>;
+#else
+    constexpr bool kPairedQK = false;
+    using GmemCopyQ = typename Kernel_traits::GmemTiledCopyQ;
+    using SmemCopyQ = typename Kernel_traits::SmemCopyAtomQ;
+#endif
+
 #if DSA_SIM_AIU
     using KVCacheGmem = KVCacheGmemBf16SimAIU<Element, kBlockN, Kernel_traits::kNThreads, kHeadDim>;
     using SmemLayoutKSim = typename KVCacheGmem::SmemLayoutKSim;
@@ -198,6 +216,8 @@
          kOneResidentHeadGroup ? resident_wave == 0 : s_q_idx < end_query;
          s_q_idx = next_swa_query(s_q_idx), ++resident_wave) {
     const int lane_idx = tidx % 32;
+    // Lane 0 of each eight-lane KV gather group writes the validity bit.
+    const bool writes_valid_index = (lane_idx & 7) == 0;
     const int qk_warp_idx = kSplitQD ? warp_idx % kNWarps0 : warp_idx;
     const int qk_tidx = kSplitQD ? tidx % (kNWarps0 * 32) : tidx;
 
@@ -332,7 +352,7 @@
         Shape<Int<kSplitQD ? 3 : 2>, Int<kBlockN>>{}, Stride<Int<kBlockN>, _1>{});
 
 
-    typename Kernel_traits::GmemTiledCopyQ gmem_tiled_copy_Q;
+    GmemCopyQ gmem_tiled_copy_Q;
     GmemTiledCopyKNoAiu gmem_tiled_copy_K;
 
     auto gmem_thr_copy_Q = gmem_tiled_copy_Q.get_thread_slice(tidx);
@@ -657,14 +677,16 @@
 #if ACOMPUTE_VERSION == 10000
     gmem_tiled_copy_Q.desc_ = AiuDesc{nullptr, kBlockM, params.stride_q_h_q, kBlockM, Kernel_traits::kBlockKSmem, 0};
 #else
-    gmem_tiled_copy_Q.desc_.init(nullptr, kBlockM, params.d_qk, params.stride_q_h_q);
+    const int remaining_q_rows = params.h_q - m_block * kBlockM;
+    const int q_rows = kPairedQK && remaining_q_rows < kBlockM ? remaining_q_rows : kBlockM;
+    gmem_tiled_copy_Q.desc_.init(nullptr, q_rows, params.d_qk, params.stride_q_h_q);
 #endif
     const int tid_thread_slice = qk_warp_idx * 32;
 #else
     const int tid_thread_slice = qk_tidx;
 #endif
 
-    auto smem_tiled_copy_Q = make_tiled_copy_A(typename Kernel_traits::SmemCopyAtomQ{}, tiled_mma_s);
+    auto smem_tiled_copy_Q = make_tiled_copy_A(SmemCopyQ{}, tiled_mma_s);
     auto smem_thr_copy_Q = smem_tiled_copy_Q.get_thread_slice(tid_thread_slice);
     Tensor tSsQ = smem_thr_copy_Q.partition_S(make_mix_tensor_like(sQ));
 
@@ -1037,11 +1059,18 @@
                 + nxt_token_idx * (index_t)params.stride_kv_s_kv + (tidx % 8) * 8;
             gmem_tiled_copy_K.pred = live;
             cute::copy(gmem_tiled_copy_K, tKgK, tKsK);
-            smem_valid_indices(0, col_in_indices) = live;
+            if (writes_valid_index) {
+                smem_valid_indices(0, col_in_indices) = live;
+            }
             cute::cp_async_fence();
             if (n_block_max > 1) prefetch_indices(1);
             Kernel_traits::template load_fused_q<Kernel_traits>(params, sQ, smem_, tidx, m_block, s_q_idx);
         }
+        }
+    } else if constexpr (kPairedQK) {
+        if (warp_idx < kBlockM / 8) {
+            copy_paired_q<kBlockM, kHeadDim / 64>(
+                gmem_tiled_copy_Q, tQgQ, tQsQ, warp_idx);
         }
     } else {
     copy<false, true>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ,
@@ -1060,13 +1089,22 @@
 
     // KV not use AIU copy
 #if DSA_SIM_AIU
-    auto smem_tiled_copy_K = make_tiled_copy_B(typename KVCacheGmem::SmemCopyAtomK{}, tiled_mma_s);
+#if USE_AIU && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    using SmemCopyK = std::conditional_t<kPairedQK, typename PairedCopies::SmemK,
+                                        typename KVCacheGmem::SmemCopyAtomK>;
+    using SmemCopyV = std::conditional_t<kPairedQK, typename PairedCopies::SmemV,
+                                        typename KVCacheGmem::SmemCopyAtomV>;
+#else
+    using SmemCopyK = typename KVCacheGmem::SmemCopyAtomK;
+    using SmemCopyV = typename KVCacheGmem::SmemCopyAtomV;
+#endif
+    auto smem_tiled_copy_K = make_tiled_copy_B(SmemCopyK{}, tiled_mma_s);
     auto smem_thr_copy_K = smem_tiled_copy_K.get_thread_slice(qk_warp_idx * 32);
     auto tSsK = smem_thr_copy_K.partition_S(make_mix_tensor_like(sK));
     auto tSsK_double = smem_thr_copy_K.partition_S(make_mix_tensor_like(sK_double));
     auto tSsK_third = smem_thr_copy_K.partition_S(make_mix_tensor_like(sK_third));
 
-    auto smem_tiled_copy_V = make_tiled_copy_B(typename KVCacheGmem::SmemCopyAtomV{}, tiled_mma_o);
+    auto smem_tiled_copy_V = make_tiled_copy_B(SmemCopyV{}, tiled_mma_o);
     auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(warp_idx * 32);
     auto tOsVt = smem_thr_copy_V.partition_S(make_mix_tensor_like(sVt));
     auto tOsVt_double = smem_thr_copy_V.partition_S(make_mix_tensor_like(sVt_double));
@@ -1121,13 +1159,20 @@
     if constexpr (!kFusedSmallPrefill) {
     tKgK.data() = gK_base + indice_idx * (index_t)params.stride_kv_s_kv + (tidx%8)*8;
     gmem_tiled_copy_K.pred = is_token_valid;
-    cute::copy(gmem_tiled_copy_K, tKgK, tKsK);
+    if constexpr (kPairedQK) {
+        copy_paired_k<kBlockN, 0, kHeadDim / 64>(
+            tKgK, sK.data().get(), tidx, is_token_valid);
+    } else {
+        cute::copy(gmem_tiled_copy_K, tKgK, tKsK);
+    }
 
     if (n_block < n_block_max - 1) {
         nxt_token_idx = __ldg(gIndices_ptr + (n_block + 1)* kBlockN);
     }
 
-    smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+    if (writes_valid_index) {
+        smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+    }
     }
 
     kv_store_num++;
@@ -2563,8 +2608,16 @@
                 }
                 tKgK.data() = gK_base + indice_idx * (index_t)params.stride_kv_s_kv + (tidx%8)*8;
                 gmem_tiled_copy_K.pred = is_token_valid;
-                cute::copy(gmem_tiled_copy_K, tKgK, tKsK_current);
-                smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+                if constexpr (kPairedQK) {
+                    const auto& sK_current = kv_store_num % 2 == 0 ? sK : sK_double;
+                    copy_paired_k<kBlockN, 0, kHeadDim / 64>(
+                        tKgK, sK_current.data().get(), tidx, is_token_valid);
+                } else {
+                    cute::copy(gmem_tiled_copy_K, tKgK, tKsK_current);
+                }
+                if (writes_valid_index) {
+                    smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+                }
             }
             if (n_block < n_block_max - 2) {
                 prefetch_indices(n_block + 2);
@@ -2647,7 +2700,9 @@
 
             cute::copy(gmem_tiled_copy_K, tKgK, tKsK_current);
 
-            smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+            if (writes_valid_index) {
+                smem_valid_indices(kv_store_num%2, col_in_indices) = is_token_valid;
+            }
             if (n_block < n_block_max - 2) {
                 nxt_token_idx = __ldg(gIndices_ptr + (n_block + 2)* kBlockN);
             }
