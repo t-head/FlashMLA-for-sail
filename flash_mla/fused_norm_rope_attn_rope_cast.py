@@ -26,6 +26,8 @@ def prefill(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    fp8_compute: bool = False,
+    debug_dump: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
@@ -56,7 +58,10 @@ def prefill(
 
     Args (Core Attn):
         q: [s_q, h_q, d_qk], bfloat16, with d_qk=512 or 576
-        kv: [s_kv, h_kv, d_qk], bfloat16, with the same d_qk as Q
+        kv: [s_kv, h_kv, d_qk], bfloat16 with the same d_qk as Q.
+            With fp8_compute=True, float8_e4m3fn KV at unit scale is also supported.
+            Packed 512-byte rows with a 16-byte-aligned base are consumed directly.
+            Other row strides or base alignments require a packed copy.
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to < 0, or >= s_kv
         sm_scale: float, scaling factor for attention scores
         d_v: value dimension, must be 512
@@ -65,6 +70,10 @@ def prefill(
             +-inf in attn_sink will be handled normally (i.e., -inf has no effect, +inf will make corresponding output all zeros). This has no effect on lse and max_logits.
         topk_length: optional, [s_q], int32. If provided, the i-th q token will only attend to k tokens specified by indices[i, :, :topk_length[i]], ignoring later k tokens (even if provided in indices). This parameter is mainly used for variable-length topk attention scenarios, such as using sparse attention to simulate causal attention.
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
+        fp8_compute: use native E4M3 QK and PV with FP32 accumulation on SM89 for
+            H64, D512 and FP8 channel4096 output. BF16 KV is converted once per call.
+        debug_dump: optional contiguous uint8 CUDA buffer of at least 105216 bytes
+            with float alignment for query 0's raw FP8 tile and softmax diagnostics.
 
     Returns:
         - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
@@ -74,13 +83,19 @@ def prefill(
         - lse: [s_q, h_q], float
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
-    results = _backend.fused_norm_rope_attn_rope_cast_fwd(
+    args = (
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
 
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
     )
+    if fp8_compute:
+        results = _backend.fused_norm_rope_attn_rope_cast_prefill_fp8(*args, debug_dump)
+    else:
+        if debug_dump is not None:
+            raise ValueError("debug_dump requires fp8_compute=True")
+        results = _backend.fused_norm_rope_attn_rope_cast_fwd(*args)
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse
 
