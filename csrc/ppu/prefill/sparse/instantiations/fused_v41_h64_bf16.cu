@@ -243,12 +243,13 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_kernel(
 #endif
 }
 
-template<OutputFormat Format = OutputFormat::FP8>
+template<OutputFormat Format = OutputFormat::FP8,
+         typename Traits = FusedHs64Sm80OutputTraits<FusedHs64Sm80PrefillTraits<true>, Format>>
 __global__ void __launch_bounds__(512, 1, 1)
 fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel(
     __grid_constant__ const FusedHs64Params<true> params) {
 #if ACOMPUTE_VERSION == 10000
-    run_hs64_sm80_prefill<FusedHs64Sm80OutputTraits<FusedHs64Sm80PrefillTraits<true>, Format>>(params);
+    run_hs64_sm80_prefill<Traits>(params);
 #endif
 }
 
@@ -279,6 +280,19 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_k128_kernel(
 #endif
 }
 
+template<bool SinglePair>
+struct Int8PrefillTraits : FusedHs64Sm80OutputTraits<FusedHs64Sm80PrefillTraits<true>, OutputFormat::INT8> {
+    using SmemLayoutO_Half64x256 = typename FusedHs64Sm80K128PrefillTraits<true>::QuantOutputHalf;
+    static constexpr bool kVectorInt8PrefillOutput = true;
+    static constexpr bool kAlignedQWithSink = true;
+    static constexpr bool kCachePrefillRope = true;
+    static constexpr bool kSinglePrefillPair = SinglePair;
+    static constexpr bool kDeferPrefillSink = true;
+};
+
+template<bool SinglePair>
+using AlignedInt8PrefillTraits = flashmla::dsa::hs64::Hs64KvOffsetTraits<Int8PrefillTraits<SinglePair>, uint32_t>;
+
 template<bool Channelwise, OutputFormat Format = OutputFormat::FP8>
 void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, hggcStream_t stream) {
     using T = FusedHs64Sm80PrefillTraits<Channelwise>;
@@ -289,6 +303,16 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
         else
             return &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_kernel<Format>;
     }();
+    if constexpr (Channelwise && Format == OutputFormat::INT8) {
+        if (params.attn_sink_ptr && (reinterpret_cast<uintptr_t>(params.q_ptr) & 15u) == 0 &&
+            params.stride_q_s_q % 8 == 0 && !params.topk_len_ptr &&
+            flashmla::dsa::sparse_decode_hs64_kv_offsets_fit_u32(params)) {
+            if (params.topk == 128)
+                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel<Format, AlignedInt8PrefillTraits<true>>;
+            else if (params.topk == 640)
+                kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_channelwise_kernel<Format, AlignedInt8PrefillTraits<false>>;
+        }
+    }
     if constexpr (!Channelwise) {
         const bool aligned_q_with_sink = params.attn_sink_ptr != nullptr &&
             (reinterpret_cast<uintptr_t>(params.q_ptr) & 15u) == 0 &&
