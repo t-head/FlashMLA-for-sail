@@ -594,31 +594,83 @@ struct FusedHs64Traits : Base {
                 });
             });
         } else if constexpr (PerTokenScale) {
+            constexpr bool kDeferNanCleanup =
+                T::kHeadSplitDirectFirstCaB && !T::kPackedOffsets && T::kPerTokenScale;
+            using Peak = std::conditional_t<kDeferNanCleanup, int32_t, float>;
+            constexpr uint32_t kInfBits = 0x7f800000u;
+            auto magnitude = [](float value) -> Peak {
+                if constexpr (kDeferNanCleanup) return __float_as_int(value) & 0x7fffffff;
+                else return fabsf(value);
+            };
+            auto peak_max = [](Peak left, Peak right) -> Peak {
+                if constexpr (kDeferNanCleanup) return max(left, right);
+                else return fmaxf(left, right);
+            };
+            auto normalized = [](float value) {
+                if constexpr (kDeferNanCleanup) return value;
+                else return value == value ? value : 0.f;
+            };
             auto* group_peaks = peaks;
-            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
-                constexpr int group = decltype(group_id)::value;
-                constexpr int m = group / 2;
-                constexpr int row = group % 2;
-                const float inv = normalizers[group];
-                float peak_x = 1e-4f, peak_y = 1e-4f, peak_u = 1e-4f, peak_v = 1e-4f;
-                cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
-                    constexpr int n = decltype(column_id)::value;
-                    float2 lo{acc[m][n][row * 2] * inv, acc[m][n][row * 2 + 1] * inv};
-                    float2 hi{acc[m][n][row * 2 + 4] * inv, acc[m][n][row * 2 + 5] * inv};
-                    if (rotate) hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
-                    acc[m][n][row * 2] = lo.x == lo.x ? lo.x : 0.f;
-                    acc[m][n][row * 2 + 1] = lo.y == lo.y ? lo.y : 0.f;
-                    acc[m][n][row * 2 + 4] = hi.x == hi.x ? hi.x : 0.f;
-                    acc[m][n][row * 2 + 5] = hi.y == hi.y ? hi.y : 0.f;
-                    peak_x = fmaxf(peak_x, fabsf(lo.x));
-                    peak_y = fmaxf(peak_y, fabsf(lo.y));
-                    peak_u = fmaxf(peak_u, fabsf(hi.x));
-                    peak_v = fmaxf(peak_v, fabsf(hi.y));
+            auto normalize_groups = [&](auto rotate_group) {
+                cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                    constexpr int group = decltype(group_id)::value;
+                    constexpr int m = group / 2;
+                    constexpr int row = group % 2;
+                    const float inv = normalizers[group];
+                    const Peak floor = magnitude(1e-4f);
+                    Peak peak_x = floor, peak_y = floor, peak_u = floor, peak_v = floor;
+                    cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                        constexpr int n = decltype(column_id)::value;
+                        float2 lo{acc[m][n][row * 2] * inv, acc[m][n][row * 2 + 1] * inv};
+                        float2 hi{acc[m][n][row * 2 + 4] * inv, acc[m][n][row * 2 + 5] * inv};
+                        if constexpr (std::is_same_v<decltype(rotate_group), bool>) {
+                            if (rotate_group) hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
+                        } else if constexpr (decltype(rotate_group)::value) {
+                            hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
+                        }
+                        acc[m][n][row * 2] = normalized(lo.x);
+                        acc[m][n][row * 2 + 1] = normalized(lo.y);
+                        acc[m][n][row * 2 + 4] = normalized(hi.x);
+                        acc[m][n][row * 2 + 5] = normalized(hi.y);
+                        peak_x = peak_max(peak_x, magnitude(lo.x));
+                        peak_y = peak_max(peak_y, magnitude(lo.y));
+                        peak_u = peak_max(peak_u, magnitude(hi.x));
+                        peak_v = peak_max(peak_v, magnitude(hi.y));
+                    });
+                    const Peak peak = peak_max(peak_max(peak_x, peak_y), peak_max(peak_u, peak_v));
+                    uint32_t peak_bits;
+                    if constexpr (kDeferNanCleanup) {
+                        // Sign-cleared FP32 bits order magnitudes, with NaNs above infinity.
+                        peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(peak));
+                        using flashmla::dsa::hs64::hs64_warp_uniform;
+                        if (__builtin_expect(hs64_warp_uniform(peak_bits) > kInfBits, false)) {
+                            Peak clean_peak = floor;
+                            auto clean = [&](float &value) {
+                                const Peak abs_bits = magnitude(value);
+                                if (static_cast<uint32_t>(abs_bits) > kInfBits) value = 0.f;
+                                else clean_peak = peak_max(clean_peak, abs_bits);
+                            };
+                            cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                                constexpr int n = decltype(column_id)::value;
+                                clean(acc[m][n][row * 2]);
+                                clean(acc[m][n][row * 2 + 1]);
+                                clean(acc[m][n][row * 2 + 4]);
+                                clean(acc[m][n][row * 2 + 5]);
+                            });
+                            peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(clean_peak));
+                        }
+                    } else {
+                        peak_bits = __reduce_max_sync(full, __float_as_uint(peak));
+                    }
+                    if (lane == 0) group_peaks[(wg * 4 + group) * 8 + pv_warp] = __uint_as_float(peak_bits);
                 });
-                const float peak = fmaxf(fmaxf(peak_x, peak_y), fmaxf(peak_u, peak_v));
-                const auto peak_bits = __reduce_max_sync(full, __float_as_uint(peak));
-                if (lane == 0) group_peaks[(wg * 4 + group) * 8 + pv_warp] = __uint_as_float(peak_bits);
-            });
+            };
+            if constexpr (T::kHeadSplitDirectCaPipeline) {
+                if (rotate) normalize_groups(std::true_type{});
+                else normalize_groups(std::false_type{});
+            } else {
+                normalize_groups(rotate);
+            }
             hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
 
             float amax = group_peaks[wg * 32 + lane];
