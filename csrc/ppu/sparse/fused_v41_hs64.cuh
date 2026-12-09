@@ -572,44 +572,51 @@ struct FusedHs64Traits : Base {
             }
         }
 
+        constexpr uint32_t kInfBits = 0x7f800000u;
+        auto magnitude = [](float value) {
+            return __float_as_int(value) & 0x7fffffff;
+        };
+        auto sanitize_magnitude = [&](float &value) {
+            const int32_t abs_bits = magnitude(value);
+            if (static_cast<uint32_t>(abs_bits) > kInfBits) {
+                value = 0.f;
+                return 0;
+            }
+            return abs_bits;
+        };
+        auto reduce_peak4 = [&](int32_t peak) {
+            peak = max(peak, __shfl_xor_sync(full, peak, 1, 4));
+            return max(peak, __shfl_xor_sync(full, peak, 2, 4));
+        };
+
         if constexpr (T::kHeadSplitBf16Output) {
             // PV already owns disjoint adjacent pairs in the packed output layout.
             auto *out = reinterpret_cast<__ppu_bfloat162 *>(p.out_fp8) + int64_t(query) * kRows * kHeadDim / 2;
             const int lane_offset = 16 * (lane / 4) + (pv_warp / 2) * 512
                 + (pv_warp & 1) * 4 + (lane & 3);
-            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
-                constexpr int group = decltype(group_id)::value;
-                constexpr int m = group / 2;
-                constexpr int row = 2 * (group % 2);
-                const float inv = normalizers[group];
-                auto *dst = out + (wg * 4 + group) * (8 * kHeadDim / 2) + lane_offset;
-                cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
-                    constexpr int n = decltype(column_id)::value;
-                    constexpr int offset = (n / 2) * 128 + (n & 1) * 8;
-                    const float2 low{acc[m][n][row] * inv, acc[m][n][row + 1] * inv};
-                    float2 high{acc[m][n][row + 4] * inv, acc[m][n][row + 5] * inv};
-                    if (rotate) high = splitkv::apply_rope(high, cosine[n], sine[n]);
-                    output::store_bf16(dst, offset, low);
-                    output::store_bf16(dst, offset + 256, high);
+            auto store_bf16_groups = [&](auto rotate_group) {
+                cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                    constexpr int group = decltype(group_id)::value;
+                    constexpr int m = group / 2;
+                    constexpr int row = 2 * (group % 2);
+                    const float inv = normalizers[group];
+                    auto *dst = out + (wg * 4 + group) * (8 * kHeadDim / 2) + lane_offset;
+                    cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                        constexpr int n = decltype(column_id)::value;
+                        constexpr int offset = (n / 2) * 128 + (n & 1) * 8;
+                        const float2 low{acc[m][n][row] * inv, acc[m][n][row + 1] * inv};
+                        float2 high{acc[m][n][row + 4] * inv, acc[m][n][row + 5] * inv};
+                        if constexpr (decltype(rotate_group)::value)
+                            high = splitkv::apply_rope(high, cosine[n], sine[n]);
+                        output::store_bf16(dst, offset, low);
+                        output::store_bf16(dst, offset + 256, high);
+                    });
                 });
-            });
+            };
+            if (rotate) store_bf16_groups(std::true_type{});
+            else store_bf16_groups(std::false_type{});
         } else if constexpr (PerTokenScale) {
-            constexpr bool kDeferNanCleanup =
-                T::kHeadSplitDirectFirstCaB && !T::kPackedOffsets && T::kPerTokenScale;
-            using Peak = std::conditional_t<kDeferNanCleanup, int32_t, float>;
-            constexpr uint32_t kInfBits = 0x7f800000u;
-            auto magnitude = [](float value) -> Peak {
-                if constexpr (kDeferNanCleanup) return __float_as_int(value) & 0x7fffffff;
-                else return fabsf(value);
-            };
-            auto peak_max = [](Peak left, Peak right) -> Peak {
-                if constexpr (kDeferNanCleanup) return max(left, right);
-                else return fmaxf(left, right);
-            };
-            auto normalized = [](float value) {
-                if constexpr (kDeferNanCleanup) return value;
-                else return value == value ? value : 0.f;
-            };
+            const int32_t floor = magnitude(1e-4f);
             auto* group_peaks = peaks;
             auto normalize_groups = [&](auto rotate_group) {
                 cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
@@ -617,60 +624,45 @@ struct FusedHs64Traits : Base {
                     constexpr int m = group / 2;
                     constexpr int row = group % 2;
                     const float inv = normalizers[group];
-                    const Peak floor = magnitude(1e-4f);
-                    Peak peak_x = floor, peak_y = floor, peak_u = floor, peak_v = floor;
+                    int32_t peak_x = floor, peak_y = floor, peak_u = floor, peak_v = floor;
                     cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
                         constexpr int n = decltype(column_id)::value;
                         float2 lo{acc[m][n][row * 2] * inv, acc[m][n][row * 2 + 1] * inv};
                         float2 hi{acc[m][n][row * 2 + 4] * inv, acc[m][n][row * 2 + 5] * inv};
-                        if constexpr (std::is_same_v<decltype(rotate_group), bool>) {
-                            if (rotate_group) hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
-                        } else if constexpr (decltype(rotate_group)::value) {
+                        if constexpr (decltype(rotate_group)::value)
                             hi = splitkv::apply_rope(hi, cosine[n], sine[n]);
-                        }
-                        acc[m][n][row * 2] = normalized(lo.x);
-                        acc[m][n][row * 2 + 1] = normalized(lo.y);
-                        acc[m][n][row * 2 + 4] = normalized(hi.x);
-                        acc[m][n][row * 2 + 5] = normalized(hi.y);
-                        peak_x = peak_max(peak_x, magnitude(lo.x));
-                        peak_y = peak_max(peak_y, magnitude(lo.y));
-                        peak_u = peak_max(peak_u, magnitude(hi.x));
-                        peak_v = peak_max(peak_v, magnitude(hi.y));
+                        acc[m][n][row * 2] = lo.x;
+                        acc[m][n][row * 2 + 1] = lo.y;
+                        acc[m][n][row * 2 + 4] = hi.x;
+                        acc[m][n][row * 2 + 5] = hi.y;
+                        peak_x = max(peak_x, magnitude(lo.x));
+                        peak_y = max(peak_y, magnitude(lo.y));
+                        peak_u = max(peak_u, magnitude(hi.x));
+                        peak_v = max(peak_v, magnitude(hi.y));
                     });
-                    const Peak peak = peak_max(peak_max(peak_x, peak_y), peak_max(peak_u, peak_v));
-                    uint32_t peak_bits;
-                    if constexpr (kDeferNanCleanup) {
-                        // Sign-cleared FP32 bits order magnitudes, with NaNs above infinity.
-                        peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(peak));
-                        using flashmla::dsa::hs64::hs64_warp_uniform;
-                        if (__builtin_expect(hs64_warp_uniform(peak_bits) > kInfBits, false)) {
-                            Peak clean_peak = floor;
-                            auto clean = [&](float &value) {
-                                const Peak abs_bits = magnitude(value);
-                                if (static_cast<uint32_t>(abs_bits) > kInfBits) value = 0.f;
-                                else clean_peak = peak_max(clean_peak, abs_bits);
-                            };
-                            cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
-                                constexpr int n = decltype(column_id)::value;
-                                clean(acc[m][n][row * 2]);
-                                clean(acc[m][n][row * 2 + 1]);
-                                clean(acc[m][n][row * 2 + 4]);
-                                clean(acc[m][n][row * 2 + 5]);
-                            });
-                            peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(clean_peak));
-                        }
-                    } else {
-                        peak_bits = __reduce_max_sync(full, __float_as_uint(peak));
+                    // Sign-cleared FP32 bits order magnitudes, with NaNs above infinity.
+                    const int32_t peak = max(max(peak_x, peak_y), max(peak_u, peak_v));
+                    uint32_t peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(peak));
+                    using flashmla::dsa::hs64::hs64_warp_uniform;
+                    if (__builtin_expect(hs64_warp_uniform(peak_bits) > kInfBits, false)) {
+                        int32_t clean_peak = floor;
+                        auto clean = [&](float &value) {
+                            clean_peak = max(clean_peak, sanitize_magnitude(value));
+                        };
+                        cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                            constexpr int n = decltype(column_id)::value;
+                            clean(acc[m][n][row * 2]);
+                            clean(acc[m][n][row * 2 + 1]);
+                            clean(acc[m][n][row * 2 + 4]);
+                            clean(acc[m][n][row * 2 + 5]);
+                        });
+                        peak_bits = __reduce_max_sync(full, static_cast<uint32_t>(clean_peak));
                     }
                     if (lane == 0) group_peaks[(wg * 4 + group) * 8 + pv_warp] = __uint_as_float(peak_bits);
                 });
             };
-            if constexpr (T::kHeadSplitDirectCaPipeline) {
-                if (rotate) normalize_groups(std::true_type{});
-                else normalize_groups(std::false_type{});
-            } else {
-                normalize_groups(rotate);
-            }
+            if (rotate) normalize_groups(std::true_type{});
+            else normalize_groups(std::false_type{});
             hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
 
             float amax = group_peaks[wg * 32 + lane];
@@ -711,47 +703,51 @@ struct FusedHs64Traits : Base {
             auto *scales = p.out_sf + int64_t(query) * p.stride_out_sf_token;
             const int head = lane / 4;
             const int base_block = (pv_warp / 2) * 32 + (pv_warp & 1) * 8 + head;
-            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
-                constexpr int group = decltype(group_id)::value;
-                constexpr int m = group / 2;
-                const int output_group = wg * 4 + group;
-                const float inv = normalizers[group];
-                cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
-                    constexpr int side = decltype(side_id)::value;
-                    constexpr int i = (group % 2) * 2 + side * 4;
-                    float2 values[4];
-                    float amax = 1e-4f;
-                    cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
-                        constexpr int n = decltype(column_id)::value;
-                        float2 pair{acc[m][n][i] * inv, acc[m][n][i + 1] * inv};
-                        if (rotate && side == 1) pair = splitkv::apply_rope(pair, cosine[n], sine[n]);
-                        values[n] = {pair.x == pair.x ? pair.x : 0.f, pair.y == pair.y ? pair.y : 0.f};
-                        amax = fmaxf(amax, fmaxf(fabsf(pair.x), fabsf(pair.y)));
-                    });
-                    amax = fmaxf(amax, __shfl_xor_sync(full, amax, 1, 4));
-                    amax = fmaxf(amax, __shfl_xor_sync(full, amax, 2, 4));
-                    const auto scale = output::block32_scale(amax, OutputFormat::FP8);
-                    const int block = base_block + 16 * side;
-                    auto* dst = reinterpret_cast<uint16_t*>(
-                        out + output_group * kGroupElements + block * 32 + 2 * (lane & 3));
-                    store_fp8_pairs<4, 4>(dst, scale.inverse, [&](int n) { return values[n]; });
-                    if constexpr (!T::kPackedHasExtra || StoreScaleBytes) {
-                        // Each group of four lanes owns a distinct scale byte.
-                        if ((lane & 3) == 0) {
-                            auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
-                                + int64_t(block / 4) * p.stride_out_sf_word;
-                            reinterpret_cast<uint8_t*>(word)[head & 3] = static_cast<uint8_t>(scale.exponent);
+            auto store_block_groups = [&](auto rotate_group) {
+                cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                    constexpr int group = decltype(group_id)::value;
+                    constexpr int m = group / 2;
+                    const int output_group = wg * 4 + group;
+                    const float inv = normalizers[group];
+                    cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                        constexpr int side = decltype(side_id)::value;
+                        constexpr int i = (group % 2) * 2 + side * 4;
+                        float2 values[4];
+                        int32_t peak = magnitude(1e-4f);
+                        cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                            constexpr int n = decltype(column_id)::value;
+                            float2 pair{acc[m][n][i] * inv, acc[m][n][i + 1] * inv};
+                            if constexpr (decltype(rotate_group)::value && side == 1)
+                                pair = splitkv::apply_rope(pair, cosine[n], sine[n]);
+                            peak = max(peak, max(sanitize_magnitude(pair.x), sanitize_magnitude(pair.y)));
+                            values[n] = pair;
+                        });
+                        const float amax = __int_as_float(reduce_peak4(peak));
+                        const auto scale = output::block32_scale(amax, OutputFormat::FP8);
+                        const int block = base_block + 16 * side;
+                        auto* dst = reinterpret_cast<uint16_t*>(
+                            out + output_group * kGroupElements + block * 32 + 2 * (lane & 3));
+                        store_fp8_pairs<4, 4>(dst, scale.inverse, [&](int n) { return values[n]; });
+                        if constexpr (!T::kPackedHasExtra || StoreScaleBytes) {
+                            // Each group of four lanes owns a distinct scale byte.
+                            if ((lane & 3) == 0) {
+                                auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
+                                    + int64_t(block / 4) * p.stride_out_sf_word;
+                                reinterpret_cast<uint8_t*>(word)[head & 3] = static_cast<uint8_t>(scale.exponent);
+                            }
+                        } else {
+                            uint32_t word = scale.exponent << (8 * (head & 3));
+                            word |= __shfl_xor_sync(full, word, 4, 16);
+                            word |= __shfl_xor_sync(full, word, 8, 16);
+                            if ((lane & 15) == 0)
+                                scales[int64_t(output_group) * p.stride_out_sf_group
+                                    + int64_t(block / 4) * p.stride_out_sf_word] = word;
                         }
-                    } else {
-                        uint32_t word = scale.exponent << (8 * (head & 3));
-                        word |= __shfl_xor_sync(full, word, 4, 16);
-                        word |= __shfl_xor_sync(full, word, 8, 16);
-                        if ((lane & 15) == 0)
-                            scales[int64_t(output_group) * p.stride_out_sf_group
-                                + int64_t(block / 4) * p.stride_out_sf_word] = word;
-                    }
+                    });
                 });
-            });
+            };
+            if (rotate) store_block_groups(std::true_type{});
+            else store_block_groups(std::false_type{});
         } else {
             auto* block_peaks = peaks;
             constexpr int kGroupElements = 8 * kHeadDim;
@@ -770,30 +766,35 @@ struct FusedHs64Traits : Base {
                         const int output_group = wg * 4 + group;
                         const int block = first_block + part * 8;
                         body(acc[group / 2][n] + i, acc[group / 2][n + 1] + i,
-                             group, part >= 2, n, output_group, block);
+                             group, std::bool_constant<(part >= 2)>{}, n, output_group, block);
                     });
                 });
             };
 
-            for_each_block([&](float *first, float *second, int group, bool high, int n,
-                               int output_group, int block) {
-                const float inv = normalizers[group];
-                float2 a{first[0] * inv, first[1] * inv};
-                float2 b{second[0] * inv, second[1] * inv};
-                if (rotate && high) {
-                    a = splitkv::apply_rope(a, cosine[n], sine[n]);
-                    b = splitkv::apply_rope(b, cosine[n + 1], sine[n + 1]);
-                }
-                first[0] = a.x == a.x ? a.x : 0.f;
-                first[1] = a.y == a.y ? a.y : 0.f;
-                second[0] = b.x == b.x ? b.x : 0.f;
-                second[1] = b.y == b.y ? b.y : 0.f;
-                float peak = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
-                peak = fmaxf(peak, __shfl_xor_sync(full, peak, 1, 4));
-                peak = fmaxf(peak, __shfl_xor_sync(full, peak, 2, 4));
-                if ((lane & 3) == 0)
-                    block_peaks[2 * (output_group * kBlocksPerGroup + block) + warp_side] = peak;
-            });
+            auto publish_block_peaks = [&](auto rotate_group) {
+                for_each_block([&](float *first, float *second, int group, auto high, int n,
+                                   int output_group, int block) {
+                    const float inv = normalizers[group];
+                    float2 a{first[0] * inv, first[1] * inv};
+                    float2 b{second[0] * inv, second[1] * inv};
+                    if constexpr (decltype(rotate_group)::value && decltype(high)::value) {
+                        a = splitkv::apply_rope(a, cosine[n], sine[n]);
+                        b = splitkv::apply_rope(b, cosine[n + 1], sine[n + 1]);
+                    }
+                    // Missing magnitudes contribute zero, below the final Block32 floor.
+                    const int32_t peak = max(max(sanitize_magnitude(a.x), sanitize_magnitude(a.y)),
+                                             max(sanitize_magnitude(b.x), sanitize_magnitude(b.y)));
+                    first[0] = a.x;
+                    first[1] = a.y;
+                    second[0] = b.x;
+                    second[1] = b.y;
+                    const float reduced = __int_as_float(reduce_peak4(peak));
+                    if ((lane & 3) == 0)
+                        block_peaks[2 * (output_group * kBlocksPerGroup + block) + warp_side] = reduced;
+                });
+            };
+            if (rotate) publish_block_peaks(std::true_type{});
+            else publish_block_peaks(std::false_type{});
             // Two PV warps contribute the two 16-byte halves of each output block.
             // The final PV barrier has retired all eight D-score rendezvous.
             if constexpr (T::kHeadSplitFixedWidth) {
@@ -805,7 +806,7 @@ struct FusedHs64Traits : Base {
 
             auto *out = p.out_fp8 + int64_t(query) * kRows * kHeadDim;
             auto *scales = p.out_sf + int64_t(query) * p.stride_out_sf_token;
-            for_each_block([&](const float *first, const float *second, int, bool, int,
+            for_each_block([&](const float *first, const float *second, int, auto, int,
                                int output_group, int block) {
                 const float2 peaks = *reinterpret_cast<const float2 *>(
                     block_peaks + 2 * (output_group * kBlocksPerGroup + block));
