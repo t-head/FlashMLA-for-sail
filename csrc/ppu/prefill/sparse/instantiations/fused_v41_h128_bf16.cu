@@ -4,6 +4,7 @@
 
 #include "api/common.h"
 #include "sparse/fused_v41_wi.cuh"
+#include "prefill/sparse/sparse_prefill_wipc.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
@@ -165,6 +166,29 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128_impl(const Params& p) {
 
 template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& p) {
+    namespace wipc = flashmla::sparse_prefill::wipc;
+    if (p.s_q == 0) return;
+    if (p.d_qk == 576) {
+        TORCH_CHECK(p.arch == 89 && !EnableNorm && p.per_token_scale && p.output_format == OutputFormat::FP8);
+        if constexpr (!EnableNorm) {
+            TORCH_CHECK(wipc::can_launch_wipc_fused<576>(p),
+                        "V3.2 H128 fused Prefill requires 16B-aligned Q, KV, RoPE, and output tensors, and finite positive sm_scale");
+            wipc::launch_fused_prefill_wipc<576, false, OutputFormat::FP8, true, 128>(p);
+        }
+        return;
+    }
+    if (wipc::prefer_wipc_fused<512>(p) && wipc::can_launch_wipc_fused<512>(p)) {
+        if (p.output_format == OutputFormat::FP8) {
+            if (p.per_token_scale)
+                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, true, 128>(p);
+            else
+                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, false, 128>(p);
+            return;
+        } else if (p.output_format == OutputFormat::BF16 && !p.per_token_scale) {
+            wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::BF16, false, 128>(p);
+            return;
+        }
+    }
     if (p.per_token_scale) run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, true>(p);
     else if (p.output_format == OutputFormat::BF16)
         run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, false, true>(p);

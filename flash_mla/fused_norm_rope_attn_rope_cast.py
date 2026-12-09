@@ -30,11 +30,13 @@ def prefill(
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
     D512 for V4/V4.1 supports SM80 and SM89.
-    D576 for V3.2 supports SM89 with 8 or 64 query heads, Q norm disabled,
+    D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
     FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
-    D576 H64 requires positive topk divisible by 128.
+    D576 H64 and H128 support arbitrary nonnegative topk on WIPC, which
+    requires aligned Q, KV, and RoPE tensors and a finite positive sm_scale.
+    The D576 H64 fallback requires positive topk divisible by 128.
 
     Args (Norm):
         enable_q_norm: bool, whether to apply Q RMSNorm
