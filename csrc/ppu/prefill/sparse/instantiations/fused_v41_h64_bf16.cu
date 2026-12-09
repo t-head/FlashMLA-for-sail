@@ -494,6 +494,8 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
 template<bool EnableNorm>
 static bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc(const Params& p) {
     namespace wipc = flashmla::sparse_prefill::wipc;
+    if (p.arch != 89 || p.h_q != 64 || p.enable_q_norm != EnableNorm) return false;
+    if (p.s_q == 0) return true;
     if (p.d_qk == 576) {
         if constexpr (!EnableNorm) {
             if (p.per_token_scale && p.output_format == OutputFormat::FP8 && wipc::can_launch_wipc_fused<576>(p)) {
@@ -504,23 +506,14 @@ static bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc(const Params
         return false;
     }
     if (p.d_qk == 512 && wipc::can_launch_wipc_fused<512>(p)) {
-        if (p.output_format == OutputFormat::FP8) {
-            if (p.per_token_scale)
-                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, true, 64>(p);
-            else
-                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, false, 64>(p);
-            return true;
-        }
-        if (p.output_format == OutputFormat::BF16 && !p.per_token_scale) {
-            wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::BF16, false, 64>(p);
-            return true;
-        }
+        return wipc::launch_fused_prefill_wipc_d512<EnableNorm, 64>(p);
     }
     return false;
 }
 
 template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_hs64(const Params& p) {
+    if (try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<EnableNorm>(p)) return;
     if (p.per_token_scale) {
         run_fused_prefill_hs64_output<EnableNorm>(OutputParams<true>{p});
     } else {
@@ -1956,15 +1949,8 @@ bool try_fused_prefill_hs64_split_head_wi(const Params& p, int sm_count) {
     const bool guarded_offsets = resident_inputs && has_h64_prefill_u32_kv_byte_offsets(p);
     if (p.topk_length) {
         if (resident_inputs && p.topk == 128 && sm_count == 39) return launch_swa(p);
-        if (guarded_offsets && p.topk == 640 && p.s_q > sm_count / 2) {
-            namespace wipc = flashmla::sparse_prefill::wipc;
-            // On 39 CUs the ragged K640 OpForge cases consistently favor WIPC
-            // from the first measured winning band (97 queries) onward.
-            if (sm_count == 39 && p.s_q >= 97
-                && !wipc::wipc_kv_needs_i64<512>(p.s_kv, p.stride_kv_s_kv)
-                && try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<false>(p)) return true;
+        if (guarded_offsets && p.topk == 640 && p.s_q > sm_count / 2)
             return launch_fused_h64_prefill_split_head_wi<CsaWi>(p, p.s_q);
-        }
         return false;
     }
     if (sm_count != 39) return false;
@@ -2009,7 +1995,6 @@ bool try_fused_prefill_hs64_split_head_wi(const Params& p, int sm_count) {
 
 template<bool EnableNorm>
 void dispatch_fused_prefill_impl(const Params& p, int sm_count) {
-    namespace wipc = flashmla::sparse_prefill::wipc;
     if (p.h_q == 8) {
         run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
         return;
@@ -2019,17 +2004,28 @@ void dispatch_fused_prefill_impl(const Params& p, int sm_count) {
             run_fused_norm_rope_attn_rope_cast_prefill_h128<false>(p);
             return;
         }
-        if ((p.topk % 128 != 0 || wipc::prefer_wipc_fused<576>(p))
-            && try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<false>(p)) return;
         run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(p);
         return;
     }
 
     if constexpr (!EnableNorm) {
+        // Keep #124 static fixed-K split-head fast paths for static (topk_length == nullptr)
+        // single-wave CSA/DSA (topk > 128, s_q <= sm_count); route all variable-topk_length,
+        // SWA (topk <= 128), multi-wave Q, QNorm, block32, BF16, and D576 requests to WIPC / smallq.
+        if (p.h_q == 64 && sm_count > 0
+            && p.topk_length == nullptr && p.topk > 128 && p.s_q <= sm_count
+            && try_fused_prefill_hs64_split_head_wi(p, sm_count)) return;
+    }
+    if (p.h_q == 64 && p.arch == 89
+        && try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<EnableNorm>(p)) {
+        return;
+    }
+    if constexpr (!EnableNorm) {
         if (p.h_q == 64 && sm_count > 0
             && try_fused_prefill_hs64_split_head_wi(p, sm_count)) return;
     }
-    if (p.arch == 89 && p.s_q < sm_count && p.s_kv > 0 && p.topk == 128) {
+    if (p.arch == 89 && p.s_q > 0 && p.s_kv > 0
+        && int64_t(p.s_q) * (p.h_q / 16) <= sm_count && p.topk == 128) {
         run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
         return;
     }
@@ -2082,8 +2078,6 @@ void dispatch_fused_prefill_impl(const Params& p, int sm_count) {
                 return;
             }
         }
-        if (p.arch == 89 && wipc::prefer_wipc_fused<512>(p)
-            && try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<EnableNorm>(p)) return;
         if (aligned_kv && (p.arch == 89 || (p.arch == 80 && !EnableNorm))
             && p.topk >= 128 && p.topk % 128 == 0) {
             run_fused_norm_rope_attn_rope_cast_prefill_hs64<EnableNorm>(p);
