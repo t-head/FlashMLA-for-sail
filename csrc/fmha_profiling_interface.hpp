@@ -130,13 +130,19 @@ void set_flash_attn_sparse_native_fp8_params(bool is_prefill, bool is_bf16,
                                              int head_dim_value, int seqlen_q,
                                              int seqlen_k, int topk,
                                              bool have_attn_sink,
-                                             const std::string &topk_len) {
+                                             const std::string &topk_len,
+                                             int extra_topk, const std::string &extra_topk_len,
+                                             int queries_per_request) {
   initialize_args();
   const std::string sparse_type = is_prefill ? "prefill" : "decode";
   const std::string data_type = is_bf16 ? "bf16" : "fp8";
   add_mha_params("sparse", sparse_type);
   add_mha_params("is_fp8", true);
   add_mha_params("topk", topk);
+  if (queries_per_request > 0) {
+    add_mha_params("batch_size", seqlen_q / queries_per_request);
+    seqlen_q = queries_per_request;
+  }
   add_mha_params("seqlen_q", seqlen_q);
   add_mha_params("seqlen_k", seqlen_k);
   add_mha_params("num_heads", num_heads);
@@ -147,6 +153,12 @@ void set_flash_attn_sparse_native_fp8_params(bool is_prefill, bool is_bf16,
   add_mha_params("have_attn_sink", have_attn_sink);
   if (!topk_len.empty()) {
     add_mha_params("topk_len", topk_len);
+  }
+  if (extra_topk >= 0) {
+    add_mha_params("extra_topk", extra_topk);
+    if (!extra_topk_len.empty()) {
+      add_mha_params("extra_topk_len", extra_topk_len);
+    }
   }
 }
 

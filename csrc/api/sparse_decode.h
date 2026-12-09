@@ -516,6 +516,7 @@ sparse_attn_decode_interface(
             // Create a temporary side stream not associated with the capture
             hggcStream_t side_stream;
             if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
                 // Perform Device-to-Host copy on the side stream
                 // This won't be recorded in the graph
                 if (params.topk_len_ptr) {
@@ -524,8 +525,6 @@ sparse_attn_decode_interface(
                 if (params.extra_topk_len_ptr) {
                     extra_topk_len_str = fmha_prof_params.nvtx_param2str<int>(params.extra_topk_len_ptr, params.b, side_stream);
                 }
-                // Synchronize the side stream (Safe because of Relaxed mode)
-                hggcStreamDestroy(side_stream);
             }
         } else {
             // Construct the string for profiling/UT analysis
@@ -699,6 +698,9 @@ sparse_attn_decode_interface(
     }
 
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
     // TORCH_CHECK(head_size == 576);
 
     if (h8_direct_parts) {
@@ -740,6 +742,7 @@ sparse_attn_decode_interface(
     }
 
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    profiling_guard.release();
 
     out = out.view({batch_size, seqlen_q_ori, ngroups, num_heads_k, head_size_v}).transpose(2, 3)
             .reshape({batch_size, seqlen_q_ori, num_heads_ori, head_size_v});

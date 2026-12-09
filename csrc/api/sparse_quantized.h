@@ -291,27 +291,36 @@ inline void prepare_native_fp8_profiling_params(ppu::fmha::FmhaProfParam &profil
     if (!ppu::fmha::ProfilingInterface::Instance().get_op_info())
         return;
     const auto &params = request.params;
-    std::string topk_len_str;
-    if (params.lengths) {
+    std::string topk_len_str, extra_topk_len_str;
+    const auto read_lengths = [&](hggcStream_t stream) {
+        if (params.lengths) {
+            topk_len_str = profiling_params.nvtx_param2str<int>(
+                params.lengths, params.queries, stream);
+        }
+        if (params.extra_lengths) {
+            extra_topk_len_str = profiling_params.nvtx_param2str<int>(
+                params.extra_lengths, params.queries, stream);
+        }
+    };
+    if (params.lengths || params.extra_lengths) {
         hggcStreamCaptureStatus capture_status;
         hggcStreamIsCapturing(params.stream, &capture_status);
-        if (capture_status != hggcStreamCaptureStatusNone) {
+        if (capture_status == hggcStreamCaptureStatusNone) {
+            read_lengths(params.stream);
+        } else if (params.lse_queries == 0) {
+            // Paged lengths can be outputs of captured nodes that have not executed yet.
             GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
-            // Read profiling parameters on a side stream to avoid synchronizing the capture stream.
             hggcStream_t side_stream;
             if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
-                topk_len_str = profiling_params.nvtx_param2str<int>(
-                    params.lengths, params.queries, side_stream);
-                hggcStreamDestroy(side_stream);
+                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+                read_lengths(side_stream);
             }
-        } else {
-            topk_len_str = profiling_params.nvtx_param2str<int>(
-                params.lengths, params.queries, params.stream);
         }
     }
     profiling_params.set_flash_attn_sparse_native_fp8_params(
         prefill, params.qbf, params.heads, params.dim, sparse_native_fp8::ValueDim,
-        params.queries, params.kvrows, params.width, bool(params.sink), topk_len_str);
+        params.queries, params.kvrows, params.width, bool(params.sink), topk_len_str,
+        params.extra ? params.extra_width : -1, extra_topk_len_str, params.lse_queries);
 }
 
 inline void execute_decode(AttentionParams params, const at::Tensor &out, const at::Tensor &lse,
@@ -417,6 +426,7 @@ std::vector<at::Tensor> sparse_quantized_fwd(
     prepare_native_fp8_profiling_params(fmha_prof_params, request, true);
     auto &profiler = ppu::fmha::ProfilingInterface::Instance();
     profiler.instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] { profiler.instrument(false, fmha_prof_params); });
     at::Tensor kv_fp8 = kv;
     auto lengths = topk_length;
     if (kv_is_bf16 && s_q > 0) {
@@ -446,6 +456,7 @@ std::vector<at::Tensor> sparse_quantized_fwd(
     else
         run_sparse_prefill_fp8_fwd(launch);
     profiler.instrument(false, fmha_prof_params);
+    profiling_guard.release();
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {request.output, request.maxima, request.lse};
 }
@@ -462,8 +473,10 @@ std::vector<at::Tensor> sparse_quantized_decode_fwd(
     prepare_native_fp8_profiling_params(fmha_prof_params, request, false);
     auto &profiler = ppu::fmha::ProfilingInterface::Instance();
     profiler.instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] { profiler.instrument(false, fmha_prof_params); });
     execute_decode(request.params, request.output, request.lse);
     profiler.instrument(false, fmha_prof_params);
+    profiling_guard.release();
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {request.output, request.lse};
 }
@@ -586,6 +599,11 @@ paged_attention(const at::Tensor &q, const at::Tensor &kv, int head_dim_v,
                     flat_out, OutputMode::Decode, queries);
     if (extra.has_value())
         request.set_extra(*flat_extra, *flat_extra_ids, flat_extra_lengths);
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    prepare_native_fp8_profiling_params(fmha_prof_params, request, false);
+    auto &profiler = ppu::fmha::ProfilingInterface::Instance();
+    profiler.instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] { profiler.instrument(false, fmha_prof_params); });
     if (extra.has_value() && dim == 512 && heads == 8 && queries > 1 &&
         queries <= flashmla::sparse_native_fp8::MaxVerifyQueries && q8 && width % 64 == 0 &&
         union_width <= 2048 && batch * folded_tiles >= cus &&
@@ -637,6 +655,8 @@ paged_attention(const at::Tensor &q, const at::Tensor &kv, int head_dim_v,
         merge.lse_queries = queries;
         run_native_fp8_attention_merge(merge);
     }
+    profiler.instrument(false, fmha_prof_params);
+    profiling_guard.release();
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {request.output.view({batch, queries, heads, head_dim_v}),
             request.lse.view({batch, heads, queries})};

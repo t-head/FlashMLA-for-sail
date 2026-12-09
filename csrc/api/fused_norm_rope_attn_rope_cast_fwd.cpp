@@ -517,7 +517,35 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     auto lse = torch::empty_like(max_logits);
     p.max_logits = max_logits.data_ptr<float>();
     p.lse = lse.data_ptr<float>();
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
+        hggcStreamCaptureStatus capture_status;
+        hggcStreamIsCapturing(p.stream, &capture_status);
+        std::string topk_len_str;
+        if (p.topk_length) {
+            if (capture_status != hggcStreamCaptureStatusNone) {
+                GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
+                hggcStream_t side_stream;
+                if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                    auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+                    topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, side_stream);
+                }
+            } else {
+                topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, p.stream);
+            }
+        }
+        fmha_prof_params.set_flash_attn_sparse_prefill_params(
+            q.scalar_type() == torch::kBFloat16, p.h_q, 1, p.d_qk, d_v,
+            p.s_q, p.s_kv, p.topk, bool(p.attn_sink), topk_len_str);
+        fmha_prof_params.add_mha_params("fused", true);
+    }
+    ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
     fused::core_attn::dispatch_fused_prefill(p, p.arch == 89 ? logical_sm_count() : 0);
+    ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    profiling_guard.release();
     return {out, out_sf, max_logits, lse};
 }
 
@@ -621,7 +649,45 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
     auto [out, out_sf] = allocate_fused_output(p, q);
     auto lse = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
     p.lse = lse.data_ptr<float>();
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
+        hggcStreamCaptureStatus capture_status;
+        hggcStreamIsCapturing(p.stream, &capture_status);
+        std::string topk_len_str;
+        std::string extra_topk_len_str;
+        if (capture_status != hggcStreamCaptureStatusNone) {
+            GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
+            hggcStream_t side_stream;
+            if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+                if (p.topk_length) {
+                    topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, side_stream);
+                }
+                if (p.extra_topk_length) {
+                    extra_topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.extra_topk_length, p.s_q, side_stream);
+                }
+            }
+        } else {
+            if (p.topk_length) {
+                topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, p.stream);
+            }
+            if (p.extra_topk_length) {
+                extra_topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.extra_topk_length, p.s_q, p.stream);
+            }
+        }
+        fmha_prof_params.set_flash_attn_params(
+            q.scalar_type() == torch::kBFloat16, false, p.s_q, p.h_q, 1,
+            p.d_qk, d_v, 1, "", p.topk, true, bool(p.attn_sink), topk_len_str,
+            p.extra_kv ? p.extra_topk : -1, extra_topk_len_str);
+        fmha_prof_params.add_mha_params("fused", true);
+    }
+    ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
     dispatch_fused_decode(p, q);
+    ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    profiling_guard.release();
     return {out, out_sf, lse};
 }
 
