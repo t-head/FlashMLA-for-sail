@@ -1,17 +1,9 @@
 import argparse
 import os
-from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_cmds_from_file, get_profiler_device_name
+import subprocess
+import sys
+from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_cmds_from_file
 import multiprocessing as mp
-
-device_name = get_profiler_device_name()
-USE_PPU = (device_name.lower().find("ppu") != -1) or (device_name.lower().find("zw") != -1)
-if not any(k in device_name.lower() for k in ['ppu', 'zw','nvidia']):
-    print("Warning: Unrecognized device name: "+ device_name)
-
-if USE_PPU:
-    # os.environ['HGGC_PROFILE_MODE'] = '4'
-    os.environ['HGGC_RESET_CACHE'] = '1'
-    os.environ['ALIPPU_RESET_CE_MASK'] = '1'
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
@@ -39,6 +31,25 @@ if __name__ == '__main__':
     else:
         print("Must give a string a format or a caselist file!")
         exit(-1)
+
+    probe_env = os.environ.copy()
+    if args.device is not None:
+        probe_env['CUDA_VISIBLE_DEVICES'] = args.device.split(',')[0]
+    try:
+        names = subprocess.check_output(
+            [sys.executable, '-c', 'import torch; print(torch.cuda.get_device_name())'],
+            env=probe_env, text=True, stderr=subprocess.PIPE, timeout=30,
+        ).splitlines()
+    except (OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f'Cannot identify the selected device: {error}\n')
+    if not names or not names[-1].strip():
+        parser.exit(1, 'The selected device returned an empty name\n')
+    args.device_name = names[-1].strip()
+    USE_PPU = any(name in args.device_name.lower() for name in ('ppu', 'zw'))
+    if USE_PPU:
+        os.environ['HGGC_RESET_CACHE'] = '1'
+        os.environ['ALIPPU_RESET_CE_MASK'] = '1'
+
     if args.device == None:
         if args.backend == "all":
             for backend in ['flash_mla', 'flash_infer', 'flash_mla_triton'] :

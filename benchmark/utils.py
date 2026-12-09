@@ -1,23 +1,13 @@
 import os
 import csv
 import subprocess
-import sys
 import re
 import time
+import tempfile
 dev_name_mapping = {
     "PPU-ZW810E": "810e", "PPU-ZW810": "810", "PPU-ZW610": "610",
     "ZW-M890P": "890P", "ZW-M890L": "890L", "ZW-M530": "530", 
 }
-
-
-def get_profiler_device_name():
-    """Identify the device without creating a CUDA context in the profiler parent."""
-    override = os.environ.get("FLASH_MLA_BENCH_DEVICE_NAME")
-    if override:
-        return override
-    probe = [sys.executable, "-c", "import torch; print(torch.cuda.get_device_name())"]
-    names = subprocess.check_output(probe, text=True, timeout=30).splitlines()
-    return names[-1].strip()
 
 
 def run_cmd(cmd: str, timeout=3600, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
@@ -239,8 +229,29 @@ def clean_casename(name):
         name = name.replace("__", "_")
     return name
 
+
+def _write_batch_profiler_csv(path, rows):
+    fields = ["case name", "op time in us", "pmu cycles", "pmu flops util",
+              "pmu hbm util", "pmu l2 util", "get_mla_metadata_kernel",
+              "status", "ncu_cmd", "detail"]
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", delete=False,
+            dir=os.path.dirname(os.path.abspath(path)), prefix=".profiler-", suffix=".csv",
+        ) as stream:
+            temporary = stream.name
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, backend="flash_mla", args=None):
-    device_name = get_profiler_device_name()
+    device_name = args.device_name
     mode = args.mode
     consecutive = args.consecutive
     output_lines = list()
@@ -270,23 +281,30 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
                 --page=details python ./run_flash_mla.py --backend={} --caselist="{}" \
                 2>&1 | tee -a {}'.format("ncu" if dev == "gpu" else "acu", kernel_pattern, metrics_string, backend, args.caselist, log_file)
 
-        ret = run_cmd(cmd)
-
-        if mode != "full":
-            if ret.returncode == 0:
-                output_list = batch_read_cycle_from_nculog(log_file, fa_cases)
-                for row in output_list:
-                    row["status"] = "pass"
-                output_file = f'{os.path.basename(args.caselist).split(".")[0]}_{dev_name_mapping.get(device_name, clean_casename(device_name))}_flashmla_acu_result.csv'
-                with open(output_file, 'w', encoding='utf-8', newline='') as f:
-                    writer = csv.DictWriter(f, fieldnames=output_list[0].keys())
-                    writer.writeheader()
-                    writer.writerows(output_list)
-
-            else:
+        if mode == "full":
+            ret = run_cmd(cmd)
+            if ret.returncode != 0:
                 raise RuntimeError(f"Profiler batch failed with exit code {ret.returncode}: {cmd}")
-        elif ret.returncode != 0:
-            raise RuntimeError(f"Profiler batch failed with exit code {ret.returncode}: {cmd}")
+            return
+
+        csv_path = f'{os.path.basename(args.caselist).split(".")[0]}_{dev_name_mapping.get(device_name, clean_casename(device_name))}_flashmla_acu_result.csv'
+        try:
+            ret = run_cmd(cmd)
+            if ret.returncode != 0:
+                raise RuntimeError(f"Profiler exited {ret.returncode}")
+            output_list = batch_read_cycle_from_nculog(log_file, fa_cases)
+            if len(output_list) != len(fa_cases):
+                raise RuntimeError(f"Profiler returned {len(output_list)} cases; expected {len(fa_cases)}")
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError,
+                AssertionError, IndexError, csv.Error) as error:
+            detail = f"{type(error).__name__}: {error}"
+            rows = [{"case name": case.strip(), "status": "failed",
+                     "ncu_cmd": cmd, "detail": detail} for case in fa_cases]
+            _write_batch_profiler_csv(csv_path, rows)
+            raise RuntimeError(f"Profiler batch failed; status written to {csv_path}: {error}") from error
+
+        rows = [dict(row, status="pass", ncu_cmd=cmd, detail="") for row in output_list]
+        _write_batch_profiler_csv(csv_path, rows)
         return
     for case in fa_cases:
         timestamp = str(round(time.time() * 1000))
