@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <math_constants.h>
+#include <hggc_math_constants.h>
 #include <mutex>
 #include <set>
 #include <type_traits>
@@ -1932,8 +1932,15 @@ bool try_fused_prefill_hs64_split_head_wi(const Params& p, int sm_count) {
     const bool guarded_offsets = resident_inputs && has_h64_prefill_u32_kv_byte_offsets(p);
     if (p.topk_length) {
         if (resident_inputs && p.topk == 128 && sm_count == 39) return launch_swa(p);
-        if (guarded_offsets && p.topk == 640 && p.s_q > sm_count / 2)
+        if (guarded_offsets && p.topk == 640 && p.s_q > sm_count / 2) {
+            namespace wipc = flashmla::sparse_prefill::wipc;
+            // On 39 CUs the ragged K640 OpForge cases consistently favor WIPC
+            // from the first measured winning band (97 queries) onward.
+            if (sm_count == 39 && p.s_q >= 97
+                && !wipc::wipc_kv_needs_i64<512>(p.s_kv, p.stride_kv_s_kv)
+                && try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc<false>(p)) return true;
             return launch_fused_h64_prefill_split_head_wi<CsaWi>(p, p.s_q);
+        }
         return false;
     }
     if (sm_count != 39) return false;
