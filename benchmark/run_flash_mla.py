@@ -26,6 +26,7 @@ import json
 import os
 import sys
 from utils import read_cmds_from_file
+from sparse_decode_config import normalize_sparse_decode_config
 
 # `tests/quant.py` provides both V3 (d_qk=576) and MODEL1 (d_qk=512) FP8 KV
 # cache layouts. The bench-local `quantize_k_cache` defined further down only
@@ -35,6 +36,7 @@ try:
     _here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.join(_here, "..", "tests"))
     import quant as _test_new_quant  # type: ignore
+    from sm80_int8_sparse_decode_utils import pack_int8_kv
 finally:
     if sys.path and sys.path[0].endswith("tests"):
         sys.path.pop(0)
@@ -627,11 +629,12 @@ def run_dsa_prefill(s_q, s_kv, h_q, h_kv, d, dv, topk, dtype):
     torch.cuda.synchronize()
     return 1
 
-def _build_kvcache_scope(b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp8):
+def _build_kvcache_scope(b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp8,
+                         kv_dtype=None):
     """
     Allocate one KV-cache scope (block_table + blocked_k + per-(b,s_q) random indices).
     Returns (block_table, blocked_k_input, indices_in_kvcache) where blocked_k_input
-    is the quantized layout when `is_fp8` else the raw bf16 cache.
+    uses the explicit KV encoding, or the legacy is_fp8 selection.
     """
     max_seqlen = int(cache_seqlens.max().item())
     max_seqlen_pad = triton.cdiv(max_seqlen, 256) * 256
@@ -657,7 +660,9 @@ def _build_kvcache_scope(b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp
             cur_blocked_indices = cur_blocked_indices[torch.randperm(topk, device=ref_device)]
             indices_in_kvcache[i, j, :] = cur_blocked_indices
 
-    if is_fp8:
+    if kv_dtype == "int8":
+        blocked_k_input = pack_int8_kv(blocked_k)
+    elif is_fp8:
         if _test_new_quant is not None:
             # Pick the layout matching head_dim (576 -> V3.2, 512 -> MODEL1)
             if d == 576:
@@ -677,7 +682,19 @@ def _build_kvcache_scope(b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp
 
 
 def run_dsa_decode(b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, topk, is_fp8, dtype, block_size,
-                   topk_length=None, extra_topk=None, extra_topk_length=None, extra_block_size=None):
+                   topk_length=None, extra_topk=None, extra_topk_length=None, extra_block_size=None,
+                   kv_dtype=None, seed=0):
+    if kv_dtype is not None:
+        normalized = normalize_sparse_decode_config(
+            {"sparse": "decode", "kv_dtype": kv_dtype, "is_fp8": is_fp8,
+             "dtype": "bf16" if dtype == torch.bfloat16 else str(dtype),
+             "head_dim": d, "head_dim_v": dv, "num_heads_kv": h_kv,
+             "num_heads": h_q, "block_size": block_size, "topk": topk,
+             "batch_size": b, "seqlen_q": s_q, "causal": causal,
+             "extra_topk": extra_topk, "extra_topk_len": extra_topk_length},
+            use_ppu=USE_PPU, capability=torch.cuda.get_device_capability(),
+        )
+        is_fp8 = normalized["is_fp8"]
     print(
         f"dsa_decode: {b=}, {s_q=}, topk={topk}, {h_q=}, {h_kv=}, {d=}, {dv=}, "
         f"is_fp8={is_fp8}, {dtype=}, topk_length={'set' if topk_length is not None else None}, "
@@ -688,14 +705,14 @@ def run_dsa_decode(b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, topk, is_fp8
     device = torch.device("cuda:0")
     torch.set_default_device(device)
     torch.cuda.set_device(device)
-    torch.manual_seed(0)
-    random.seed(0)
+    torch.manual_seed(seed)
+    random.seed(seed)
 
     q = torch.randn(b, s_q, h_q, d, device=ref_device)
 
     # Primary KV-cache scope
     block_table, blocked_k_input, indices_in_kvcache = _build_kvcache_scope(
-        b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp8,
+        b, s_q, cache_seqlens, h_kv, d, topk, block_size, is_fp8, kv_dtype=kv_dtype,
     )
 
     # Optional extra KV-cache scope (V3.2 / MODEL1 style)
@@ -708,7 +725,7 @@ def run_dsa_decode(b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, topk, is_fp8
         # it just needs to be >= extra_topk for index generation.
         extra_cache_seqlens = cache_seqlens.clamp(min=extra_topk).to(ref_device)
         _, extra_k_cache, extra_indices_in_kvcache = _build_kvcache_scope(
-            b, s_q, extra_cache_seqlens, h_kv, d, extra_topk, extra_block_size, is_fp8,
+            b, s_q, extra_cache_seqlens, h_kv, d, extra_topk, extra_block_size, is_fp8, kv_dtype=kv_dtype,
         )
 
     def to_cuda_int_tensor(seq):
@@ -721,9 +738,23 @@ def run_dsa_decode(b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, topk, is_fp8
     topk_length_t = to_cuda_int_tensor(topk_length)
     extra_topk_length_t = to_cuda_int_tensor(extra_topk_length)
 
+    # Prepare and transfer inputs before metadata and the profiled decode call.
+    q = q.to('cuda')
+    blocked_k_input = blocked_k_input.to('cuda')
+    block_table = block_table.to('cuda')
+    cache_seqlens = cache_seqlens.to('cuda')
+    indices_in_kvcache = indices_in_kvcache.to('cuda')
+    if extra_k_cache is not None:
+        extra_k_cache = extra_k_cache.to('cuda')
+        extra_indices_in_kvcache = extra_indices_in_kvcache.to('cuda')
+    encoding = kv_dtype or ("fp8" if is_fp8 else "bf16")
+    print(f"KV encoding={encoding} compute_dtype={dtype} cache_dtype={blocked_k_input.dtype} "
+          f"cache_shape={tuple(blocked_k_input.shape)} seed={seed} "
+          f"cache_lengths={cache_seqlens.tolist()}")
+
     torch.cuda.synchronize()
     tile_scheduler_metadata, num_splits = get_mla_metadata(
-        cache_seqlens.to('cuda'),
+        cache_seqlens,
         s_q * h_q // h_kv,
         h_kv,
         h_q,
@@ -734,18 +765,18 @@ def run_dsa_decode(b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, topk, is_fp8
     torch.cuda.synchronize()
     def flash_mla_decode_sparse():
         return flash_mla_with_kvcache(
-            q.to('cuda'),
-            blocked_k_input.to('cuda'),
-            block_table.to('cuda'),
-            cache_seqlens.to('cuda'),
+            q,
+            blocked_k_input,
+            block_table,
+            cache_seqlens,
             dv,
             tile_scheduler_metadata,
             num_splits,
             causal=causal,
             is_fp8_kvcache=is_fp8,
-            indices=indices_in_kvcache.to('cuda'),
-            extra_k_cache=extra_k_cache.to('cuda') if extra_k_cache is not None else None,
-            extra_indices_in_kvcache=extra_indices_in_kvcache.to('cuda') if extra_indices_in_kvcache is not None else None,
+            indices=indices_in_kvcache,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
             topk_length=topk_length_t,
             extra_topk_length=extra_topk_length_t,
         )
@@ -791,6 +822,12 @@ def get_params(input_str):
     config_dict = {key: value for key, value in matches}
 
     config_dict = {k: convert_value(v) for k, v in config_dict.items()}
+
+    if "kv_dtype" in config_dict:
+        config_dict = normalize_sparse_decode_config(
+            config_dict, use_ppu=USE_PPU,
+            capability=torch.cuda.get_device_capability(),
+        )
 
     if "sparse" not in config_dict:
         config_dict["sparse"] = None
@@ -886,7 +923,7 @@ if __name__ == "__main__":
                 config["block_size"] = 64
 
             # FIXME: bf16 is not supported for CUDA. fp8 is not optimized for PPU.
-            if not USE_PPU:
+            if not USE_PPU and "kv_dtype" not in config:
                 config["is_fp8"] = 1
             perf = run_dsa_decode(config["batch_size"], config["seq_q"], config["cache_seqlens"],
                                 config["num_heads"], config["num_heads_kv"], config["head_dim"], config["head_dim_v"],
@@ -894,7 +931,8 @@ if __name__ == "__main__":
                                 topk_length=config.get("topk_len"),
                                 extra_topk=config.get("extra_topk"),
                                 extra_topk_length=config.get("extra_topk_len"),
-                                extra_block_size=config.get("extra_block_size"))
+                                extra_block_size=config.get("extra_block_size"),
+                                kv_dtype=config.get("kv_dtype"))
         else:
             config["mla"] = args.backend
             if "block_size" not in config.keys():
