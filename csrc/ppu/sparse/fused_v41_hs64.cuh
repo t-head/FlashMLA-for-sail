@@ -98,6 +98,7 @@ struct FusedHs64Params : Flash_fwd_mla_params {
 template<bool Norm, typename Base, bool WideOutput = false, bool SkipNextKPrefetch = false,
          bool PerTokenScale = false>
 struct FusedHs64Traits : Base {
+    static constexpr bool kVectorInt8PrefillOutput = false;
     using FusedParams = FusedHs64Params<PerTokenScale>;
     static constexpr bool kPerTokenScale = PerTokenScale;
     static constexpr bool kV32Prefill = Base::kIsPrefill && Base::kHeadDim == 576;
@@ -873,7 +874,7 @@ struct FusedHs64Traits : Base {
             && T::kAlignedQWithSink && Base::kIsPrefill && Base::kArch == 80
             && !Norm && !kPerTokenScale;
         // Keep the layout and packing choices independent for the multi-pair path.
-        constexpr bool kVectorOutputLayout = kNativeOutputLayout || T::kVectorPrefillOutput;
+        constexpr bool kVectorOutputLayout = kNativeOutputLayout || T::kVectorPrefillOutput || T::kVectorInt8PrefillOutput;
         static_assert(!T::kMidQSaturatingPack || (WideOutput && !T::kSinglePrefillPair &&
             T::kAlignedQWithSink && T::kDeferPrefillSink && Base::kIsPrefill &&
             Base::kArch == 80 && !Norm && !kPerTokenScale));
@@ -921,7 +922,7 @@ struct FusedHs64Traits : Base {
         auto* group_partials = reinterpret_cast<float*>(plan.smem_sP.data());
         auto* group_scales = group_partials + 64;
         auto flush_group_scales = [&] {
-            if constexpr (kPerTokenScale && !Norm) {
+            if constexpr (kPerTokenScale && !Norm && !T::kVectorInt8PrefillOutput) {
                 // Publish global SF with the final FP8 stores. The scale
                 // publication barrier then has only shared-memory writes.
                 if (threadIdx.x < 8)
@@ -1076,7 +1077,7 @@ struct FusedHs64Traits : Base {
                 int exponent = 0;
                 float scale_inv;
                 if constexpr (PerTokenScale) {
-                    if constexpr (kCacheOutputInverse && !decltype(scan_only)::value)
+                    if constexpr ((kCacheOutputInverse || T::kVectorInt8PrefillOutput) && !decltype(scan_only)::value)
                         scale_inv = output_scale_inv;
                     else
                         scale_inv = __fdividef(1.0f, group_scales[head / 8]);
@@ -1169,6 +1170,20 @@ struct FusedHs64Traits : Base {
             }
             if ((threadIdx.x & 7) == 0) group_partials[threadIdx.x / 8] = amax;
             __syncthreads();
+            if constexpr (T::kVectorInt8PrefillOutput) {
+                // Every subgroup independently reduces the eight partials for its Wv group.
+                const int group = head / 8;
+                float value = group_partials[(threadIdx.x & 7) * 8 + group];
+                #pragma unroll
+                for (int offset = 4; offset; offset >>= 1)
+                    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset, 8));
+                const float scale = output::quant_scale(fmaxf(value, 1e-4f), output_format);
+                output_scale_inv = __fdividef(1.0f, scale);
+                if (threadIdx.x < 64 && !(head & 7))
+                    reinterpret_cast<float*>(fused.out_sf)[int64_t(batch_idx) * fused.stride_out_sf_token
+                        + int64_t(group) * fused.stride_out_sf_group] = scale;
+                return;
+            }
             if (threadIdx.x < 8) {
                 const int group = threadIdx.x;
                 float group_amax = 1e-4f;
