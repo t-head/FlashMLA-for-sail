@@ -235,6 +235,14 @@ inline bool wipc_kv_needs_i64(int s_kv, int64_t stride_kv_s_kv) {
     return !wipc_kv_fits_i32(s_kv, HEAD_DIM, stride_kv_bytes);
 }
 
+template <int HEAD_DIM>
+inline bool prefer_wipc_fused(const FusedParams& p) {
+    // Long-query measurements cover s_q >= 4096. Keep the existing short-query
+    // kernels unless the request needs WIPC's empty-row or wide-offset support.
+    return p.s_q >= 4096 || p.s_kv == 0 || p.topk == 0
+        || wipc_kv_needs_i64<HEAD_DIM>(p.s_kv, p.stride_kv_s_kv);
+}
+
 inline bool wipc_scale_valid(float sm_scale_log2) {
     return std::isfinite(sm_scale_log2) && sm_scale_log2 > 0.0f;
 }

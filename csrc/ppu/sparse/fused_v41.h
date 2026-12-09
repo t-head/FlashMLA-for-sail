@@ -2,6 +2,7 @@
 
 #include "params.h"
 #include <cstdint>
+#include <limits>
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
@@ -60,13 +61,13 @@ template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_hs64(const Params& params);
 
 template<bool EnableNorm>
-bool try_run_fused_norm_rope_attn_rope_cast_prefill_h64_wipc(const Params& params);
-
-template<bool EnableNorm>
 void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& params);
 
 template<bool Norm>
 void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& params);
+
+void dispatch_fused_prefill(const Params& p, int sm_count);
+void run_fused_prefill_hs64_wide_offsets(const Params& p);
 
 struct SplitKVParams {
     int* tile_scheduler_metadata;
