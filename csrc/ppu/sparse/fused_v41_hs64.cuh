@@ -702,52 +702,222 @@ struct FusedHs64Traits : Base {
             auto *out = p.out_fp8 + int64_t(query) * kRows * kHeadDim;
             auto *scales = p.out_sf + int64_t(query) * p.stride_out_sf_token;
             const int head = lane / 4;
+            const int t = lane & 3;
             const int base_block = (pv_warp / 2) * 32 + (pv_warp & 1) * 8 + head;
-            auto store_block_groups = [&](auto rotate_group) {
+            const int32_t floor_bits = magnitude(1e-4f);
+            int32_t local_peak[8];
+            using flashmla::dsa::hs64::hs64_warp_uniform;
+            float scale_inv[8];
+            uint32_t exp_s0_all = 0;
+            uint32_t exp_s1_all = 0;
+            if constexpr (T::kHeadSplitFusedNorm) {
+                int32_t warp_raw_peak = 0;
+                bool norms_ok = true;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const float nv = normalizers[g];
+                    if (!(nv > 0.f && nv < 1e30f)) norms_ok = false;
+                }
+                const bool fast_norm = hs64_warp_uniform(__all_sync(full, norms_ok));
+                // Fast path: fold positive finite normalizers into exact power-of-2 scale.inverse
+                // (eliminates 64 FP32 FMULs/thread while staying bit-exact in IEEE-754).
+                auto peak_blocks = [&](auto rotate_group) {
+                    cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                        constexpr int group = decltype(group_id)::value;
+                        constexpr int m = group / 2;
+                        cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                            constexpr int side = decltype(side_id)::value;
+                            constexpr int slot = group * 2 + side;
+                            constexpr int i = (group % 2) * 2 + side * 4;
+                            int32_t peak0 = 0, peak1 = 0;
+                            cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                                constexpr int n = decltype(column_id)::value;
+                                float x = acc[m][n][i];
+                                float y = acc[m][n][i + 1];
+                                if constexpr (decltype(rotate_group)::value && side == 1) {
+                                    const float2 pair = splitkv::apply_rope(float2{x, y}, cosine[n], sine[n]);
+                                    x = pair.x;
+                                    y = pair.y;
+                                    acc[m][n][i] = x;
+                                    acc[m][n][i + 1] = y;
+                                }
+                                peak0 = max(peak0, magnitude(x));
+                                peak1 = max(peak1, magnitude(y));
+                            });
+                            const int32_t peak = max(peak0, peak1);
+                            local_peak[slot] = peak;
+                            warp_raw_peak = max(warp_raw_peak, peak);
+                        });
+                    });
+                };
+                if (hs64_warp_uniform(rotate)) peak_blocks(std::true_type{});
+                else peak_blocks(std::false_type{});
+
+                uint32_t warp_peak = __reduce_max_sync(full, static_cast<uint32_t>(warp_raw_peak));
+                const bool slow_path = !fast_norm || hs64_warp_uniform(warp_peak) >= kInfBits;
+                if (__builtin_expect(slow_path, false)) {
+                    cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                        constexpr int group = decltype(group_id)::value;
+                        constexpr int m = group / 2;
+                        const float inv = normalizers[group];
+                        cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                            constexpr int side = decltype(side_id)::value;
+                            constexpr int slot = group * 2 + side;
+                            constexpr int i = (group % 2) * 2 + side * 4;
+                            int32_t clean = floor_bits;
+                            #pragma unroll
+                            for (int n = 0; n < 4; ++n) {
+                                acc[m][n][i] *= inv;
+                                acc[m][n][i + 1] *= inv;
+                                clean = max(clean, max(sanitize_magnitude(acc[m][n][i]),
+                                                       sanitize_magnitude(acc[m][n][i + 1])));
+                            }
+                            local_peak[slot] = clean;
+                        });
+                    });
+                }
                 cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
                     constexpr int group = decltype(group_id)::value;
-                    constexpr int m = group / 2;
                     const int output_group = wg * 4 + group;
-                    const float inv = normalizers[group];
+                    const float g_norm = slow_path ? 1.f : normalizers[group];
                     cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
                         constexpr int side = decltype(side_id)::value;
-                        constexpr int i = (group % 2) * 2 + side * 4;
-                        float2 values[4];
-                        int32_t peak = magnitude(1e-4f);
-                        cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
-                            constexpr int n = decltype(column_id)::value;
-                            float2 pair{acc[m][n][i] * inv, acc[m][n][i + 1] * inv};
-                            if constexpr (decltype(rotate_group)::value && side == 1)
-                                pair = splitkv::apply_rope(pair, cosine[n], sine[n]);
-                            peak = max(peak, max(sanitize_magnitude(pair.x), sanitize_magnitude(pair.y)));
-                            values[n] = pair;
-                        });
-                        const float amax = __int_as_float(reduce_peak4(peak));
-                        const auto scale = output::block32_scale(amax, OutputFormat::FP8);
-                        const int block = base_block + 16 * side;
-                        auto* dst = reinterpret_cast<uint16_t*>(
-                            out + output_group * kGroupElements + block * 32 + 2 * (lane & 3));
-                        store_fp8_pairs<4, 4>(dst, scale.inverse, [&](int n) { return values[n]; });
-                        if constexpr (!T::kPackedHasExtra || StoreScaleBytes) {
-                            // Each group of four lanes owns a distinct scale byte.
+                        constexpr int slot = group * 2 + side;
+                        const float raw_peak = __int_as_float(reduce_peak4(local_peak[slot]));
+                        const float blk_peak = fmaxf(1e-4f, raw_peak * g_norm);
+                        const auto scale = output::block32_scale(blk_peak, OutputFormat::FP8);
+                        scale_inv[slot] = g_norm * scale.inverse;
+                        if constexpr (StoreScaleBytes) {
                             if ((lane & 3) == 0) {
+                                const int block = base_block + 16 * side;
                                 auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
                                     + int64_t(block / 4) * p.stride_out_sf_word;
                                 reinterpret_cast<uint8_t*>(word)[head & 3] = static_cast<uint8_t>(scale.exponent);
                             }
                         } else {
-                            uint32_t word = scale.exponent << (8 * (head & 3));
-                            word |= __shfl_xor_sync(full, word, 4, 16);
-                            word |= __shfl_xor_sync(full, word, 8, 16);
-                            if ((lane & 15) == 0)
-                                scales[int64_t(output_group) * p.stride_out_sf_group
-                                    + int64_t(block / 4) * p.stride_out_sf_word] = word;
+                            const uint32_t exp_byte = static_cast<uint32_t>(static_cast<uint8_t>(scale.exponent));
+                            if constexpr (side == 0) exp_s0_all |= exp_byte << (8 * group);
+                            else                     exp_s1_all |= exp_byte << (8 * group);
                         }
                     });
                 });
-            };
-            if (rotate) store_block_groups(std::true_type{});
-            else store_block_groups(std::false_type{});
+            } else {
+                int32_t warp_raw_peak = floor_bits;
+                auto normalize_blocks = [&](auto rotate_group) {
+                    cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                        constexpr int group = decltype(group_id)::value;
+                        constexpr int m = group / 2;
+                        const float inv = normalizers[group];
+                        cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                            constexpr int side = decltype(side_id)::value;
+                            constexpr int slot = group * 2 + side;
+                            constexpr int i = (group % 2) * 2 + side * 4;
+                            int32_t peak0 = floor_bits, peak1 = floor_bits;
+                            cute::for_each(cute::make_seq<4>{}, [&](auto column_id) {
+                                constexpr int n = decltype(column_id)::value;
+                                float2 pair{acc[m][n][i] * inv, acc[m][n][i + 1] * inv};
+                                if constexpr (decltype(rotate_group)::value && side == 1)
+                                    pair = splitkv::apply_rope(pair, cosine[n], sine[n]);
+                                acc[m][n][i] = pair.x;
+                                acc[m][n][i + 1] = pair.y;
+                                peak0 = max(peak0, magnitude(pair.x));
+                                peak1 = max(peak1, magnitude(pair.y));
+                            });
+                            const int32_t peak = max(peak0, peak1);
+                            local_peak[slot] = peak;
+                            warp_raw_peak = max(warp_raw_peak, peak);
+                        });
+                    });
+                };
+                if (hs64_warp_uniform(rotate)) normalize_blocks(std::true_type{});
+                else normalize_blocks(std::false_type{});
+
+                uint32_t warp_peak = __reduce_max_sync(full, static_cast<uint32_t>(warp_raw_peak));
+                if (__builtin_expect(hs64_warp_uniform(warp_peak) > kInfBits, false)) {
+                    cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                        constexpr int group = decltype(group_id)::value;
+                        constexpr int m = group / 2;
+                        cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                            constexpr int side = decltype(side_id)::value;
+                            constexpr int slot = group * 2 + side;
+                            constexpr int i = (group % 2) * 2 + side * 4;
+                            int32_t clean = floor_bits;
+                            #pragma unroll
+                            for (int n = 0; n < 4; ++n)
+                                clean = max(clean, max(sanitize_magnitude(acc[m][n][i]),
+                                                       sanitize_magnitude(acc[m][n][i + 1])));
+                            local_peak[slot] = clean;
+                        });
+                    });
+                }
+                cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                    constexpr int group = decltype(group_id)::value;
+                    const int output_group = wg * 4 + group;
+                    cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                        constexpr int side = decltype(side_id)::value;
+                        constexpr int slot = group * 2 + side;
+                        const int32_t blk_peak = reduce_peak4(local_peak[slot]);
+                        const auto scale = output::block32_scale(__int_as_float(blk_peak), OutputFormat::FP8);
+                        scale_inv[slot] = scale.inverse;
+                        if constexpr (StoreScaleBytes) {
+                            if ((lane & 3) == 0) {
+                                const int block = base_block + 16 * side;
+                                auto *word = scales + int64_t(output_group) * p.stride_out_sf_group
+                                    + int64_t(block / 4) * p.stride_out_sf_word;
+                                reinterpret_cast<uint8_t*>(word)[head & 3] = static_cast<uint8_t>(scale.exponent);
+                            }
+                        } else {
+                            const uint32_t exp_byte = static_cast<uint32_t>(static_cast<uint8_t>(scale.exponent));
+                            if constexpr (side == 0) exp_s0_all |= exp_byte << (8 * group);
+                            else                     exp_s1_all |= exp_byte << (8 * group);
+                        }
+                    });
+                });
+            }
+            if constexpr (!StoreScaleBytes) {
+                // Pack 4 head exponents per word across h_local=0..3 for group=t using 4 shuffles total,
+                // then issue all 16 packed scale words before the FP8 data stores to overlap traffic.
+                const int h_local = head & 3;
+                const int my_half = lane >> 4;
+                uint32_t w0 = ((exp_s0_all >> (8 * t)) & 0xffu) << (8 * h_local);
+                w0 |= __shfl_xor_sync(full, w0, 4, 16);
+                w0 |= __shfl_xor_sync(full, w0, 8, 16);
+                uint32_t w1 = ((exp_s1_all >> (8 * t)) & 0xffu) << (8 * h_local);
+                w1 |= __shfl_xor_sync(full, w1, 4, 16);
+                w1 |= __shfl_xor_sync(full, w1, 8, 16);
+                if (h_local < 2) {
+                    const int my_side = h_local;
+                    const uint32_t out_word = my_side ? w1 : w0;
+                    const int my_word = (pv_warp / 2) * 8 + (pv_warp & 1) * 2 + my_half + 4 * my_side;
+                    scales[int64_t(wg * 4 + t) * p.stride_out_sf_group
+                         + int64_t(my_word) * p.stride_out_sf_word] = out_word;
+                }
+            }
+            cute::for_each(cute::make_seq<4>{}, [&](auto group_id) {
+                constexpr int group = decltype(group_id)::value;
+                constexpr int m = group / 2;
+                const int output_group = wg * 4 + group;
+                cute::for_each(cute::make_seq<2>{}, [&](auto side_id) {
+                    constexpr int side = decltype(side_id)::value;
+                    constexpr int slot = group * 2 + side;
+                    constexpr int i = (group % 2) * 2 + side * 4;
+                    const float inv_s = scale_inv[slot];
+                    const int block = base_block + 16 * side;
+                    const uint32_t p0 = splitkv::fp8_pair_from_float(acc[m][0][i] * inv_s, acc[m][0][i + 1] * inv_s);
+                    const uint32_t p1 = splitkv::fp8_pair_from_float(acc[m][1][i] * inv_s, acc[m][1][i + 1] * inv_s);
+                    const uint32_t p2 = splitkv::fp8_pair_from_float(acc[m][2][i] * inv_s, acc[m][2][i + 1] * inv_s);
+                    const uint32_t p3 = splitkv::fp8_pair_from_float(acc[m][3][i] * inv_s, acc[m][3][i + 1] * inv_s);
+                    // 2x2 transpose across t = lane & 3 -> 4x fewer global stores (8x 64-bit uint2 instead of 32x 16-bit).
+                    const uint32_t s1 = (t & 1) ? (p0 | (p2 << 16)) : (p1 | (p3 << 16));
+                    const uint32_t r1 = __shfl_xor_sync(full, s1, 1, 4);
+                    const uint32_t w0 = (t & 1) ? ((r1 & 0xffffu) | (p1 << 16)) : (p0 | ((r1 & 0xffffu) << 16));
+                    const uint32_t w1 = (t & 1) ? ((r1 >> 16) | (p3 << 16)) : (p2 | ((r1 >> 16) << 16));
+                    const uint32_t s2 = (t & 2) ? w0 : w1;
+                    const uint32_t r2 = __shfl_xor_sync(full, s2, 2, 4);
+                    const uint2 out64 = (t & 2) ? make_uint2(r2, w1) : make_uint2(w0, r2);
+                    reinterpret_cast<uint2*>(out + output_group * kGroupElements + block * 32)[t] = out64;
+                });
+            });
         } else {
             auto* block_peaks = peaks;
             constexpr int kGroupElements = 8 * kHeadDim;
