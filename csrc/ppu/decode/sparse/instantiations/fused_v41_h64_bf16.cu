@@ -2901,7 +2901,7 @@ struct FusedHs64Fp8NarrowTraits : Base {
     static constexpr bool kHeadSplitFusedNorm = false;
 };
 
-template<typename Base>
+template<typename Base, int CaPolicy = 7>
 struct FusedHs64Fp8WideTraits : Base {
     static constexpr bool kHeadSplitPreloadCa = false;
     static constexpr bool kHeadSplitInterleaveSwa = true;
@@ -2911,7 +2911,7 @@ struct FusedHs64Fp8WideTraits : Base {
     static constexpr bool kHeadSplitWideDeeper = true;
     static constexpr int  kHeadSplitWideBucketGiB = 0;
     static constexpr bool kHeadSplitWideBucketAll = false;
-    static constexpr int  kHeadSplitCaPolicy = 7;
+    static constexpr int  kHeadSplitCaPolicy = CaPolicy;
     static constexpr bool kHeadSplitMicroTune = true;
     static constexpr bool kHeadSplitScopedInterQuery = true;
     static constexpr bool kHeadSplitFusedNorm = !Base::kPerTokenScale && !Base::kHeadSplitBf16Output;
@@ -2997,7 +2997,7 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
             if constexpr (Order == Hs64QueryOrder::WaveStrided8W) {
                 extern __shared__ char wksp_buf[];
                 constexpr int kCores = kFusedHs64PackedSmCount<T::kArch>;
-                constexpr int kWaves = 8;
+                const int kWaves = max(1, int(gridDim.z) / kCores);
                 constexpr bool kDeeperPipeline = T::kHeadSplitFp8CaLookahead && (!T::kHeadSplitWideCa || T::kHeadSplitWideDeeper) && !T::kHeadSplitDirectCaPipeline;
                 const int wave = blockIdx.z / kCores;
                 const int core = blockIdx.z % kCores;
@@ -3696,7 +3696,7 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
                                     constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{16} << 20;
                                     const uint64_t cache_bytes =
                                         uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
-                                    using WideOpt = FusedHs64Fp8WideTraits<TightWideLookahead>;
+                                    using WideOpt = FusedHs64Fp8WideTraits<TightWideLookahead, 7>;
                                     if (cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery &&
                                         params.b >= 8 * kCores) {
                                         launch_fused_hs64_wi<WideOpt,
@@ -3749,23 +3749,23 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
                 Packed, true, false, Bf16Output, false, false, false, false, true, true>>;
             if (has_aligned_hs64_query_inputs(params)) {
                 constexpr int kCores = kFusedHs64PackedSmCount<89>;
-                constexpr uint64_t kMidWideMinCacheBytes = uint64_t{28} << 30;
-                constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{16} << 20;
+                constexpr uint64_t kMidWideMinCacheBytes = uint64_t{2} << 30;
+                constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{9} << 20;
                 constexpr uint64_t kNarrowTwoWaveMaxCacheBytes = uint64_t{12} << 30;
                 const uint64_t cache_bytes =
                     uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
                 const bool tight_pitch =
                     uint64_t(params.extra_k_batch_stride) == uint64_t(params.extra_page_block_size) * 528;
                 if (tight_pitch && cache_bytes >= kMidWideMinCacheBytes &&
-                    cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery &&
-                    params.b >= 8 * kCores) {
+                    cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
                     using TightWideLookahead = FusedHs64FixedCenterTraits<FusedHs64HeadSplitWiTraits<
                         Packed, true, false, Bf16Output, false, false, false, true, true, true, true>>;
-                    using WideOpt = FusedHs64Fp8WideTraits<TightWideLookahead>;
+                    using WideOpt = FusedHs64Fp8WideTraits<TightWideLookahead, 3>;
+                    const int waves = std::max(1, std::min(8, params.b / (4 * kCores)));
                     launch_fused_hs64_wi<WideOpt,
                         &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                             WideOpt, Hs64QueryOrder::WaveStrided8W, true>, true>(
-                        params, 8 * kCores, p.stream);
+                        params, waves * kCores, p.stream);
                     return true;
                 }
                 using NarrowOpt = FusedHs64Fp8NarrowTraits<FusedHs64CaTailPublishTraits<StreamWithLengths>>;
