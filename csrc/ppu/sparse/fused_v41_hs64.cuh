@@ -109,7 +109,7 @@ struct FusedHs64Traits : Base {
     static constexpr bool kFusedHs64 = true;
     static constexpr bool kGenericPacked = false;
     static constexpr bool kFusedDirectQueries = false;
-    static constexpr bool kSm89Bf16Output = false;
+    static constexpr bool kForceBf16Output = false;
     static constexpr bool kFixedOutputFormat = false;
     static constexpr OutputFormat kOutputFormat = OutputFormat::FP8;
     static constexpr bool kSkipNextKPrefetch = SkipNextKPrefetch;
@@ -796,7 +796,7 @@ struct FusedHs64Traits : Base {
         const auto& fused = static_cast<const FusedParams&>(params);
         const OutputFormat selected_format = T::kFixedOutputFormat ? T::kOutputFormat : fused.output_format;
         const bool bf16_output = !kPerTokenScale && (Base::kArch == 89 && T::kFusedDirectQueries
-            ? T::kSm89Bf16Output : selected_format == OutputFormat::BF16);
+            ? T::kForceBf16Output : selected_format == OutputFormat::BF16);
         const OutputFormat output_format = Base::kArch == 80 ? selected_format : OutputFormat::FP8;
         const bool int8_output = output_format == OutputFormat::INT8;
         Tensor rowcol = make_tensor(rO.data(),

@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -896,7 +898,7 @@ __forceinline__ __device__ void store_h8_output(const P& p, int token, int tidx,
 
     const int64_t out_offset = int64_t(token) * kHeads * KT::kHeadDimV + scale_index * 32
         + lane * kChannelsPerLane;
-    if (P::kSm89Bf16Output || format == OutputFormat::BF16) {
+    if (P::kForceBf16Output || format == OutputFormat::BF16) {
         #pragma unroll
         for (int i = 0; i < kChannelsPerLane; ++i)
             output::store_bf16(p.out_fp8, out_offset + i, values[i]);
@@ -1022,7 +1024,7 @@ __forceinline__ __device__ void store_output(
         const int in_group = head & 7;
         const int64_t out_offset = int64_t(token) * p.real_heads * 512
             + group * (8 * 512) + chunk * (8 * 32) + in_group * 32;
-        if (P::kSm89Bf16Output || format == OutputFormat::BF16) {
+        if (P::kForceBf16Output || format == OutputFormat::BF16) {
             #pragma unroll
             for (int i = 0; i < 32; ++i)
                 output::store_bf16(p.out_fp8, out_offset + i, values[i]);
@@ -1070,10 +1072,10 @@ __forceinline__ __device__ void store_output(
 
 }
 
-template<bool EnableNorm, bool PerTokenScale, bool Sm89Bf16Output>
+template<bool EnableNorm, bool PerTokenScale, bool ForceBf16Output>
 struct FusedSplitKVParams : Flash_fwd_params {
-    static_assert(!Sm89Bf16Output || !PerTokenScale);
-    static constexpr bool kSm89Bf16Output = Sm89Bf16Output;
+    static_assert(!ForceBf16Output || !PerTokenScale);
+    static constexpr bool kForceBf16Output = ForceBf16Output;
     float rms_norm_eps;
     OutputFormat output_format = OutputFormat::FP8;
     const int32_t* token_positions;
@@ -1109,12 +1111,14 @@ struct FusedSplitKVParams : Flash_fwd_params {
     }
 };
 
+enum class DecodeRowClass { All, Complete, Remainder };
+
 template<typename KT, bool EnableNorm, bool ExtraFP4, bool Direct, bool TailSplit, bool FloatKV,
-         bool PerTokenScale, bool Sm89Bf16Output, bool IsV41>
+         bool PerTokenScale, bool ForceBf16Output, bool IsV41, DecodeRowClass RowClass = DecodeRowClass::All>
 __global__ void __launch_bounds__(KT::kNThreads, 1, 1)
 fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
-    __grid_constant__ const FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> params) {
-    if constexpr (((IsV41 && !Sm89Bf16Output) || ACOMPUTE_VERSION >= 10500) &&
+    __grid_constant__ const FusedSplitKVParams<EnableNorm, PerTokenScale, ForceBf16Output> params) {
+    if constexpr (((IsV41 && !ForceBf16Output) || ACOMPUTE_VERSION >= 10500) &&
                   (KT::kBlockM != 8 || ACOMPUTE_VERSION == 10000)) {
         constexpr int kBlockN = KT::kBlockN;
         constexpr int kMetadataBlockN = 64;
@@ -1125,7 +1129,7 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
         if constexpr (!IsV41) {
             if constexpr (Direct) {
                 static_assert(KT::kBlockM == 16 && !EnableNorm && !ExtraFP4 && !TailSplit
-                    && FloatKV && PerTokenScale && !Sm89Bf16Output);
+                    && FloatKV && PerTokenScale && !ForceBf16Output);
                 constexpr bool has_extra = KT::kHeadDim == 512;
                 constexpr int main_topk = has_extra ? 128 : 640;
                 constexpr int extra_topk = has_extra ? 512 : 0;
@@ -1319,10 +1323,25 @@ fused_norm_rope_attn_rope_cast_decode_splitkv_kernel(
                 ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
             const bool no_split = n_block_min == 0 && n_block_max == cute::ceil_div(total_k, kBlockN);
             const int ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
-            flash::compute_attn_fp8_sparse_splitkv<KT, IsV41, ExtraFP4, false, false, FloatKV>(
-                params, batch_id, bidh, m_block, n_split_idx,
-                n_block_min, n_block_max, no_split, seqlen_k,
-                ori_block_max, extra_seqlen_k);
+            if constexpr (RowClass != DecodeRowClass::All) {
+                static_assert(IsV41 && kBlockN == 64 && !Direct && !TailSplit);
+                // All threads in the CTA classify the same row and fragment.
+                const bool complete = no_split && seqlen_k == 128 && extra_seqlen_k == 512;
+                if constexpr (RowClass == DecodeRowClass::Complete) {
+                    if (!complete) continue;
+                } else {
+                    if (complete) continue;
+                }
+            }
+            if constexpr (RowClass == DecodeRowClass::Complete) {
+                flash::compute_attn_fp8_sparse_splitkv<KT, IsV41, ExtraFP4, false, false, FloatKV>(
+                    params, batch_id, bidh, m_block, n_split_idx, 0, 10, true, 128, 2, 512);
+            } else {
+                flash::compute_attn_fp8_sparse_splitkv<KT, IsV41, ExtraFP4, false, false, FloatKV>(
+                    params, batch_id, bidh, m_block, n_split_idx,
+                    n_block_min, n_block_max, no_split, seqlen_k,
+                    ori_block_max, extra_seqlen_k);
+            }
             __syncthreads();
         }
     }
@@ -1413,18 +1432,18 @@ fused_decode_h64_fixed_split(
 }
 
 template<typename KT, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Direct = false,
-         bool TailSplit = false, bool Sm89Bf16Output = false, bool IsV41 = true>
+         bool TailSplit = false, bool ForceBf16Output = false, bool IsV41 = true>
 auto fused_decode_splitkv_kernels() {
     static_assert(IsV41 || (!Direct && !TailSplit && !ExtraFP4));
     return std::array{
         &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
-            Sm89Bf16Output || !IsV41, PerTokenScale, Sm89Bf16Output, IsV41>,
+            ForceBf16Output || !IsV41, PerTokenScale, ForceBf16Output, IsV41>,
         &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, EnableNorm, ExtraFP4, Direct, TailSplit,
-            true, PerTokenScale, Sm89Bf16Output, IsV41>,
+            true, PerTokenScale, ForceBf16Output, IsV41>,
     };
 }
 
-template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool Sm89Bf16Output = false,
+template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale, bool ForceBf16Output = false,
          int HeadDim = 512, bool IsV41 = true>
 void launch_fused_decode_splitkv(
     const Params& params, const SplitKVParams& split) {
@@ -1443,7 +1462,7 @@ void launch_fused_decode_splitkv(
     const bool fixed_split = !IsV41 && Heads == 64 && !split.tile_scheduler_metadata && split.num_splits;
     if (has_extra) TORCH_CHECK(params.extra_page_block_size > 0);
     if constexpr (!IsV41) {
-        static_assert((Heads == 8 || Heads == 64) && !EnableNorm && PerTokenScale && !Sm89Bf16Output);
+        static_assert((Heads == 8 || Heads == 64) && !EnableNorm && PerTokenScale && !ForceBf16Output);
         TORCH_CHECK((split.tile_scheduler_metadata && split.num_splits) ||
                     (!split.tile_scheduler_metadata && !split.num_splits && !split.lse_accum && !split.o_accum) ||
                     (fixed_split && split.lse_accum && split.o_accum));
@@ -1456,7 +1475,7 @@ void launch_fused_decode_splitkv(
         }
     }
 
-    FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> p{};
+    FusedSplitKVParams<EnableNorm, PerTokenScale, ForceBf16Output> p{};
     p.b = params.s_q;
     p.q_orig = 1;
     p.seqlen_q = Heads;
@@ -1518,10 +1537,10 @@ void launch_fused_decode_splitkv(
         constexpr size_t smem_size = splitkv::scratch_offset<KT, ExtraFP4>() + splitkv::scratch_bytes<KT>();
         static_assert(smem_size <= 256 * 1024);
         auto kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
-            false, false, Sm89Bf16Output, IsV41>();
+            false, false, ForceBf16Output, IsV41>();
         size_t launch_smem_size = smem_size;
         int launch_threads = KT::kNThreads;
-        if constexpr (IsV41 && Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale && !Sm89Bf16Output) {
+        if constexpr (IsV41 && Heads == 8 && !EnableNorm && ExtraFP4 && !PerTokenScale && !ForceBf16Output) {
             if (params.arch == 80 && !split.tile_scheduler_metadata) {
                 using ThinKT = splitkv::Traits<Heads, kPagePow2, true>;
                 constexpr size_t thin_smem_size = splitkv::scratch_offset<ThinKT, ExtraFP4>()
@@ -1552,10 +1571,10 @@ void launch_fused_decode_splitkv(
             if (!split.tile_scheduler_metadata) {
                 if (split.num_splits)
                     kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
-                        true, true, Sm89Bf16Output>();
+                        true, true, ForceBf16Output>();
                 else
                     kernels = fused_decode_splitkv_kernels<KT, EnableNorm, ExtraFP4, PerTokenScale,
-                        true, false, Sm89Bf16Output>();
+                        true, false, ForceBf16Output>();
             }
         }
         auto kernel = kernels[params.v41_float_kv];
@@ -1670,22 +1689,43 @@ void launch_fused_decode_splitkv(
                 }
             }
         }
-        if (launch_smem_size >= 48 * 1024) {
-            static std::mutex attr_mutex;
-            static std::set<std::tuple<const void*, int, size_t>> attr_configured;
-            int device = 0;
-            C10_CUDA_CHECK(hggcGetDevice(&device));
-            const auto key = std::make_tuple(reinterpret_cast<const void*>(kernel), device, launch_smem_size);
-            std::lock_guard<std::mutex> lock(attr_mutex);
-            if (attr_configured.find(key) == attr_configured.end()) {
-                C10_CUDA_CHECK(hggcFuncSetAttribute(
-                    kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, launch_smem_size));
-                attr_configured.insert(key);
+        const auto launch_one = [&](auto selected_kernel) {
+            if (launch_smem_size >= 48 * 1024) {
+                static std::mutex attr_mutex;
+                static std::set<std::tuple<const void*, int, size_t>> attr_configured;
+                int device = 0;
+                C10_CUDA_CHECK(hggcGetDevice(&device));
+                const auto key = std::make_tuple(
+                    reinterpret_cast<const void*>(selected_kernel), device, launch_smem_size);
+                std::lock_guard<std::mutex> lock(attr_mutex);
+                if (attr_configured.find(key) == attr_configured.end()) {
+                    C10_CUDA_CHECK(hggcFuncSetAttribute(
+                        selected_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, launch_smem_size));
+                    attr_configured.insert(key);
+                }
+            }
+            selected_kernel<<<dim3(cute::ceil_div(Heads, KT::kBlockM), 1, split.num_sm_parts),
+                launch_threads, launch_smem_size, params.stream>>>(p);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        };
+        if constexpr (IsV41 && Heads == 64 && HeadDim == 512 && KT::kBlockM == 64 && KT::kBlockN == 64 &&
+                      !EnableNorm && ExtraFP4 && PerTokenScale && !ForceBf16Output) {
+            static const bool enabled = [] {
+                const char* value = std::getenv("DSV41_M890L_EXACT_B256_SPLIT");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (enabled && params.arch == 89 && params.extra_fp4 && params.v41_float_kv &&
+                split.tile_scheduler_metadata && split.num_sm_parts == 36 &&
+                p.b == 1024 && p.topk == 128 && p.extra_topk == 512 &&
+                at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 36) {
+                launch_one(&fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<
+                    KT, false, true, false, false, true, true, false, true, DecodeRowClass::Complete>);
+                launch_one(&fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<
+                    KT, false, true, false, false, true, true, false, true, DecodeRowClass::Remainder>);
+                return;
             }
         }
-        kernel<<<dim3(cute::ceil_div(Heads, KT::kBlockM), 1, split.num_sm_parts),
-            launch_threads, launch_smem_size, params.stream>>>(p);
-        CHECK_CUDA_KERNEL_LAUNCH();
+        launch_one(kernel);
     });
 
     if constexpr (!IsV41 || Heads == 8 || Heads == 64) {
