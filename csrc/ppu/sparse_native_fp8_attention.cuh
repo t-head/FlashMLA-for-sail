@@ -137,6 +137,37 @@ void run_native_fp8_attention_verify(const flashmla::sparse_native_fp8::Attentio
 void run_native_fp8_attention_window(const flashmla::sparse_native_fp8::AttentionParams &params);
 void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergeParams &params);
 
+// Timeline tracing for both the H96 WS kernel and the BM48 wide-scan STD kernel
+// (FLASHMLA_TRACE=1 or 2, default 0 = compiled out; 1 marks existing barriers,
+// 2 adds detail events). Every 2^shift-th CTA (by blockIdx) up to max_ctas writes
+// the low 32 bits of the PPU clock into a fixed slot per (warp, row, event): no
+// counters, no atomics, one 4-byte store per warp per event. Unsampled CTAs skip
+// the marks through a CTA-uniform test. A slot left at 0 was not hit.
+//   CTA region: Header u32 words, then Warps x Rows x Events u32 slots.
+//   Header: [0] blockIdx + 1, [1] query, [2] head (WS) / head group (STD),
+//           [3] length, [4] clock at entry (thread 0), [5] tiles, [6] warps.
+//   Row 0: startup, rows 1..MaxTiles: KV tile t = row - 1, row MaxTiles + 1: end.
+#ifndef FLASHMLA_TRACE
+#define FLASHMLA_TRACE 0
+#endif
+namespace flashmla::sparse_native_fp8::trace {
+inline constexpr int Header = 8, Warps = 16, MaxTiles = 32, Rows = MaxTiles + 2, Events = 8;
+inline constexpr int CtaSlots = Header + Warps * Rows * Events;
+struct Config {
+    unsigned *buf;
+    int shift;
+    int max_ctas;
+};
+} // namespace flashmla::sparse_native_fp8::trace
+// buf: device buffer of max_ctas * CtaSlots u32, zeroed by the caller; nullptr disables.
+// Each TU owns its own __constant__ cfg; flashmla_trace_configure updates both.
+void flashmla_trace_configure_std(void *buf, int shift, int max_ctas);
+void flashmla_trace_configure_ws(void *buf, int shift, int max_ctas);
+inline void flashmla_trace_configure(void *buf, int shift, int max_ctas) {
+    flashmla_trace_configure_std(buf, shift, max_ctas);
+    flashmla_trace_configure_ws(buf, shift, max_ctas);
+}
+
 // Host C++ includes launch contracts and policy. Device implementation and the
 // actlize version override belong to HGGC translation units only.
 #ifdef __HGGCCC__
@@ -551,11 +582,27 @@ __device__ __forceinline__ void wait_next_kv(int tile, int tiles) {
 template <int BlockM, int DenseThreads, int BlockN = 64, bool PairedV = false, bool WideScan = false>
 struct Fp8SparsePrefillTraits : ScoreRows {
     static constexpr int BN = BlockN;
-    static_assert(BlockM == 16 || BlockM == 64, "unsupported head tile");
+    // BM48 serves H96 as two full-head CTAs per query: 3 M16 QK warps x 2 N
+    // warps (192 QK threads of 256), PV across all 8 warps by output column.
+    static_assert(BlockM == 16 || BlockM == 48 || BlockM == 64, "unsupported head tile");
+    // __launch_bounds__ instantiates this with default PairedV/WideScan only
+    // for Threads, so the constraint is on the thread count and tile width.
+    static_assert(BlockM != 48 || (DenseThreads == 256 && (BlockN == 64 || BlockN == 128)),
+                  "BM48 supports the generic N64 schedule and the resident-Q wide scan");
     static constexpr bool Compact = BlockM == 16;
     static constexpr int Threads = Compact ? 256 : DenseThreads;
     static constexpr int QKWarpN = Compact ? 4 : (DenseThreads == 256 ? 2 : 4);
-    static constexpr int QKThreads = (BlockM / 16) * QKWarpN * 32;
+    // QK warp grid: QKWarpM warps along heads, each holding kQkMReps M16 fragments.
+    static constexpr int QKWarpM = BlockM / 16;
+    static constexpr int kQkMReps = 1;
+    // Row owners keep their own partial in a register (resident BM64 only).
+    static constexpr bool kOwnerStats = false;
+    static constexpr int QKThreads = QKWarpM * QKWarpN * 32;
+    // Row of score group s for a thread whose first row is row0: s&1 selects
+    // the +8 half of an M16 atom, s>>1 the M fragment (stride = M warp tile).
+    CUTE_HOST_DEVICE static constexpr int group_row(int row0, int s) {
+        return row0 + (s & 1) * 8 + (s >> 1) * (QKWarpM * 16);
+    }
     static constexpr int MaxTopk = BlockN == 128 && !WideScan ? 128 : 2176;
     using MmaQK = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
         Layout<Shape<Int<BlockM / 16>, Int<QKWarpN>, _1>>,
@@ -567,23 +614,37 @@ struct Fp8SparsePrefillTraits : ScoreRows {
             Int<Threads / 2>>, _32>>;
     using LayoutP = decltype(tile_to_shape(AtomS8{}, Shape<Int<BlockM>, Int<BN>>{}));
 
+    // The PV accumulator is (8 values, M repeats, N repeats): e >> 3 == m + Mreps * n.
     CUTE_HOST_DEVICE static constexpr int output_row(int e) {
-        return (Compact ? 0 : ((e >> 3) & 3) * 16) + ((e >> 1) & 1) * 8;
+        return (Compact ? 0 : ((e >> 3) % (BlockM / 16)) * 16) + ((e >> 1) & 1) * 8;
     }
 };
 
-// Isolated N128 QK geometry: two M warps, four N warps, with two
-// M fragments and two N fragments per warp. PV and shared layouts are inherited.
-struct ResidentQKReuseTraits : Fp8SparsePrefillTraits<64, 256, 128, true, true> {
+// Isolated N128 QK geometry. PV and shared layouts are inherited.
+// BM64: two M warps x four N warps, two M and two N fragments per warp; each
+//       K fragment load feeds two MMAs. Row owners keep partials in registers.
+// BM48: one M warp x four N warps (128 QK threads of 256), three M and two N
+//       fragments per warp; each K fragment load feeds three MMAs. Every QK
+//       warp publishes its row partials to shared memory.
+template <int BM>
+struct ResidentQKReuseTraits : Fp8SparsePrefillTraits<BM, 256, 128, true, true> {
+    static_assert(BM == 64 || BM == 48, "resident-Q wide scan head tiles");
     static constexpr int QKWarpN = 4;
-    static constexpr int QKThreads = 256;
+    static constexpr int QKWarpM = BM == 64 ? 2 : 1;
+    static constexpr int kQkMReps = (BM / 16) / QKWarpM;
+    static constexpr bool kOwnerStats = BM == 64;
+    static constexpr int QKThreads = QKWarpM * QKWarpN * 32;
     using MmaQK = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
-        Layout<Shape<_2, _4, _1>>, Tile<_32, _64, _32>>;
+        Layout<Shape<Int<QKWarpM>, _4, _1>>, Tile<Int<QKWarpM * 16>, _64, _32>>;
+    CUTE_HOST_DEVICE static constexpr int group_row(int row0, int s) {
+        return row0 + (s & 1) * 8 + (s >> 1) * (QKWarpM * 16);
+    }
     CUTE_HOST_DEVICE static constexpr int row_from_partial_slot(int slot) {
         return ((slot >> 2) & 7) + (slot & 1) * 8 + ((slot >> 5) & 1) * 16 + ((slot >> 1) & 1) * 32;
     }
+    // The score accumulator is (8 values, kQkMReps, N repeats): e >> 3 == m + kQkMReps * n.
     CUTE_HOST_DEVICE static constexpr int score_row_group(int e) {
-        return ((e >> 1) & 1) + ((e >> 3) & 1) * 2;
+        return ((e >> 1) & 1) + ((e >> 3) % kQkMReps) * 2;
     }
 };
 
@@ -668,6 +729,80 @@ __device__ __forceinline__ float quantize_probability_four_rows(const Scores &sc
     return sum;
 }
 
+// Resident-Q geometries without the four-row owner model (BM48: six rows per
+// thread). Every QK warp reduces each row across its four lanes and publishes
+// the partial; the tid < BM update then combines all QKWarpN partials.
+template <class Traits, int BM, int ScoreValues, class Scores>
+__device__ __forceinline__ void reduce_score_max_rows(
+    const Scores &scores, float *maxima, int lane, int wn, int row0) {
+    constexpr int Rows = 2 * Traits::kQkMReps;
+    float mx[Rows];
+    CUTE_UNROLL
+    for (int s = 0; s < Rows; ++s)
+        mx[s] = NEG_INF;
+    CUTE_UNROLL
+    for (int e = 0; e < ScoreValues; ++e)
+        mx[Traits::score_row_group(e)] = fmaxf(mx[Traits::score_row_group(e)], scores(e));
+    CUTE_UNROLL
+    for (int s = 0; s < Rows; ++s) {
+        mx[s] = fmaxf(mx[s], __shfl_xor_sync(0xffffffff, mx[s], 1));
+        mx[s] = fmaxf(mx[s], __shfl_xor_sync(0xffffffff, mx[s], 2));
+    }
+    if ((lane & 3) == 0) {
+        CUTE_UNROLL
+        for (int s = 0; s < Rows; ++s)
+            maxima[wn * BM + Traits::group_row(row0, s)] = mx[s];
+    }
+}
+
+template <class Traits, int BM, int ScoreValues, class Scores, class QKSlice, class PMatrix>
+__device__ __forceinline__ void quantize_probability_rows(const Scores &scores,
+    const QKSlice &tqk, PMatrix &probability, float *sums, const float *running_max,
+    int lane, int wn, int row0, float qk_scale_log2) {
+    constexpr int Rows = 2 * Traits::kQkMReps;
+    float mx[Rows], sm[Rows];
+    uint16_t low_pair[Rows];
+    CUTE_UNROLL
+    for (int s = 0; s < Rows; ++s) {
+        mx[s] = running_max[Traits::group_row(row0, s)];
+        sm[s] = 0.f;
+    }
+    const auto coordinates = tqk.partition_C(
+        make_identity_tensor(Shape<Int<BM>, Int<Traits::BN>>{}));
+    const auto origin = coordinates(0);
+    const int first_col = StdPairedVLoad::column(int(get<1>(origin)));
+    const int base = int(probability.layout()(row0, first_col));
+    CUTE_UNROLL
+    for (int e = 0; e < ScoreValues; e += 2) {
+        const int s = Traits::score_row_group(e);
+        const float bias = LOG2_P_SCALE - mx[s];
+        const float v0 = exp2f(fmaf(scores(e), qk_scale_log2, bias));
+        const float v1 = exp2f(fmaf(scores(e + 1), qk_scale_log2, bias));
+        sm[s] += v0 + v1;
+        const auto packed = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v0, v1));
+        if ((e & 4) == 0) {
+            low_pair[s] = packed;
+        } else {
+            // +8 rows is the next 512 B cube; an M fragment is QKWarpM*16 rows;
+            // the n-th key fragment starts in the next 64-column swizzle slab.
+            const int n = (e >> 3) / Traits::kQkMReps;
+            const int offset = base + (s & 1) * 512 + (s >> 1) * (Traits::QKWarpM * 1024) + n * BM * 64;
+            *reinterpret_cast<uint32_t *>(&probability(0, 0) + offset) =
+                uint32_t(low_pair[s]) | (uint32_t(packed) << 16);
+        }
+    }
+    CUTE_UNROLL
+    for (int s = 0; s < Rows; ++s) {
+        sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 1);
+        sm[s] += __shfl_xor_sync(0xffffffff, sm[s], 2);
+    }
+    if ((lane & 3) == 0) {
+        CUTE_UNROLL
+        for (int s = 0; s < Rows; ++s)
+            sums[wn * BM + Traits::group_row(row0, s)] = sm[s];
+    }
+}
+
 // An ordinary integral tile width selects immediate V unpack. The N128 tag
 // keeps the same logical tile shape and selects the deferred register schedule.
 enum class WideScanTile : int { DeferredVUnpack = 128, DeferredVUnpackResidentQ };
@@ -686,6 +821,57 @@ struct KeyTilePolicy<Tile> {
     static constexpr bool ResidentQ = Tile == WideScanTile::DeferredVUnpackResidentQ;
 };
 
+// Causal prefill gives later queries longer lists. The WS kernel issues them
+// first so the longest CTAs stay out of the final partial wave; the BM48 STD
+// instance adopts the same mapping. Only the launch order changes.
+#ifndef FLASHMLA_REVERSE_QUERIES
+#define FLASHMLA_REVERSE_QUERIES 1
+#endif
+
+// ---- timeline tracing (see flashmla::sparse_native_fp8::trace) ----
+namespace trace_detail {
+inline constexpr int EndRow = flashmla::sparse_native_fp8::trace::MaxTiles + 1;
+#if FLASHMLA_TRACE
+static __constant__ flashmla::sparse_native_fp8::trace::Config cfg;
+#endif
+// Base of this CTA's trace region, or nullptr when the CTA is not sampled.
+__device__ __forceinline__ unsigned *cta_base() {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    const T::Config c = cfg;
+    const unsigned b = blockIdx.x;
+    if (!c.buf || (b & ((1u << c.shift) - 1u)) || (b >> c.shift) >= unsigned(c.max_ctas))
+        return nullptr;
+    return c.buf + size_t(b >> c.shift) * T::CtaSlots;
+#else
+    return nullptr;
+#endif
+}
+// Row of KV tile t (row 0 is startup); long lists share the last tile row.
+__device__ __forceinline__ int tile_row(int t) {
+#if FLASHMLA_TRACE
+    return min(t + 1, flashmla::sparse_native_fp8::trace::MaxTiles);
+#else
+    return t + 1;
+#endif
+}
+// Record one event for the calling warp. Level 1 marks sit at existing barriers
+// or wait points; level 2 marks split straight-line code and perturb more.
+template <int Ev, int Level = 1>
+__device__ __forceinline__ void mark(unsigned *tr, int row) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    static_assert(Ev < T::Events);
+    if constexpr (Level <= FLASHMLA_TRACE) {
+        // All lanes store the same value to the same address (one transaction).
+        if (tr)
+            tr[T::Header + (UNIF(int(threadIdx.x >> 5)) * T::Rows + row) * T::Events + Ev] =
+                __ppu_read_clock();
+    }
+#endif
+}
+} // namespace trace_detail
+
 template <int BM, int DQK, bool TRUSTED_FULL_TOPK,
     int DenseThreads = 512,
     int Prefix = 0, bool GuardRequests = false, int LogicalHeads = BM, auto KeyTile = 64, bool Dual = false, int GatherLanes = 8, bool SharedRequests = false, bool GuardGatherReuse = false, bool QBF16 = false>
@@ -701,9 +887,11 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     constexpr int BlockN = KeyTilePolicy<KeyTile>::Width;
     constexpr bool DeferredVUnpack = KeyTilePolicy<KeyTile>::DeferredV;
     constexpr bool ResidentQ = KeyTilePolicy<KeyTile>::ResidentQ;
-    constexpr bool WideScan = BM == 64 && DQK == 576 && DenseThreads == 256 &&
-        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual && !QBF16 &&
-        !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
+    // Four gather lanes favor LLC-resident pools; eight lanes issue wider
+    // transactions for pools that stream from HBM (BM48 only; BM64 keeps 4).
+    constexpr bool WideScan = (BM == 64 || BM == 48) && DQK == 576 && DenseThreads == 256 &&
+        BlockN == 128 && Prefix == 0 && (GatherLanes == 4 || (BM == 48 && GatherLanes == 8)) &&
+        !Dual && !QBF16 && !GuardRequests && LogicalHeads == BM && !SharedRequests && !GuardGatherReuse;
     static_assert(!DeferredVUnpack || WideScan);
     constexpr bool PrivateDenominator = WideScan && !DeferredVUnpack;
     constexpr bool UsePairedV = (BM == 64 && DQK == 576 && DenseThreads == 256 &&
@@ -713,7 +901,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         BlockN == 64 && Prefix == 8 && GatherLanes == 0 && !Dual && !QBF16 &&
         !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
     constexpr bool PairedPV = UsePairedV || UseAdaptivePairedV;
-    using Traits = std::conditional_t<ResidentQ, ResidentQKReuseTraits,
+    using Traits = std::conditional_t<ResidentQ, ResidentQKReuseTraits<BM>,
         Fp8SparsePrefillTraits<BM, DenseThreads, BlockN, PairedPV, WideScan>>;
     constexpr int BN = BlockN;
     constexpr bool SingleTile = BlockN == 128 && !WideScan;
@@ -727,7 +915,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     static_assert(DQK == 512 || DQK == 576, "supported q8 sparse head dims are 512 and 576");
     static constexpr int NK_QK = DQK / 32;
     static constexpr int NFrag = (BN / 16) / Traits::QKWarpN;
-    static constexpr int ScoreValues = (ResidentQ ? 16 : 8) * NFrag;
+    static constexpr int ScoreValues = 8 * Traits::kQkMReps * NFrag;
     static constexpr int QTILE = BM * DQK, KTILE = BN * DQK;
     using LayoutQ8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BM>, Int<DQK>>{}));
     using LayoutK8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BN>, Int<DQK>>{}));
@@ -745,8 +933,17 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32;
     // Keep head groups adjacent to reuse KV, without the grid.y size limit.
     const int head_groups = COMPACT ? 1 : h_q / BM;
-    const int q_token = blockIdx.x / head_groups;
+    const int ordered_query = blockIdx.x / head_groups;
+    const int q_token = (BM == 48 && FLASHMLA_REVERSE_QUERIES)
+        ? int(gridDim.x) / head_groups - 1 - ordered_query : ordered_query;
     const int head_group = blockIdx.x % head_groups;
+    // This CTA's trace region (nullptr unless sampled, compiled out at TRACE=0).
+#if FLASHMLA_TRACE
+    unsigned *const tr = WideScan ? trace_detail::cta_base() : nullptr;
+    trace_detail::mark<0>(tr, 0); // warp entered the kernel
+#else
+    unsigned *const tr = nullptr;
+#endif
 
     if constexpr (GuardRequests) {
         if (bool(request_errors[q_token / request_queries]) == SharedRequests)
@@ -792,8 +989,19 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     // Match the BF16 kernel's dynamic work bound. Keep one all-invalid tile for
     // length zero so output/auxiliary behavior remains identical to the old path.
     const int active_tiles = SingleTile ? 1 : (topk_length > 0 ? (topk_length + BN - 1) / BN : 1);
-    const int wm = ResidentQ ? wp % 2 : wp % (BM / 16);
-    const int wn = ResidentQ ? wp / 2 : (wp / (BM / 16)) % Traits::QKWarpN, mi = lane / 4;
+#if FLASHMLA_TRACE
+    if (tid == 0 && tr) {
+        tr[0] = blockIdx.x + 1;
+        tr[1] = unsigned(q_token);
+        tr[2] = unsigned(head_group);
+        tr[3] = unsigned(topk_length);
+        tr[4] = __ppu_read_clock();
+        tr[5] = unsigned(active_tiles);
+        tr[6] = unsigned(NTHR / 32);
+    }
+#endif
+    const int wm = wp % Traits::QKWarpM;
+    const int wn = (wp / Traits::QKWarpM) % Traits::QKWarpN, mi = lane / 4;
     const int r0 = wm * 16 + mi, r1 = r0 + 8;
 
     Tensor sQt = make_tensor(make_smem_ptr(pQ), LayoutQ8{});
@@ -902,6 +1110,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         }
     }
     __syncthreads();
+    trace_detail::mark<1>(tr, 0); // Q and indices staged
 
     bool wide_gather = false;
     if constexpr (GatherLanes == 0) {
@@ -1024,19 +1233,26 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 qk_sbo_a);
     }
     constexpr int ResidentQDepth = 2;
-    if constexpr (ResidentQ) {
+    // Only QK warps consume the resident Q prefix; with 128 QK threads the
+    // PV-only warps skip the shared reads instead of holding dead registers.
+    if (ResidentQ && (QK_THREADS == NTHR || tid < QK_THREADS)) {
         CUTE_UNROLL
         for (int k = 0; k < ResidentQDepth; ++k) {
             const int qaddr = qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2;
-            PPU_LDM(reinterpret_cast<uint32_t *>(&rQ(0, 0, k)), qaddr, 1, 32);
-            PPU_LDM(reinterpret_cast<uint32_t *>(&rQ(0, 1, k)), qaddr + 128, 1, 32);
+            CUTE_UNROLL
+            for (int m = 0; m < Traits::kQkMReps; ++m)
+                PPU_LDM(reinterpret_cast<uint32_t *>(&rQ(0, m, k)),
+                    qaddr + m * (Traits::QKWarpM * 64), 1, 32);
         }
     }
+    trace_detail::mark<2>(tr, 0); // resident Q fragments loaded
     flashmla_fp8_std::prime_kv_pipeline(issue_K);
+    trace_detail::mark<3>(tr, 0); // KV tile 0 landed
 
     float register_running_sum = 0.f;
     float private_sum[2] = {0.f, 0.f};
     for (int t = 0; t < active_tiles; ++t) {
+        trace_detail::mark<0>(tr, trace_detail::tile_row(t)); // KV(t) ready, tile begins
         float tile_partial[2] = {0.f, 0.f};
         float owner_tile_max = 0.f;
         if constexpr (!WideScan)
@@ -1067,8 +1283,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     Shape<Int<BM>, _96>{}, GenRowMajor{}));
                 Tensor rKWindow = tqk.partition_fragment_B(make_tensor(make_smem_ptr(pK),
                     Shape<Int<BN>, _96>{}, GenRowMajor{}));
-                static_assert(size(rQWindow) * sizeof(E4M3) == (ResidentQ ? 96 : 48));
-                static_assert(size(rKWindow) * sizeof(E4M3) == (ResidentQ ? 96 : 192));
+                static_assert(size(rQWindow) * sizeof(E4M3) == 16 * Traits::kQkMReps * 3);
+                static_assert(size(rKWindow) * sizeof(E4M3) == 16 * NFrag * 3);
                 if constexpr (ResidentQ) {
                     // Reuse each K matrix load across two distinct head fragments.
                     auto load = [&](auto step) {
@@ -1082,21 +1298,18 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                         auto load_query = [&](auto fragment) {
                             constexpr int m = decltype(fragment)::value;
                             auto *qdst = reinterpret_cast<uint32_t *>(&rQWindow(0, m, slot));
-                            const int qaddr = QADDR(k) + m * 128;
+                            const int qaddr = QADDR(k) + m * (Traits::QKWarpM * 64);
                             PPU_LDM(qdst, qaddr, 1, 32);
                         };
-                        if constexpr (k == 7) {
+                        if constexpr (k == 7 && NFrag == 2 && Traits::kQkMReps == 2) {
                             load_key(Int<0>{});
                             load_query(Int<0>{});
                             load_query(Int<1>{});
                             load_key(Int<1>{});
                         } else {
-                            load_key(Int<0>{});
-                            load_key(Int<1>{});
-                            if constexpr (k >= ResidentQDepth) {
-                                load_query(Int<0>{});
-                                load_query(Int<1>{});
-                            }
+                            cute::for_each(make_int_sequence<NFrag>{}, load_key);
+                            if constexpr (k >= ResidentQDepth)
+                                cute::for_each(make_int_sequence<Traits::kQkMReps>{}, load_query);
                         }
                     };
                     load(Int<0>{});
@@ -1184,7 +1397,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             if (!all_columns_valid) {
                 CUTE_UNROLL
                 for (int e = 0; e < ScoreValues; ++e) {
-                    const int col = wn * 16 + (e / (ResidentQ ? 16 : 8)) * Traits::QKWarpN * 16 + (lane % 4) * 2 +
+                    const int col = wn * 16 + ((e >> 3) / Traits::kQkMReps) * Traits::QKWarpN * 16 + (lane % 4) * 2 +
                                     ((e >> 2) & 1) * 8 + (e & 1);
                     const bool valid = TRUSTED_FULL_TOPK
                                            ? t * BN + col < topk_length
@@ -1196,17 +1409,21 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             if (tid == 0)
                 *sFlag = 0;
 
-            if constexpr (ResidentQ) {
+            if constexpr (ResidentQ && Traits::kOwnerStats) {
                 owner_tile_max = flashmla_fp8_std::reduce_score_max_four_rows<Traits, BM, ScoreValues>(
                     acc_s, sPmax, lane, wn, r0);
+            } else if constexpr (ResidentQ) {
+                flashmla_fp8_std::reduce_score_max_rows<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0);
             } else {
                 flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
             }
         } // All participating QK warps reconverge before the block barrier.
+        trace_detail::mark<1>(tr, trace_detail::tile_row(t)); // QK + row max done (idle warps: arrival)
         __syncthreads();
+        trace_detail::mark<2>(tr, trace_detail::tile_row(t)); // max barrier passed
         if constexpr (!SingleTile) {
             if (tid < BM) {
-                if constexpr (ResidentQ) {
+                if constexpr (ResidentQ && Traits::kOwnerStats) {
                     const int row = Traits::row_from_partial_slot(tid);
                     const float first = fmaxf(owner_tile_max, sPmax[BM + tid]);
                     const float last = fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]);
@@ -1222,14 +1439,19 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 }
             }
             __syncthreads();
+            trace_detail::mark<3>(tr, trace_detail::tile_row(t)); // running max published
         }
         // The max synchronization has already published this tile's rescale flag.
         // Fetch it before probability work so the later branch has no TSM load.
         const bool resident_rescale = ResidentQ && *static_cast<const volatile int *>(sFlag);
         float owner_tile_sum = 0.f;
-        if constexpr (ResidentQ) {
+        if constexpr (ResidentQ && Traits::kOwnerStats) {
             owner_tile_sum = flashmla_fp8_std::quantize_probability_four_rows<Traits, BM, ScoreValues>(
                 acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0, qk_scale_log2);
+        } else if constexpr (ResidentQ) {
+            if (QK_THREADS == NTHR || tid < QK_THREADS)
+                flashmla_fp8_std::quantize_probability_rows<Traits, BM, ScoreValues>(
+                    acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0, qk_scale_log2);
         } else if (tid < QK_THREADS) {
             float mx0, mx1;
             if constexpr (SingleTile) {
@@ -1259,6 +1481,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             }
         }
 
+        trace_detail::mark<4, 2>(tr, trace_detail::tile_row(t)); // P quantized and written
         if constexpr (PrivateDenominator) {
             if (*sFlag) {
                 private_sum[0] *= sScale[r0];
@@ -1313,15 +1536,23 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             // then releases the shared KV slot for all next-tile gather writers.
             __ppu_sched_bound();
             __ppu_wait_tsmcnt(0);
+            trace_detail::mark<5>(tr, trace_detail::tile_row(t)); // V in registers, KV release barrier
             __syncthreads();
             flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
+            trace_detail::mark<6>(tr, trace_detail::tile_row(t)); // KV(t+1) gather issued
             if constexpr (ResidentQ) {
                 // The KV release barrier published this tile's probability sums.
                 if (tid < BM) {
-                    const int row = Traits::row_from_partial_slot(tid);
-                    const float tile_sum = (owner_tile_sum + sPsum[2 * BM + tid]) +
-                                           (sPsum[BM + tid] + sPsum[3 * BM + tid]);
-                    register_running_sum = register_running_sum * sScale[row] + tile_sum;
+                    if constexpr (Traits::kOwnerStats) {
+                        const int row = Traits::row_from_partial_slot(tid);
+                        const float tile_sum = (owner_tile_sum + sPsum[2 * BM + tid]) +
+                                               (sPsum[BM + tid] + sPsum[3 * BM + tid]);
+                        register_running_sum = register_running_sum * sScale[row] + tile_sum;
+                    } else {
+                        const float tile_sum = (sPsum[tid] + sPsum[2 * BM + tid]) +
+                                               (sPsum[BM + tid] + sPsum[3 * BM + tid]);
+                        register_running_sum = register_running_sum * sScale[tid] + tile_sum;
+                    }
                 }
             }
             CUTE_UNROLL
@@ -1349,8 +1580,10 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 tpv, rP, mpv, acc_o, pK + (t & 1) * KTILE, ptsm0, voff);
         }
 
+        trace_detail::mark<7>(tr, trace_detail::tile_row(t)); // PV(t) issued, waiting for KV(t+1)
         flashmla_fp8_std::wait_next_kv(t, active_tiles);
     }
+    trace_detail::mark<0>(tr, trace_detail::EndRow); // tile loop done
     if constexpr (PrivateDenominator) {
         // Each QK lane owns the same key subset of two rows across all tiles.
         // The final 4-lane/2-warp reduction publishes each denominator once.
@@ -1373,7 +1606,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         // once for the output warps. Optional auxiliary output still reads the sum.
         if (tid < BM) {
             int row = tid;
-            if constexpr (ResidentQ) row = Traits::row_from_partial_slot(tid);
+            if constexpr (ResidentQ && Traits::kOwnerStats) row = Traits::row_from_partial_slot(tid);
             sRunSum[row] = register_running_sum;
             float sum = register_running_sum;
             if (gAttnSink && row < LogicalHeads) {
@@ -1383,6 +1616,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             sScale[row] = (sum > 0.f && sum == sum) ? (out_scale / sum) : 0.f;
         }
         __syncthreads();
+        trace_detail::mark<1>(tr, trace_detail::EndRow); // final scales published
 #pragma unroll
         for (int j = 0; j < BM / 8; ++j)
             rs[j] = sScale[j * 8 + mi];
@@ -1424,7 +1658,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     if constexpr (PairedPV)
         StdPairedVLoad::restore_output(acc_o);
     if constexpr (PairedPV) {
-        static_assert(BM == 64 && NTHR == 256 && DV == 512);
+        static_assert((BM == 64 || BM == 48) && NTHR == 256 && DV == 512);
         if ((reinterpret_cast<uintptr_t>(gO) & 7u) == 0) {
             // Each lane writes four contiguous BF16 values in its 32-column warp.
             auto *lane_output = gO + mi * DV + wp * 32 + (lane & 3) * 4;
@@ -1439,11 +1673,15 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     const uint2 packed = make_uint2(
                         uint32_t(a.raw()) | (uint32_t(b.raw()) << 16),
                         uint32_t(c.raw()) | (uint32_t(d.raw()) << 16));
-                    const int column_offset = ((e >> 5) & 1) * 16 + (e >> 6) * NTHR;
+                    // N index of this fragment: the permuted 256-wide N tile holds
+                    // two 16-column stripes per warp, then the tile repeats at +NTHR.
+                    const int n = (e >> 3) / (BM / 16);
+                    const int column_offset = (n & 1) * 16 + (n >> 1) * NTHR;
                     auto *dst = lane_output + Traits::output_row(e) * DV + column_offset;
                     *reinterpret_cast<uint2 *>(dst) = packed;
                 }
             }
+            trace_detail::mark<2>(tr, trace_detail::EndRow); // output stores issued
             return;
         }
     }
@@ -1475,18 +1713,30 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
 // One-stage N128 scan. The resident-Q schedule reuses the same Q/K and PV
 // tiles across KV pool sizes and grid widths. Keep the legacy schedule when
 // the device does not report cache properties.
-template <bool Trusted>
+// Dynamic shared bytes of the N128 wide scan: Q tile, one KV stage, P tile,
+// index cache, softmax statistics and flags.
+template <int BM>
+constexpr int wide_scan_shared_bytes() {
+    return BM * 576 + 128 * 576 + BM * 128 + 2176 * 4 + 11 * BM * 4 + 256;
+}
+static_assert(wide_scan_shared_bytes<64>() == 130560);
+static_assert(wide_scan_shared_bytes<48>() == 118592);
+
+template <bool Trusted, int BM = 64, int GatherLanes = 4>
 void launch_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params) {
-    constexpr int Shared = 64 * 576 + 128 * 576 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
-    static_assert(Shared == 130560);
-    const int64_t grid = int64_t(params.queries) * (params.heads / 64);
-    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
-                                                 WideScanTile::DeferredVUnpackResidentQ, false, 4>;
-    if (params.cache_bytes <= 0) {
-        kernel = grid <= 64LL * params.compute_units
-            ? flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
-                                             WideScanTile::DeferredVUnpack, false, 4>
-            : flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64, 128, false, 4>;
+    static_assert(BM == 64 || BM == 48);
+    static_assert(GatherLanes == 4 || (BM == 48 && GatherLanes == 8));
+    constexpr int Shared = wide_scan_shared_bytes<BM>();
+    const int64_t grid = int64_t(params.queries) * (params.heads / BM);
+    auto kernel = flash_fwd_sparse_fp8_std_kernel<BM, 576, Trusted, 256, 0, false, BM,
+                                                 WideScanTile::DeferredVUnpackResidentQ, false, GatherLanes>;
+    if constexpr (BM == 64) {
+        if (params.cache_bytes <= 0) {
+            kernel = grid <= 64LL * params.compute_units
+                ? flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
+                                                 WideScanTile::DeferredVUnpack, false, 4>
+                : flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64, 128, false, 4>;
+        }
     }
     hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
     kernel<<<dim3(grid), 256, Shared, params.stream>>>(
@@ -1496,18 +1746,30 @@ void launch_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params
         params.lengths, nullptr, params.lse_queries, nullptr, nullptr, nullptr, 0, 0, 1, 0);
 }
 
+// Dynamic shared bytes of the generic N64 schedule: Q tile, two KV stages,
+// P tile, index cache, softmax statistics (11 floats per row) and flags.
+template <int BM, int D>
+constexpr int std_shared_bytes() {
+    return BM * D + 2 * 64 * D + BM * 64 + 2176 * 4 + 11 * BM * 4 + 256;
+}
+static_assert(std_shared_bytes<64, 576>() == 3 * 64 * 576 + 64 * 64 + 2176 * 4 + 11 * 64 * 4 + 256);
+static_assert(std_shared_bytes<48, 576>() == 115520);
+
 template <int D, int Threads, bool Trusted, int Prefix = 0, int GatherLanes = 8,
-          bool GuardGatherReuse = false, bool QBF16 = false>
+          bool GuardGatherReuse = false, bool QBF16 = false, int BM = 64>
 void launch(const flashmla::sparse_native_fp8::AttentionParams &params) {
-    constexpr int Shared = 3 * 64 * D + 64 * 64 + 2176 * 4 + 11 * 64 * 4 + 256;
-    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, D, Trusted, Threads, Prefix, false, 64, 64,
+    static_assert(BM == 64 || (BM == 48 && (GatherLanes == 4 || GatherLanes == 8) &&
+                               !GuardGatherReuse && !QBF16 && Threads == 256),
+                  "BM48 uses fixed gather lanes on the generic N64 schedule");
+    constexpr int Shared = std_shared_bytes<BM, D>();
+    auto kernel = flash_fwd_sparse_fp8_std_kernel<BM, D, Trusted, Threads, Prefix, false, BM, 64,
                                                   false, GatherLanes, false, GuardGatherReuse, QBF16>;
     hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
     const int gather_cache_rows = GatherLanes == 0
         ? int(int64_t(params.cache_bytes) *
               flashmla::sparse_native_fp8::GatherLocalityCacheFootprints / D)
         : 0;
-    kernel<<<dim3(int64_t(params.queries) * (params.heads / 64)), Threads, Shared, params.stream>>>(
+    kernel<<<dim3(int64_t(params.queries) * (params.heads / BM)), Threads, Shared, params.stream>>>(
         params.q, static_cast<const E4M3 *>(params.kv), params.idx,
         static_cast<cutlass::bfloat16_t *>(params.out), params.scale, (params.width / 64),
         params.kvrows, params.os, params.heads, params.maxima, params.lse, params.sink,
@@ -1550,6 +1812,76 @@ void dispatch(const flashmla::sparse_native_fp8::AttentionParams &params) {
 namespace flashmla::sparse_native_fp8::ws {
 
 using namespace cute;
+// TEMP debug: 1 skip QK MMA, 2 skip PV MMA, 4 skip KV gather, 8 skip softmax exp,
+// 16 skip K/Q-tail ldmatrix, 32 skip consumer P/V loads.
+#ifndef FLASHMLA_DBG_SKIP
+#define FLASHMLA_DBG_SKIP 0
+#endif
+constexpr int DbgSkip = FLASHMLA_DBG_SKIP;
+// Experiment: place tile 0 in a KV slot that does not alias the Q staging, so
+// its gather overlaps the Q fragment loads (producer-prefetch schedules only).
+#ifndef FLASHMLA_EARLY_KV
+#define FLASHMLA_EARLY_KV 0
+#endif
+// Skip producer s.flag clear and atomicOr on ConsumerPrefetch paths, where the
+// consumer unconditionally rescales for t > 0 and never reads s.flag.
+#ifndef FLASHMLA_WS_DROP_DEAD_FLAG
+#define FLASHMLA_WS_DROP_DEAD_FLAG 1
+#endif
+// Three-stage ConsumerPrefetch startup: shift KV slots by +1 so KV(0) (slot 1)
+// and KV(1) (slot 2) avoid the Q staging in slot 0 and overlap Q->reg loading.
+#ifndef FLASHMLA_WS_EARLY_INIT_KV0
+#define FLASHMLA_WS_EARLY_INIT_KV0 1
+#endif
+// Three-stage ConsumerPrefetch loop: load KV(t)'s V fragments into registers
+// before waiting on PReady(t), hiding V ldmatrix/unpack latency inside wait_P.
+#ifndef FLASHMLA_WS_PREFETCH_V
+#define FLASHMLA_WS_PREFETCH_V 1
+#endif
+// Stage E4M3 Q (bit 0) and the index list (bit 1) with cp.async in the general
+// WS kernel. Measured 3.2-3.4% faster on H96/D576 16K prefill, bitwise equal.
+#ifndef FLASHMLA_ASYNC_INPUTS
+#define FLASHMLA_ASYNC_INPUTS 3
+#endif
+// H96/D576 unsplit 2048-wide lists: the consumer issues the KV gathers.
+// Bit 0: E4M3 Q. Bit 1: BF16 Q (opt-in).
+#ifndef FLASHMLA_H96_CONSUMER_GATHER
+#define FLASHMLA_H96_CONSUMER_GATHER 1
+#endif
+// KV stages of the H96 E4M3 consumer-gather path: 2 issues KV(t+2) in the middle
+// of PV(t); 3 issues it at the start of tile t into the slot PV(t-1) released.
+#ifndef FLASHMLA_CG_STAGES
+#define FLASHMLA_CG_STAGES 3
+#endif
+// ---- timeline tracing for WS (see flashmla::sparse_native_fp8::trace) ----
+namespace trace_detail {
+#if FLASHMLA_TRACE
+static __constant__ flashmla::sparse_native_fp8::trace::Config cfg;
+#endif
+__device__ __forceinline__ unsigned *cta_base() {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    const T::Config c = cfg;
+    const unsigned b = blockIdx.x;
+    if (!c.buf || (b & ((1u << c.shift) - 1u)) || (b >> c.shift) >= unsigned(c.max_ctas))
+        return nullptr;
+    return c.buf + size_t(b >> c.shift) * T::CtaSlots;
+#else
+    return nullptr;
+#endif
+}
+template <int Ev, int Level = 1> __device__ __forceinline__ void mark(unsigned *tr, int row) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    static_assert(Ev < T::Events);
+    if constexpr (Level <= FLASHMLA_TRACE) {
+        if (tr)
+            tr[T::Header + (COOP_UNIF(int(threadIdx.x >> 5)) * T::Rows + row) * T::Events + Ev] =
+                __ppu_read_clock();
+    }
+#endif
+}
+} // namespace trace_detail
 using F8 = cutlass::float_e4m3_t;
 constexpr int N = 64, V = 512;
 constexpr float Neg = -1e30f, LogP = 8.807354922f;
@@ -1661,7 +1993,21 @@ struct Pipeline {
     static_assert(!ConsumerPrefetch || PairedV,
                   "Consumer prefetch requires paired V fragments");
     static constexpr bool AsyncInputStaging = ConsumerPrefetch;
-    static constexpr int IndexPadding = Policy::IndexPadding + (AsyncInputStaging ? 2 : 0);
+    // Only the full-head prefill kernel copies indices with 16-byte cp.async.
+    // The decode layout keeps its four words so a cached Q tail at s.idx + 2170
+    // stays 512-byte aligned when the consumer gathers KV.
+    static constexpr int IndexPadding =
+        Policy::IndexPadding + (AsyncInputStaging && Policy::FullHeadTile ? 2 : 0);
+    // Tile t uses KV slot (t + KvSlotOffset) % Stages. A one-slot offset keeps
+    // tile 0 away from slot 0, which aliases the Q staging when ReuseQ is set.
+    static constexpr int KvSlotOffset = (FLASHMLA_EARLY_KV && !ConsumerPrefetch) ? 1 : 0;
+    template <int Stages> static constexpr bool early_init_kv0() {
+        return FLASHMLA_WS_EARLY_INIT_KV0 && ConsumerPrefetch && Stages == 3;
+    }
+    template <int Stages> static __device__ __forceinline__ int kv_slot(int t) {
+        constexpr int Offset = (KvSlotOffset != 0 || early_init_kv0<Stages>()) ? 1 : 0;
+        return (t + Offset) % Stages;
+    }
 
     // CTA-wide startup rendezvous. Q aliases KV slot 0 when ReuseQ is enabled.
     static constexpr int QueryReleased = 1, InitialKvReady = 2;
@@ -1671,6 +2017,12 @@ struct Pipeline {
     static constexpr int PReady = 4, PrefetchedKvReady = 6, VReleased = 8;
     // Consumer-only rendezvous before overwriting KV; producer_sync uses 12.
     static constexpr int ConsumerGatherReady = 13;
+    // Three-stage consumer prefetch ("early gather"): at the start of tile u the
+    // consumer publishes KV(u+1) and then gathers KV(u+2) into slot (u+2) % 3 =
+    // (u-1) % 3, which PV(u-1) has already finished reading.
+    template <int Stages> static constexpr bool early_gather() {
+        return ConsumerPrefetch && Stages == 3;
+    }
 
     // Let PV issue the next KV gather after retaining V in registers. QK,
     // online softmax, P quantization and final normalization are shared with
@@ -1678,7 +2030,8 @@ struct Pipeline {
     template <int D, int Stages, int BM, int GatherLanes>
     static __device__ __forceinline__ void gather_kv_tile(
         State s, const F8 *kv, int kvrows, int tile, int thread) {
-        static_assert(BM == 16 && (D == 512 || D == 576) && Stages == 2 && GatherLanes > 0);
+        static_assert((BM == 16 || BM == 32) && (D == 512 || D == 576) &&
+                      (Stages == 2 || Stages == 3) && GatherLanes > 0);
         constexpr int Group = (BM / 16) * 4 * 32;
         static_assert(GatherLanes % 4 == 0 && Group % GatherLanes == 0,
                       "Gather lanes must cover complete 64-byte swizzle atoms");
@@ -1695,10 +2048,10 @@ struct Pipeline {
             const F8 *src = kv + int64_t(valid ? token : 0) * D + col;
             const int offset = int(reinterpret_cast<unsigned char *>(&layout(row + r * Rows, col)) -
                                    reinterpret_cast<unsigned char *>(s.k));
-            F8 *dst = s.k + (tile % Stages) * N * D + offset;
+            F8 *dst = s.k + kv_slot<Stages>(tile) * N * D + offset;
             CUTE_UNROLL
             for (int j = 0; j < (D + Width - 1) / Width; ++j) {
-                if (col + j * Width < D)
+                if (!(DbgSkip & 4) && col + j * Width < D)
                     PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
                         *reinterpret_cast<const uint128_t *>(src + j * Width),
                         *reinterpret_cast<uint128_t *>(dst + j * Width * N), valid);
@@ -1738,7 +2091,7 @@ struct Pipeline {
     static __device__ __forceinline__ void produce(State s, const F8 *kv, int length, int kvrows, float scale,
         const F8 *extra = nullptr, int primary_rows = 0, const unsigned *masks = nullptr,
         int mask_stride = 0, int logical_heads = 0, int head_offset = 0, int total_heads = 0,
-        int first_mask_query = 0) {
+        int first_mask_query = 0, unsigned *tr = nullptr) {
         constexpr int M = BM, G = (BM / 16) * 4 * 32, Threads = 2 * G;
         const int gt = role_lane<BM>(), lane = gt % 32, warp = COOP_UNIF(gt / 32);
         const int wm = warp % (M / 16), wn = warp / (M / 16), r0 = wm * 16 + lane / 4, r1 = r0 + 8;
@@ -1784,7 +2137,7 @@ struct Pipeline {
                     }
                 }
                 const auto *src = pool + (long)row * D + col0;
-                auto *dst = s.k + (t % Stages) * N * D;
+                auto *dst = s.k + kv_slot<Stages>(t) * N * D;
                 // Retain the full-head gather's base-address hoist. Reassociating
                 // it with each column changes HGGC's prefetch register schedule.
                 if constexpr (Policy::FullHeadTile)
@@ -1801,6 +2154,24 @@ struct Pipeline {
                             valid);
             }
         };
+        // EarlyKv: tile 0 (and tile 1 with three stages) land in slots that do not
+        // alias the Q staging, so their gathers can start before Q leaves shared memory.
+        constexpr bool EarlyKv = KvSlotOffset != 0 && !early_init_kv0<Stages>();
+        static_assert(!EarlyKv || !ReuseQ || BM <= N, "Q staging must fit in KV slot 0");
+        if constexpr (early_init_kv0<Stages>()) {
+            static_assert(ReuseQ && !Dual && !Fold && BM <= N);
+            gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, 0, gt);
+            cp_async_fence();
+        }
+        if constexpr (EarlyKv) {
+            gather(0);
+            cp_async_fence();
+            if constexpr (Stages == 3) {
+                if (tiles > 1)
+                    gather(1);
+                cp_async_fence();
+            }
+        }
         CUTE_UNROLL
         for (int k = 0; k < (Prefix ? Prefix : D / 32); k++)
             COOP_LDM(reinterpret_cast<uint32_t *>(&rq(0, 0, k)),
@@ -1816,10 +2187,15 @@ struct Pipeline {
                     *reinterpret_cast<const uint128_t *>(&fullq(r, c + Prefix * 32));
             }
         }
-        if constexpr (ReuseQ) {
+        if constexpr (ReuseQ && !early_init_kv0<Stages>()) {
             producer_sync<G>();
         }
-        if constexpr (ConsumerPrefetch) {
+        trace_detail::mark<2>(tr, 0); // Q fragments in registers
+        if constexpr (early_init_kv0<Stages>()) {
+            cp_async_wait<0>();
+            __ppu_barrier_sync(InitialKvReady, Threads, 15u);
+            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+        } else if constexpr (ConsumerPrefetch) {
             static_assert(ReuseQ && !Dual && !Fold);
             // Both roles may overwrite Q's shared storage only after every
             // producer has retained its complete Q fragment in registers.
@@ -1828,6 +2204,14 @@ struct Pipeline {
             cp_async_fence();
             cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
+            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+        } else if constexpr (EarlyKv) {
+            // Tile 0 is the older group; tile 1 may remain in flight.
+            if constexpr (Stages == 3)
+                cp_async_wait<1>();
+            else
+                cp_async_wait<0>();
+            producer_sync<G>();
         } else {
             gather(0);
             cp_async_fence();
@@ -1839,6 +2223,7 @@ struct Pipeline {
         float running_max0 = Neg, running_max1 = Neg, normalizer0 = 0.f, normalizer1 = 0.f;
         for (int t = 0; t < tiles; t++) {
             const int slot = t & 1;
+            trace_detail::mark<0, 2>(tr, t + 1); // tile begin / start waiting for KV(t)
             if constexpr (ConsumerPrefetch) {
                 // Ready(t) also proves the consumer has finished reading P(t-2).
                 if (t >= 2)
@@ -1851,11 +2236,15 @@ struct Pipeline {
                     if (t > 0)
                         __ppu_barrier_sync(VReleased + ((t - 1) & 1), Threads, 15u);
                 }
-                if (t + 1 < tiles) {
+                // EarlyKv with three stages already issued tile 1 before the loop.
+                const bool issued = EarlyKv && Stages == 3 && t == 0;
+                if (t + 1 < tiles && !issued) {
+                    if constexpr (!(DbgSkip & 4))
                     gather(t + 1);
                     cp_async_fence();
                 }
             }
+            trace_detail::mark<1>(tr, t + 1); // KV(t) available, QK starts
             auto sp = make_tensor(make_smem_ptr(s.p + slot * M * N), LP<BM>{});
             auto scores = tq.partition_fragment_C(sp);
             auto scores1 = tq.partition_fragment_C(sp);
@@ -1863,8 +2252,9 @@ struct Pipeline {
             if constexpr (Policy::SplitQk)
                 clear(scores1);
             const int kt =
-                COOP_UNIF(int(reinterpret_cast<uintptr_t>(s.k + (t % Stages) * N * D) / 16) + wn * 64);
+                COOP_UNIF(int(reinterpret_cast<uintptr_t>(s.k + kv_slot<Stages>(t) * N * D) / 16) + wn * 64);
             auto load = [&](int k) {
+                if constexpr (!(DbgSkip & 16))
                 COOP_LDM(reinterpret_cast<uint32_t *>(&rk(0, 0, k % 6)),
                     kt + (k >> 1) * N * 4 + (k & 1) * 2, 32, 1);
             };
@@ -1889,12 +2279,14 @@ struct Pipeline {
                         } else if constexpr (Prefix) {
                             if (k + j >= Prefix) {
                                 const int local = k + j - Prefix;
+                                if constexpr (!(DbgSkip & 16))
                                 COOP_LDM(reinterpret_cast<uint32_t *>(&rt(0, 0, (k + j) & 1)),
                                     tailt + (local >> 1) * M * 4 + (local & 1) * 2, 1, 32);
+                                if constexpr (!(DbgSkip & 1))
                                 gemm(mq, rt(_, _, (k + j) & 1), rk(_, _, (k + j) % 6), scores);
-                            } else
+                            } else if constexpr (!(DbgSkip & 1))
                                 gemm(mq, rq(_, _, k + j), rk(_, _, (k + j) % 6), scores);
-                        } else
+                        } else if constexpr (!(DbgSkip & 1))
                             gemm(mq, rq(_, _, k + j), rk(_, _, (k + j) % 6),
                                 scores);
                     }
@@ -1945,10 +2337,12 @@ struct Pipeline {
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, delta));
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, delta));
             }
+            trace_detail::mark<2, 2>(tr, t + 1); // QK MMA results consumed (mask + warp max done)
             // For a full H16 tile, unconditional PV rescaling is cheaper than
             // maintaining an atomic change flag and branching in the consumer.
             // Multiplication by one preserves the existing output exactly.
-            if constexpr (!(Policy::FullHeadTile && BM == 16)) {
+            if constexpr (!(Policy::FullHeadTile && BM == 16) &&
+                          !(FLASHMLA_WS_DROP_DEAD_FLAG && ConsumerPrefetch)) {
                 if (gt == 0)
                     s.flag[slot] = 0;
             }
@@ -1956,7 +2350,9 @@ struct Pipeline {
                 s.pmax[wn * M + r0] = mx0;
                 s.pmax[wn * M + r1] = mx1;
             }
+            trace_detail::mark<3, 2>(tr, t + 1); // arrive at the cross-warp max barrier
             producer_sync<G>();
+            trace_detail::mark<4>(tr, t + 1); // barrier released, softmax starts
             const float tile0 = fmaxf(fmaxf(s.pmax[r0], s.pmax[M + r0]),
                                     fmaxf(s.pmax[2 * M + r0], s.pmax[3 * M + r0])) *
                                 scale;
@@ -1972,7 +2368,8 @@ struct Pipeline {
             if (wn == 0 && (lane & 3) == 0) {
                 s.alpha[slot * M + r0] = alpha0;
                 s.alpha[slot * M + r1] = alpha1;
-                if constexpr (!(Policy::FullHeadTile && BM == 16)) {
+                if constexpr (!(Policy::FullHeadTile && BM == 16) &&
+                              !(FLASHMLA_WS_DROP_DEAD_FLAG && ConsumerPrefetch)) {
                     if (alpha0 != 1.f || alpha1 != 1.f)
                         atomicOr(s.flag + slot, 1);
                 }
@@ -1984,8 +2381,8 @@ struct Pipeline {
             for (int e = 0; e < 8; e += 2) {
                 const int which = (e >> 1) & 1;
                 const float bias = LogP - (which ? running_max1 : running_max0);
-                const float a = exp2f(fmaf(scores(e), scale, bias)),
-                            b = exp2f(fmaf(scores(e + 1), scale, bias));
+                const float a = (DbgSkip & 8) ? fmaf(scores(e), scale, bias) : exp2f(fmaf(scores(e), scale, bias)),
+                            b = (DbgSkip & 8) ? fmaf(scores(e + 1), scale, bias) : exp2f(fmaf(scores(e + 1), scale, bias));
                 sums[which] += a + b;
                 auto *dst = &cp(e);
                 if constexpr (PairedV)
@@ -2005,6 +2402,7 @@ struct Pipeline {
             // needed now that the per-tile denominator reduction is gone.
             __syncwarp();
             __ppu_barrier_arrive(PReady + slot, Threads, 15u);
+            trace_detail::mark<5>(tr, t + 1); // P(t) published
             if constexpr (!ConsumerPrefetch) {
                 if (t + 1 < tiles) {
                     cp_async_wait<0>();
@@ -2012,6 +2410,7 @@ struct Pipeline {
                 }
             }
         }
+        trace_detail::mark<0>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // producer loop end
         // Consumer-prefetch publishes KV through PrefetchedKvReady instead of
         // VReleased. Drain only barriers actually used by this schedule.
         if constexpr (Policy::DrainReleases && !ConsumerPrefetch) {
@@ -2030,12 +2429,14 @@ struct Pipeline {
         producer_sync<G>();
         if (gt < M)
             s.sum[gt] = s.psum[gt] + s.psum[M + gt] + s.psum[2 * M + gt] + s.psum[3 * M + gt];
+        trace_detail::mark<1>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // softmax state reduced
     }
 
     template <int D, int Stages, int BM, int Rows = 1, bool Late = false, int SinkHeads = 0,
         int GatherLanes = 0>
     static __device__ __forceinline__ void consume(State s, cutlass::bfloat16_t *out, const float *sink,
-        int length, float outscale, int active_heads = BM, const F8 *kv = nullptr, int kvrows = 0) {
+        int length, float outscale, int active_heads = BM, const F8 *kv = nullptr, int kvrows = 0,
+        unsigned *tr = nullptr) {
         constexpr int M = BM, G = (BM / 16) * 4 * 32, Threads = 2 * G;
         const int gt = role_lane<BM>(), lane = gt % 32, warp = COOP_UNIF(gt / 32),
                   mi = lane / 4;
@@ -2061,7 +2462,16 @@ struct Pipeline {
         const int vr = (lane & 3) * 4 + ((lane >> 2) & 3), vc = (warp / Rows) * 16 + (lane >> 4) * 4;
         const int voff = int(
             reinterpret_cast<unsigned char *>(&sk(vr, vc)) - reinterpret_cast<unsigned char *>(s.k));
-        if constexpr (ConsumerPrefetch) {
+        if constexpr (early_init_kv0<Stages>()) {
+            static_assert(PairedV && !Late && Rows == 1);
+            if (tiles > 1) {
+                gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, 1, gt);
+                cp_async_fence();
+                cp_async_wait<0>();
+            }
+            __ppu_barrier_sync(InitialKvReady, Threads, 15u);
+            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+        } else if constexpr (ConsumerPrefetch) {
             static_assert(PairedV && !Late && Rows == 1);
             // Slot 1 is disjoint from the Q/slot 0 alias. Start its copy while
             // the producer loads Q into registers, then publish both KV slots.
@@ -2073,10 +2483,76 @@ struct Pipeline {
             if (tiles > 1)
                 cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
+            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
         }
         for (int t = 0; t < tiles; t++) {
             const int slot = t & 1;
+            trace_detail::mark<0, 2>(tr, t + 1); // tile begin / start waiting for P(t)
+            if constexpr (early_gather<Stages>()) {
+                // Publish first: the producer needs KV(t+1) as soon as it finishes
+                // tile t, and KV(t+1) (issued at the start of tile t-1) is the only
+                // copy group in flight. Tiles 0 and 1 were published by InitialKvReady.
+                if (t >= 1 && t + 1 < tiles) {
+                    cp_async_wait<0>();
+                    __ppu_barrier_arrive(PrefetchedKvReady + ((t + 1) & 1), Threads, 15u);
+                    trace_detail::mark<7>(tr, t + 1); // KV(t+1) landed and published
+                }
+                if (t + 2 < tiles) {
+                    // Slot (t+2) % 3 last held KV(t-1); all consumer warps must be
+                    // done with PV(t-1) before any warp overwrites it.
+                    trace_detail::mark<3, 2>(tr, t + 1);
+                    if (t > 0)
+                        __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
+                    trace_detail::mark<4, 2>(tr, t + 1);
+                    gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, t + 2, gt);
+                    cp_async_fence();
+                    trace_detail::mark<5, 2>(tr, t + 1); // KV(t+2) copies issued
+                }
+            }
+            auto load_v = [&](int k) {
+                if constexpr (DbgSkip & 32) return;
+                if constexpr (PairedV) {
+                    CUTE_UNROLL
+                    for (int n = 0; n < V / (G / (2 * Rows)); n += 2) {
+                        PairedVLoad::load(
+                            reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k)),
+                            reinterpret_cast<uint32_t *>(&rv(0, n + 1, Late ? 0 : k)),
+                            s.k + kv_slot<Stages>(t) * N * D,
+                            (warp / Rows) * 32 + (n / 2) * (G / Rows), k);
+                    }
+                } else {
+                    CUTE_UNROLL
+                    for (int n = 0; n < V / (G / (2 * Rows)); n++) {
+                        const auto *vp =
+                            reinterpret_cast<const unsigned char *>(s.k + kv_slot<Stages>(t) * N * D) +
+                            n * (G / (2 * Rows)) * N + k * 2048 + voff;
+                        auto *r = reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k));
+                        r[0] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp));
+                        r[1] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1024));
+                        r[2] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 8));
+                        r[3] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1032));
+                    }
+                }
+            };
+            const int pt = COOP_UNIF(
+                int(reinterpret_cast<uintptr_t>(s.p + slot * M * N) / 16) + (warp % Rows) * 64);
+            auto load_p = [&](int k) {
+                if constexpr (DbgSkip & 32) return;
+                CUTE_UNROLL
+                for (int m = 0; m < M / (16 * Rows); m++)
+                    COOP_LDM(reinterpret_cast<uint32_t *>(&rp(0, m, Late ? 0 : k)),
+                        pt + m * Rows * 64 + k * 2, 1, 32);
+            };
+            auto load = [&](int k) {
+                load_v(k);
+                load_p(k);
+            };
+            if constexpr (early_gather<Stages>() && FLASHMLA_WS_PREFETCH_V) {
+                load_v(0);
+                load_v(1);
+            }
             __ppu_barrier_sync(PReady + slot, Threads, 15u);
+            trace_detail::mark<1>(tr, t + 1); // P(t) available
             // Consumer-prefetch rescales after the first (zero) accumulator;
             // producer-prefetch retains its existing maximum-change policy.
             const bool rescale = ConsumerPrefetch ? t > 0
@@ -2090,36 +2566,6 @@ struct Pipeline {
                 for (int e = 0; e < size(acc); e++)
                     acc(e) *= factors[row_group(e)];
             }
-            const int pt = COOP_UNIF(
-                int(reinterpret_cast<uintptr_t>(s.p + slot * M * N) / 16) + (warp % Rows) * 64);
-            auto load = [&](int k) {
-                if constexpr (PairedV) {
-                    CUTE_UNROLL
-                    for (int n = 0; n < V / (G / (2 * Rows)); n += 2) {
-                        PairedVLoad::load(
-                            reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k)),
-                            reinterpret_cast<uint32_t *>(&rv(0, n + 1, Late ? 0 : k)),
-                            s.k + (t % Stages) * N * D,
-                            (warp / Rows) * 32 + (n / 2) * (G / Rows), k);
-                    }
-                } else {
-                    CUTE_UNROLL
-                    for (int n = 0; n < V / (G / (2 * Rows)); n++) {
-                        const auto *vp =
-                            reinterpret_cast<const unsigned char *>(s.k + (t % Stages) * N * D) +
-                            n * (G / (2 * Rows)) * N + k * 2048 + voff;
-                        auto *r = reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k));
-                        r[0] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp));
-                        r[1] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1024));
-                        r[2] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 8));
-                        r[3] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1032));
-                    }
-                }
-                CUTE_UNROLL
-                for (int m = 0; m < M / (16 * Rows); m++)
-                    COOP_LDM(reinterpret_cast<uint32_t *>(&rp(0, m, Late ? 0 : k)),
-                        pt + m * Rows * 64 + k * 2, 1, 32);
-            };
             if constexpr (Late) {
                 CUTE_UNROLL
                 for (int k = 0; k < 2; k++) {
@@ -2131,38 +2577,62 @@ struct Pipeline {
                     __ppu_sched_bound();
                 }
             } else {
-                load(0);
-                load(1);
+                if constexpr (early_gather<Stages>() && FLASHMLA_WS_PREFETCH_V) {
+                    load_p(0);
+                    load_p(1);
+                } else {
+                    load(0);
+                    load(1);
+                }
                 __ppu_sched_bound();
-                if constexpr (ConsumerPrefetch) {
+                trace_detail::mark<2, 2>(tr, t + 1); // rescale done, P/V loads issued
+                if constexpr (early_gather<Stages>()) {
+                    // Each accumulator element still adds K32 step 0 then step 1,
+                    // so the result matches the two-stage schedule bit for bit.
+                    CUTE_UNROLL
+                    for (int k = 0; k < 2; k++)
+                        gemm(mp, rp(_, _, k), rv(_, _, k), acc);
+                    trace_detail::mark<6>(tr, t + 1); // PV(t) MMA results available
+                } else if constexpr (ConsumerPrefetch) {
                     constexpr int Fragments = V / (G / (2 * Rows));
                     CUTE_UNROLL
                     for (int n = 0; n < Fragments; ++n) {
-                        gemm(mp, rp(_, 0, 0), rv(_, n, 0), acc(_, 0, n));
+                        // BM32 holds two M16 row blocks per consumer warp.
+                        CUTE_UNROLL
+                        for (int m = 0; m < int(size<1>(acc)); ++m)
+                            gemm(mp, rp(_, m, 0), rv(_, n, 0), acc(_, m, n));
                         if (n == Fragments / 2 - 1 && t + 2 < tiles) {
                             // PV Cross-cut: release half of the first K32 V
                             // fragment before issuing the next KV gather. All
                             // consumer warps must finish their V reads before
                             // any warp overwrites the shared slot.
+                            trace_detail::mark<3, 2>(tr, t + 1); // arrive at the consumer gather barrier
                             __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
+                            trace_detail::mark<4, 2>(tr, t + 1); // barrier released, gather starts
                             gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, t + 2, gt);
                             cp_async_fence();
+                            trace_detail::mark<5, 2>(tr, t + 1); // KV(t+2) copies issued
                         }
                     }
                     gemm(mp, rp(_, _, 1), rv(_, _, 1), acc);
+                    trace_detail::mark<6>(tr, t + 1); // PV(t) MMA results available
                     if (t + 2 < tiles) {
                         cp_async_wait<0>();
                         __ppu_barrier_arrive(PrefetchedKvReady + slot, Threads, 15u);
+                        trace_detail::mark<7>(tr, t + 1); // KV(t+2) landed and published
                     }
                 } else {
                     __ppu_barrier_arrive(VReleased + slot, Threads, 15u);
                     CUTE_UNROLL
                     for (int k = 0; k < 2; k++)
+                        if constexpr (!(DbgSkip & 2))
                         gemm(mp, rp(_, _, k), rv(_, _, k), acc);
                 }
             }
         }
+        trace_detail::mark<0>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // consumer loop end
         __ppu_barrier_sync(0, Threads, 15u);
+        trace_detail::mark<1>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // final softmax state visible
         float inv[M / 8];
         CUTE_UNROLL
         for (int j = 0; j < M / 8; j++) {
@@ -2193,6 +2663,7 @@ struct Pipeline {
             *reinterpret_cast<uint32_t *>(out + get<0>(xy(e)) * V +
                 (PairedV ? PairedVLoad::column(col) : col)) = packed;
         }
+        trace_detail::mark<2>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // output stores issued
     }
 };
 
