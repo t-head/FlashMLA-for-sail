@@ -2928,8 +2928,25 @@ __forceinline__ __device__ void smallq_finalize_row(
 
 template <int D_WARPS, int D_NTILES>
 __forceinline__ __device__ void smallq_apply_orope(
-    const float* sRope, int wd_pv, int c4, float (&rO)[D_NTILES][8])
+    const float* sRope, int wd_pv, int c4, float (&rO)[D_NTILES][8], float& f0, float& f1)
 {
+    const bool has_rope = D_NTILES == 2 ? wd_pv >= D_WARPS - 2 : wd_pv == D_WARPS - 1;
+    if (!has_rope) return;
+    const bool f0_ok = is_pos_finite(f0), f1_ok = is_pos_finite(f1);
+    #pragma unroll
+    for (int n = 0; n < D_NTILES; ++n) {
+        rO[n][0] = f0_ok ? rO[n][0] * f0 : 0.0f;
+        rO[n][1] = f0_ok ? rO[n][1] * f0 : 0.0f;
+        rO[n][2] = f1_ok ? rO[n][2] * f1 : 0.0f;
+        rO[n][3] = f1_ok ? rO[n][3] * f1 : 0.0f;
+        rO[n][4] = f0_ok ? rO[n][4] * f0 : 0.0f;
+        rO[n][5] = f0_ok ? rO[n][5] * f0 : 0.0f;
+        rO[n][6] = f1_ok ? rO[n][6] * f1 : 0.0f;
+        rO[n][7] = f1_ok ? rO[n][7] * f1 : 0.0f;
+    }
+    // The RoPE-owning warp is normalized once before rotation, not again in the epilogue.
+    f0 = f0_ok ? 1.0f : 0.0f;
+    f1 = f1_ok ? 1.0f : 0.0f;
     auto rot_tile = [&](int n, int pa) {
         const int pb = pa + 4;
         const float ca = sRope[pa], sa = -sRope[32 + pa];
@@ -3592,10 +3609,10 @@ __forceinline__ __device__ void smallq_prefill_body(const WipcParams& params) {
         }
     }
 
-    const float f0 = f0_reg;
-    const float f1 = f1_reg;
+    float f0 = f0_reg;
+    float f1 = f1_reg;
 
-    smallq_apply_orope<kD_Warps, kD_NTiles>(smem.sRope, wd_pv, c4, rO);
+    smallq_apply_orope<kD_Warps, kD_NTiles>(smem.sRope, wd_pv, c4, rO, f0, f1);
 
     const int g0          = h_grp_base + wm_pv * 2;
     const int tile32_base = __ppu_read_firstlane(d_base_pv >> 5);
@@ -3911,7 +3928,7 @@ __forceinline__ __device__ void smallq_h64_1b_body(const WipcParams& params) {
         }
     }
 
-    smallq_apply_orope<kD_Warps, kD_NTiles>(smem.sRope, wd_pv, c4, rO);
+    smallq_apply_orope<kD_Warps, kD_NTiles>(smem.sRope, wd_pv, c4, rO, f0, f1);
     smallq_epilogue_fp8_ch4k<kD_Warps, kD_NTiles, H_Q, true>(
         smem, params, batch_idx, wm_pv, wd_pv, wm_pv * 2, __ppu_read_firstlane(d_base_pv >> 5),
         lane, r8, c4, f0, f1, rO);

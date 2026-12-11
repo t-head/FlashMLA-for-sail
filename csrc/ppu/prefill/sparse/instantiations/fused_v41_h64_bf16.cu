@@ -2009,11 +2009,10 @@ void dispatch_fused_prefill_impl(const Params& p, int sm_count) {
     }
 
     if constexpr (!EnableNorm) {
-        // Keep #124 static fixed-K split-head fast paths for static (topk_length == nullptr)
-        // single-wave CSA/DSA (topk > 128, s_q <= sm_count); route all variable-topk_length,
-        // SWA (topk <= 128), multi-wave Q, QNorm, block32, BF16, and D576 requests to WIPC / smallq.
-        if (p.h_q == 64 && sm_count > 0
-            && p.topk_length == nullptr && p.topk > 128 && p.s_q <= sm_count
+        // Preserve split-head for static single-wave CSA and mid-query SWA.
+        if (p.h_q == 64 && sm_count > 0 && p.topk_length == nullptr
+            && ((p.topk > 128 && p.s_q <= sm_count)
+                || (p.topk == 128 && p.s_q > sm_count && p.s_q < 4096))
             && try_fused_prefill_hs64_split_head_wi(p, sm_count)) return;
     }
     if (p.h_q == 64 && p.arch == 89
