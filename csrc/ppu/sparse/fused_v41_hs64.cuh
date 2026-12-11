@@ -549,7 +549,7 @@ struct FusedHs64Traits : Base {
 #if ACOMPUTE_VERSION >= 10500
     // Each warpgroup owns all columns of its heads. Reuse the packed output
     // conversion and exchange only the scale partials needed by its layout.
-    template<typename T, bool StoreScaleBytes = false>
+    template<typename T, bool StoreScaleBytes = false, bool DirectPairs = false, bool BranchlessTranspose = false>
     static __forceinline__ __device__ void store_fused_output(
         const FusedParams& p, int query, const float* rope, float (&acc)[2][4][8],
         const float (&normalizers)[4], float* peaks, int pv_warp, int lane, int wg) {
@@ -907,15 +907,44 @@ struct FusedHs64Traits : Base {
                     const uint32_t p1 = splitkv::fp8_pair_from_float(acc[m][1][i] * inv_s, acc[m][1][i + 1] * inv_s);
                     const uint32_t p2 = splitkv::fp8_pair_from_float(acc[m][2][i] * inv_s, acc[m][2][i + 1] * inv_s);
                     const uint32_t p3 = splitkv::fp8_pair_from_float(acc[m][3][i] * inv_s, acc[m][3][i + 1] * inv_s);
-                    // 2x2 transpose across t = lane & 3 -> 4x fewer global stores (8x 64-bit uint2 instead of 32x 16-bit).
-                    const uint32_t s1 = (t & 1) ? (p0 | (p2 << 16)) : (p1 | (p3 << 16));
-                    const uint32_t r1 = __shfl_xor_sync(full, s1, 1, 4);
-                    const uint32_t w0 = (t & 1) ? ((r1 & 0xffffu) | (p1 << 16)) : (p0 | ((r1 & 0xffffu) << 16));
-                    const uint32_t w1 = (t & 1) ? ((r1 >> 16) | (p3 << 16)) : (p2 | ((r1 >> 16) << 16));
-                    const uint32_t s2 = (t & 2) ? w0 : w1;
-                    const uint32_t r2 = __shfl_xor_sync(full, s2, 2, 4);
-                    const uint2 out64 = (t & 2) ? make_uint2(r2, w1) : make_uint2(w0, r2);
-                    reinterpret_cast<uint2*>(out + output_group * kGroupElements + block * 32)[t] = out64;
+                    if constexpr (DirectPairs) {
+                        // Each lane already owns the two bytes at the same offset in each column group.
+                        auto *pairs = reinterpret_cast<uint16_t*>(out + output_group * kGroupElements + block * 32) + t;
+                        pairs[0] = p0;
+                        pairs[4] = p1;
+                        pairs[8] = p2;
+                        pairs[12] = p3;
+                    } else if constexpr (BranchlessTranspose) {
+                        // Branchless 2x2 transpose across t = lane & 3: prevents compiler from splitting into divergent BBs.
+                        const uint32_t m1 = 0u - static_cast<uint32_t>(t & 1);
+                        const uint32_t m2 = 0u - static_cast<uint32_t>((t >> 1) & 1);
+                        const uint32_t a02 = p0 | (p2 << 16);
+                        const uint32_t a13 = p1 | (p3 << 16);
+                        const uint32_t s1 = a13 ^ ((a02 ^ a13) & m1);
+                        const uint32_t r1 = __shfl_xor_sync(full, s1, 1, 4);
+                        const uint32_t r1_lo = r1 & 0xffffu;
+                        const uint32_t r1_hi = r1 >> 16;
+                        const uint32_t b0 = p0 | (r1_lo << 16);
+                        const uint32_t c0 = r1_lo | (p1 << 16);
+                        const uint32_t w0 = b0 ^ ((b0 ^ c0) & m1);
+                        const uint32_t b1 = p2 | (r1_hi << 16);
+                        const uint32_t c1 = r1_hi | (p3 << 16);
+                        const uint32_t w1 = b1 ^ ((b1 ^ c1) & m1);
+                        const uint32_t s2 = w1 ^ ((w0 ^ w1) & m2);
+                        const uint32_t r2 = __shfl_xor_sync(full, s2, 2, 4);
+                        const uint2 out64 = make_uint2(w0 ^ ((w0 ^ r2) & m2), r2 ^ ((r2 ^ w1) & m2));
+                        reinterpret_cast<uint2*>(out + output_group * kGroupElements + block * 32)[t] = out64;
+                    } else {
+                        // 2x2 transpose across t = lane & 3 -> 4x fewer global stores (8x 64-bit uint2 instead of 32x 16-bit).
+                        const uint32_t s1 = (t & 1) ? (p0 | (p2 << 16)) : (p1 | (p3 << 16));
+                        const uint32_t r1 = __shfl_xor_sync(full, s1, 1, 4);
+                        const uint32_t w0 = (t & 1) ? ((r1 & 0xffffu) | (p1 << 16)) : (p0 | ((r1 & 0xffffu) << 16));
+                        const uint32_t w1 = (t & 1) ? ((r1 >> 16) | (p3 << 16)) : (p2 | ((r1 >> 16) << 16));
+                        const uint32_t s2 = (t & 2) ? w0 : w1;
+                        const uint32_t r2 = __shfl_xor_sync(full, s2, 2, 4);
+                        const uint2 out64 = (t & 2) ? make_uint2(r2, w1) : make_uint2(w0, r2);
+                        reinterpret_cast<uint2*>(out + output_group * kGroupElements + block * 32)[t] = out64;
+                    }
                 });
             });
         } else {
