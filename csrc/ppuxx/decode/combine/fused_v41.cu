@@ -47,7 +47,7 @@ struct OutputParams : Params {
     static constexpr bool per_token_scale = PerTokenScale;
 };
 
-template<int kMaxSplits, bool PerTokenScale, bool Sm89Bf16Output = false, bool OutputRoPE = true>
+template<int kMaxSplits, bool PerTokenScale, bool ForceBf16Output = false, bool OutputRoPE = true>
 __global__ void __launch_bounds__(kNumThreads)
 fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> params) {
     __shared__ float lse_scale[kBlockM][kMaxSplits + 1];
@@ -149,7 +149,7 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
     const auto format = ACOMPUTE_VERSION == 10000 ? params.output_format : OutputFormat::FP8;
     const int64_t out_offset = int64_t(token) * heads * 512 + group * (8 * 512)
         + in_group * 32 + lane;
-    if (Sm89Bf16Output || format == OutputFormat::BF16) {
+    if (ForceBf16Output || format == OutputFormat::BF16) {
         #pragma unroll
         for (int i = 0; i < kElemsPerLane; ++i)
             output::store_bf16(params.out_fp8, out_offset + i * (8 * 32), result[i]);
