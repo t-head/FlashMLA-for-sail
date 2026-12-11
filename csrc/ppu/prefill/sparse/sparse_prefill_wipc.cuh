@@ -632,7 +632,11 @@ __forceinline__ __device__ void prefetch_idx_row(
     }
 }
 
-template <int HEAD_DIM, bool KV_I64 = false>
+#include "wipc_kv_native_address_tirx.inc"
+#include "wipc_kv_prologue_wave_tirx.inc"
+#include "wipc_kv_prologue_one_wait_tirx.inc"
+
+template <int HEAD_DIM, bool KV_I64 = false, int KV_COPY_POLICY = 4>
 __forceinline__ __device__ void issue_kv_from_idx(
     const WipcParams& params, uint32_t k_dst_lane, uint32_t k_dst_t8_lane,
     uint32_t bank_off, uint8_t* valid_slot, uint64_t* has_inv_ptr,
@@ -647,17 +651,23 @@ __forceinline__ __device__ void issue_kv_from_idx(
     const uint32_t smem_hi = __ppu_read_firstlane(smem_lo + kHalfStride);
     const char* const k_base = static_cast<const char*>(params.k_ptr);
 
+    constexpr bool kUnsignedKvAddress = HEAD_DIM == 512 && !KV_I64 && KV_COPY_POLICY == 1;
+    using KvByteOffset = std::conditional_t<kUnsignedKvAddress, uint32_t, int32_t>;
     const int idx0 = pre_idx[0];
     const int idx1 = pre_idx[1];
-    const bool ok0 = (idx0 >= 0 && idx0 < max_kv_rows);
-    const bool ok1 = (idx1 >= 0 && idx1 < max_kv_rows);
+    auto is_valid = [&](int idx) {
+        if constexpr (kUnsignedKvAddress) return tvm_wipc_kv_valid(uint32_t(idx), uint32_t(max_kv_rows));
+        else return idx >= 0 && idx < max_kv_rows;
+    };
+    const bool ok0 = is_valid(idx0);
+    const bool ok1 = is_valid(idx1);
     const int z0 = ok0 ? 0 : 16;
     const int z1 = ok1 ? 0 : 16;
 
     const char* row_ptr0 = nullptr;
     const char* row_ptr1 = nullptr;
-    int32_t off0 = 0;
-    int32_t off1 = 0;
+    KvByteOffset off0 = 0;
+    KvByteOffset off1 = 0;
     if constexpr (KV_I64) {
         const int64_t stride_i64 = params.stride_kv_bytes;
         const int64_t lane_off64 = static_cast<int64_t>(lane8) << 4;
@@ -666,17 +676,24 @@ __forceinline__ __device__ void issue_kv_from_idx(
     } else {
         const uint32_t stride_u32 = params.stride_kv_u32;
         const uint32_t lane_off = static_cast<uint32_t>(lane8) << 4;
-        off0 = ok0 ? static_cast<int32_t>(static_cast<uint32_t>(idx0) * stride_u32 + lane_off) : 0;
-        off1 = ok1 ? static_cast<int32_t>(static_cast<uint32_t>(idx1) * stride_u32 + lane_off) : 0;
+        if constexpr (kUnsignedKvAddress) {
+            off0 = ok0 ? tvm_wipc_kv_offset_bytes(uint32_t(idx0), stride_u32, lane8) : 0u;
+            off1 = ok1 ? tvm_wipc_kv_offset_bytes(uint32_t(idx1), stride_u32, lane8) : 0u;
+        } else {
+            off0 = ok0 ? static_cast<int32_t>(static_cast<uint32_t>(idx0) * stride_u32 + lane_off) : 0;
+            off1 = ok1 ? static_cast<int32_t>(static_cast<uint32_t>(idx1) * stride_u32 + lane_off) : 0;
+        }
     }
 
     auto kv_addr0 = [&](int32_t toff) -> const char* {
         if constexpr (KV_I64) return row_ptr0 + toff;
-        else                  return k_base + (off0 + toff);
+        else if constexpr (kUnsignedKvAddress) return (k_base + toff) + off0;
+        else return k_base + (off0 + toff);
     };
     auto kv_addr1 = [&](int32_t toff) -> const char* {
         if constexpr (KV_I64) return row_ptr1 + toff;
-        else                  return k_base + (off1 + toff);
+        else if constexpr (kUnsignedKvAddress) return (k_base + toff) + off1;
+        else return k_base + (off1 + toff);
     };
 
     auto issue_half = [&](auto tile_base_tag, uint32_t smem_base) {
@@ -692,11 +709,11 @@ __forceinline__ __device__ void issue_kv_from_idx(
             void* d0 = __cvta_shared_to_generic(d0_u);
             void* d1 = __cvta_shared_to_generic(d1_u);
             if constexpr (p0 == 0) {
-                __ppu_pipeline_memcpy_async_zfill(d0, kv_addr0(toff), 16, z0, 4);
-                __ppu_pipeline_memcpy_async_zfill(d1, kv_addr1(toff), 16, z1, 4);
+                __ppu_pipeline_memcpy_async_zfill(d0, kv_addr0(toff), 16, z0, KV_COPY_POLICY);
+                __ppu_pipeline_memcpy_async_zfill(d1, kv_addr1(toff), 16, z1, KV_COPY_POLICY);
             } else {
-                __ppu_pipeline_memcpy_async_zfill(d0, kv_addr1(toff), 16, z1, 4);
-                __ppu_pipeline_memcpy_async_zfill(d1, kv_addr0(toff), 16, z0, 4);
+                __ppu_pipeline_memcpy_async_zfill(d0, kv_addr1(toff), 16, z1, KV_COPY_POLICY);
+                __ppu_pipeline_memcpy_async_zfill(d1, kv_addr0(toff), 16, z0, KV_COPY_POLICY);
             }
         });
     };
@@ -706,8 +723,8 @@ __forceinline__ __device__ void issue_kv_from_idx(
         const uint32_t smem_t8 = __ppu_read_firstlane(smem_lo + 65536u);
         void* d0 = __cvta_shared_to_generic(smem_t8 | k_dst_t8_lane);
         void* d1 = __cvta_shared_to_generic(__ppu_read_firstlane(smem_t8 + 0x1000u) | k_dst_t8_lane);
-        __ppu_pipeline_memcpy_async_zfill(d0, kv_addr0(1024u), 16, z0, 4);
-        __ppu_pipeline_memcpy_async_zfill(d1, kv_addr1(1024u), 16, z1, 4);
+        __ppu_pipeline_memcpy_async_zfill(d0, kv_addr0(1024u), 16, z0, KV_COPY_POLICY);
+        __ppu_pipeline_memcpy_async_zfill(d1, kv_addr1(1024u), 16, z1, KV_COPY_POLICY);
     }
     FLASH_MLA_PIPE_COMMIT();
 
@@ -1834,6 +1851,9 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr bool     kApplyORope    = FUSED && (HEAD_DIM == 512);
     constexpr bool     kUseRegDirectCh4k = FUSED && (OUT_FMT == OutputFormat::FP8)
                                         && PER_TOKEN_SCALE && (HEAD_DIM == 512);
+    constexpr bool     kGroupQueryRuns = kUseRegDirectCh4k && H_Q_STATIC == 64 && !ENABLE_NORM;
+    constexpr int      kQueriesPerCu = 2;
+    constexpr int      kKvCopyPolicy = kGroupQueryRuns ? 1 : 4;
 
     extern __shared__ char smem_raw[];
     auto& smem = *reinterpret_cast<SmemPlan*>(smem_raw);
@@ -1904,9 +1924,21 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     }
     if (total_iters <= 0) return;
 
+    const int grouped_iters = kGroupQueryRuns && s_q_u >= 4096
+                            ? ((s_q_u / ncta) / kQueriesPerCu) * kQueriesPerCu : 0;
     auto task_of_iter = [&](int it) -> int {
         if (params.topk_len_ptr != nullptr && s_q_u >= ncta) {
             if constexpr (H_Q_STATIC == 64) {
+                if constexpr (kGroupQueryRuns) {
+                    if (it < grouped_iters) {
+                        // Keep a short run of neighboring queries in the same CE.
+                        // Complete waves preserve the per-CU task count and leave the tail unchanged.
+                        const int wave = it / kQueriesPerCu;
+                        const int local = it % kQueriesPerCu;
+                        return __ppu_read_firstlane(
+                            wave * (ncta * kQueriesPerCu) + g0 * kQueriesPerCu + local * g_sz + cu);
+                    }
+                }
                 return __ppu_read_firstlane(bid + it * ncta);
             } else if constexpr (H_Q_STATIC == 128) {
                 const int r = it >> 1;
@@ -2032,7 +2064,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 FLASH_MLA_PIPE_COMMIT();
                 if (need_kv0) {
                     acquire_bank(b0);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, b0_off,
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, b0_off,
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                 }
                 issue_load_q_part_fast<512, true, H_Q_STATIC, false>(
@@ -2069,7 +2101,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     prefetch_idx_row(idx_row, 0, seqlen_k, tid_wg, pre_idx0);
                     if (num_blocks > 1) prefetch_idx_row(idx_row, 1, seqlen_k, tid_wg, pre_idx1);
                     acquire_bank(b0);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, b0_off,
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, b0_off,
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                     acquire_bank(b1);
                     issue_load_q_and_rope_fast<HEAD_DIM, FUSED, H_Q_STATIC>(
@@ -2093,8 +2125,27 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 __ppu_barrier_sync(6, 256, kTsmBarFc);
             }
 
-            if (num_blocks > 1) {
-                issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, b1_off,
+            auto acquire_prologue_tile = [&](auto tile) {
+                static_assert(decltype(tile)::value == 2);
+                acquire_bank(b2);
+            };
+            auto issue_prologue_tile = [&](auto tile) {
+                if constexpr (decltype(tile)::value == 1) {
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(
+                        params, k_dst_lane, k_dst_t8_lane, b1_off, smem.sValid[b1],
+                        &smem.sHasInvalid[b1], tid_wg, pre_idx1);
+                } else {
+                    static_assert(decltype(tile)::value == 2);
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(
+                        params, k_dst_lane, k_dst_t8_lane, b2_off, smem.sValid[b2],
+                        &smem.sHasInvalid[b2], tid_wg, pre_idx2);
+                }
+            };
+
+            if constexpr (kGroupQueryRuns) {
+                tvm_wipc_kv_prologue(num_blocks, acquire_prologue_tile, issue_prologue_tile);
+            } else if (num_blocks > 1) {
+                issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, b1_off,
                     smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
             }
 
@@ -2121,6 +2172,13 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                         __ppu_barrier_sync(3 + s, 512, kConsBarFc);
                     } else if (t == 0) {
                         if (was_pref) __ppu_barrier_sync(3 + s, 512, kConsBarFc);
+                    } else if constexpr (kGroupQueryRuns) {
+                        // Both copies were submitted before QK0. Draining them
+                        // at tile 1 publishes tile 2 through the same fence.
+                        tvm_wipc_kv_prologue_one_wait(
+                            t,
+                            [](auto pending) { FLASH_MLA_PIPE_WAIT_PRIOR(decltype(pending)::value); },
+                            [](auto id) { __ppu_barrier_sync(decltype(id)::value, 256, kTsmBarFc); });
                     } else if (t == 1) {
                         if (num_blocks > 2) FLASH_MLA_PIPE_WAIT_PRIOR(1);
                         else                FLASH_MLA_PIPE_WAIT_PRIOR(0);
@@ -2138,23 +2196,11 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM>(
                         rP, smem.sValid[s], bad_mask, smem, s, scale_log2, tid_wg,
                         rM, rM_true, rL, exact_mode, rSc0, rSc1);
-                    if (t == 0 && num_blocks > 2) {
-                        acquire_bank(b2);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, b2_off,
-                            smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
-                    }
-                    if constexpr (FUSED && H_Q_STATIC == 64 && !ENABLE_NORM) {
-                        if (t >= 3) {
-                            const int qseg = t - (num_blocks - 5);
-                            if (has_next && uint32_t(qseg) < 4u) {
-                                const char* qn = static_cast<const char*>(params.q_ptr)
-                                               + int64_t(next_b) * (params.stride_q_s_q * int64_t(sizeof(InputT)))
-                                               + qseg * 16384 + tid_wg * 16;
-                                #pragma unroll
-                                for (int c = 0; c < 4; ++c) {
-                                    __ppu_vmem_prefetch_bulk_b32x4(qn + c * 4096, 1);
-                                }
-                            }
+                    if constexpr (!kGroupQueryRuns) {
+                        if (t == 0 && num_blocks > 2) {
+                            acquire_bank(b2);
+                            issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, b2_off,
+                                smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
                         }
                     }
                     stage = adv_stage(s, 1);
@@ -2187,7 +2233,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     if (t + 1 < num_blocks) __ppu_barrier_arrive(s, 512, kTsmBarFc);
                     if (t == 0 && num_blocks > 2) {
                         acquire_bank(b2);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, b2_off,
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, b2_off,
                             smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
                     }
                     stage = adv_stage(s, 1);
@@ -2288,7 +2334,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     wg1_pv_full_512<false, false>(p_off, s_off, smem.sScale[s], 0u, rO_lo, rO_hi, tid_wg);
                     if (num_blocks > 3 || (do_xquery && num_blocks == 3)) {
                         __ppu_barrier_sync(7, 256, kConsBarFc);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, s_off,
                             smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
                         has_inflight = true; inflight_s = s;
                     } else if (num_blocks > 1) {
@@ -2322,7 +2368,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     }
                     if (do_pref_cur || do_pref_nxt) {
                         __ppu_barrier_sync(7, 256, kConsBarFc);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, s_off,
                             smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
                         has_inflight = true; inflight_s = s;
                     } else if (t + 1 < num_blocks) {
@@ -2342,7 +2388,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     wg1_pv_full_512<false, true>(p_off, s_off, smem.sScale[s], 0u, rO_lo, rO_hi, tid_wg);
                     if (num_blocks > 3 || (do_xquery && num_blocks == 3)) {
                         __ppu_barrier_sync(7, 256, kConsBarFc);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, s_off,
                             smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
                         has_inflight = true; inflight_s = s;
                     } else if (num_blocks > 1) {
@@ -2368,7 +2414,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     FLASH_MLA_PIPE_WAIT_PRIOR(0);
                     __ppu_barrier_arrive(__ppu_read_firstlane(3 + inflight_s), 512, kTsmBarFc);
                     __ppu_barrier_sync(7, 256, kConsBarFc);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, s_off,
                         smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
                     inflight_s = s;
                     b_last = s; stage = adv_stage(s, 1);
@@ -2393,7 +2439,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     }
                     if (do_xquery && t + 3 == num_blocks) {
                         __ppu_barrier_sync(7, 256, kConsBarFc);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy>(params, k_dst_lane, k_dst_t8_lane, s_off,
                             smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
                         has_inflight = true; inflight_s = s;
                     } else if (t + 1 < num_blocks) {
