@@ -17,15 +17,11 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const WipcParams params) {
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {
     using Plan = WipcSmemPlan<HEAD_DIM, false, false, false, H_Q_STATIC>;
-    constexpr size_t bytes = sizeof(Plan);
-    auto kernel = &flash_sparse_prefill_fwd_kernel<HEAD_DIM, H_Q_STATIC, KV_I64>;
     const int device = get_current_device();
-    configure_wipc_smem_once<HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64>(
-        kernel, bytes, device);
     const int num_h_tiles = (H_Q_STATIC > 0) ? (H_Q_STATIC / 64) : (params.h_q / 64);
     const int grid_q = int(std::min<int64_t>(int64_t(params.s_q) * num_h_tiles, get_num_sm(device)));
-    kernel<<<dim3(grid_q, 1, 1), 512, bytes, params.stream>>>(make_wipc_sparse_params(params));
-    CHECK_CUDA_KERNEL_LAUNCH();
+    launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<HEAD_DIM, H_Q_STATIC, KV_I64>>(
+        grid_q, 512, sizeof(Plan), device, params.stream, make_wipc_sparse_params(params));
 }
 
 template<int HEAD_DIM>
