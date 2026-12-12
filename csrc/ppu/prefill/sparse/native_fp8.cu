@@ -4,6 +4,30 @@
 
 #include "ppu/sparse_native_fp8_attention.cuh"
 
+// H96/D576 FP8-Q prefill may run the non-WS STD kernel as two BM48 CTAs per
+// query instead of the WS BM32 pipeline. Off by default until the CP
+// comparison decides the dispatch threshold. Prefix is the number of resident
+// Q K32 slices per QK warp; Gather is the cp.async lanes per KV row (4 or 8).
+#ifndef FLASHMLA_H96_STD_BM48
+#define FLASHMLA_H96_STD_BM48 0
+#endif
+#ifndef FLASHMLA_H96_BM48_PREFIX
+#define FLASHMLA_H96_BM48_PREFIX 8
+#endif
+#ifndef FLASHMLA_H96_BM48_GATHER
+#define FLASHMLA_H96_BM48_GATHER 4
+#endif
+// 1: BM48 uses the N128 resident-Q wide scan (one KV stage, paired V, deferred
+// unpack) when the sparse width is a multiple of 128; 0: generic N64 schedule.
+#ifndef FLASHMLA_H96_BM48_WIDE
+#define FLASHMLA_H96_BM48_WIDE 0
+#endif
+// Measurement only: route H128/D576 through the same generic N64 instance the
+// BM48 path uses, so a zero-padded H128 run differs from BM48 only in tiling.
+#ifndef FLASHMLA_STD_FORCE_N64
+#define FLASHMLA_STD_FORCE_N64 0
+#endif
+
 // Shared preprocessing for BF16 KV callers of the existing FP8 interface.
 // Quantization has unit scale, matching fused BF16 Q conversion. Per-tensor
 // dequantization scales remain in the attention launcher's exponent/epilogue.
@@ -551,8 +575,77 @@ dispatch_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionPara
 #undef LAUNCH
 }
 
+// H96/D576 FP8 Q as two BM48 STD CTAs per query. Mirrors the device gates of
+// try_sparse_fp8_std; anything outside them keeps the WS path.
+static bool try_sparse_fp8_std_bm48(const flashmla::sparse_native_fp8::AttentionParams &params) {
+#if FLASHMLA_H96_STD_BM48
+    constexpr int BM = 48, Prefix = FLASHMLA_H96_BM48_PREFIX, Gather = FLASHMLA_H96_BM48_GATHER;
+    static_assert(Prefix >= 0 && Prefix <= 18 && (Gather == 4 || Gather == 8));
+    if (params.heads != 2 * BM || params.dim != 576 || params.qbf || params.queries <= 0 ||
+        params.qst != params.heads * params.dim || params.qsh != params.dim ||
+        (params.width / 64) < 8 || (params.width / 64) > 34)
+        return false;
+    const auto *device = flashmla::sparse_native_fp8::device_properties();
+    if (!device)
+        return false;
+    constexpr size_t Shared = flashmla_fp8_std::std_shared_bytes<BM, 576>();
+    if ((long)params.queries * (params.heads / BM) <= device->compute_units ||
+        device->max_threads < 256 || device->registers < 131072 || device->shared_bytes < Shared)
+        return false;
+#if FLASHMLA_H96_BM48_WIDE
+    // The generic N64 BM48 schedule measured slower than WS; outside the wide
+    // scan's shape the caller keeps the WS path.
+    if (params.width % 128 != 0 || device->cache_bytes <= 0 ||
+        device->shared_bytes < size_t(flashmla_fp8_std::wide_scan_shared_bytes<BM>()))
+        return false;
+    // Gather width follows the KV pool, like the BM64 large_gather_pool screen
+    // and the WS prefer_narrow_consumer_gather rule. Measured on M890P (32 MB
+    // L2, 64-row pages scattered over the pool, 16K CP8): four lanes win up to
+    // ~4.5x L2 (-9.8% vs WS), eight lanes win from ~8x L2 (-6% vs +2%) and at
+    // 18x L2 (-14% vs +10%). Four lanes also win every L2-resident case.
+    constexpr int WideGatherPoolL2Multiple = 8;
+    const bool streaming_pool = FLASHMLA_H96_BM48_GATHER == 8 ||
+        int64_t(params.kvrows) * params.dim > int64_t(WideGatherPoolL2Multiple) * device->cache_bytes;
+    if (streaming_pool) {
+        if (params.trusted_full_topk)
+            flashmla_fp8_std::launch_wide_scan<true, BM, 8>(params);
+        else
+            flashmla_fp8_std::launch_wide_scan<false, BM, 8>(params);
+    } else {
+        if (params.trusted_full_topk)
+            flashmla_fp8_std::launch_wide_scan<true, BM, 4>(params);
+        else
+            flashmla_fp8_std::launch_wide_scan<false, BM, 4>(params);
+    }
+    return true;
+#endif
+    if (params.trusted_full_topk)
+        flashmla_fp8_std::launch<576, 256, true, Prefix, Gather, false, false, BM>(params);
+    else
+        flashmla_fp8_std::launch<576, 256, false, Prefix, Gather, false, false, BM>(params);
+    return true;
+#else
+    (void)params;
+    return false;
+#endif
+}
+
+// Points the BM48 wide-scan trace marks at `buf` (see the trace layout in
+// sparse_native_fp8_attention.cuh). Compiled out unless FLASHMLA_TRACE is set.
+void flashmla_trace_configure_std(void *buf, int shift, int max_ctas) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    const T::Config c{static_cast<unsigned *>(buf), shift, max_ctas};
+    hggcMemcpyToSymbol(flashmla_fp8_std::trace_detail::cfg, &c, sizeof(c));
+#else
+    (void)buf, (void)shift, (void)max_ctas;
+#endif
+}
+
 void run_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionParams &params) {
     if (params.queries == 0)
+        return;
+    if (try_sparse_fp8_std_bm48(params))
         return;
     if ((params.heads == 16 || params.heads % 64 == 0) &&
         (!params.qbf || (params.dim == 512 &&
@@ -921,6 +1014,19 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
     if (params.dim == 512)
         flashmla_fp8_std::dispatch<256, 4>(params);
     else {
+#if FLASHMLA_STD_FORCE_N64
+        // Zero-padded H128 reference for the BM48 comparison: same generic N64
+        // instance, Prefix and gather lanes, only the head tiling differs.
+        if (params.heads == 128 && !params.qbf) {
+            if (params.trusted_full_topk)
+                flashmla_fp8_std::launch<576, 256, true, FLASHMLA_H96_BM48_PREFIX,
+                                         FLASHMLA_H96_BM48_GATHER>(params);
+            else
+                flashmla_fp8_std::launch<576, 256, false, FLASHMLA_H96_BM48_PREFIX,
+                                         FLASHMLA_H96_BM48_GATHER>(params);
+            return true;
+        }
+#endif
         // Output-only prefill favors four-lane gathers. For statistics-producing
         // calls, wide gathers repay their extra row passes only with enough CTAs
         // and a sparse scan of the backing pool; repeated verify queries favor
