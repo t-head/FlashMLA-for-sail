@@ -3,6 +3,31 @@ from typing import Optional, Tuple
 import torch
 import flash_mla_cuda as _backend
 
+NATIVE_FP8_CHANNELWISE_OUTPUT = bool(
+    getattr(_backend, 'supports_native_fp8_channelwise_output', False)
+)
+
+
+NATIVE_FP8_ROTATED_QUERY = bool(getattr(_backend, "supports_native_fp8_rotated_query", False))
+NATIVE_FP8_PREPARED_ROWS = hasattr(_backend, "fused_norm_rope_attn_rope_cast_decode_fp8_rows")
+
+
+class NativeFP8SparseRows:
+    """A snapshot of one selection for sequential H64 attention layers.
+
+    Create a fresh instance when row IDs, lengths, or either pool's shape
+    changes. Individual layers may supply different Q and KV contents.
+    Within a CUDA graph the first decode refreshes the snapshot on replay.
+    If shared across streams, order the consumer after the first decode.
+    """
+    def __init__(self):
+        self.tensor: Optional[torch.Tensor] = None
+
+
+def native_fp8_capture_id(q: torch.Tensor) -> int:
+    """Return the active CUDA graph capture ID, or zero during eager execution."""
+    return _backend.native_fp8_capture_id(q)
+
 
 def prefill(
     enable_q_norm: bool,
@@ -112,6 +137,10 @@ def decode(
     extra_k_cache: Optional[torch.Tensor] = None,
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    use_fp8_compute: bool = False,
+    q_scale: float = 1.0,
+    kv_scale: float = 1.0,
+    sparse_rows: Optional[NativeFP8SparseRows] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + paged attention + output cast for V3.2, V4, and V4.1.
@@ -145,6 +174,20 @@ def decode(
     Args (Core Attn):
         q: [s_q, h_q, d_qk], torch.bfloat16. Produced by the Q projection using weights prepared
             with permute_q_b_proj. The head dimension is 576 for V3.2 and 512 for V4/V4.1.
+            Native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
+            indexed by token, dimension // 16, head, dimension % 16. Its
+            producer must apply BF16 rounding before and after Q RoPE and
+            quantize with scalar scale 1. This form requires more than 16
+            tokens, disabled Q normalization, flat KV pools, at most 768
+            padded entries, and num_per_channels=4096.
+            On M890P, eligible SWA128 plus top-512 verify shapes use
+            guarded probabilities with exponent headroom by default.
+            Eligible mixed and standalone SWA128 shapes use FP16 PV
+            accumulation. Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict"
+            for the original probability rounding and FP32 PV or "0" to
+            disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
+            defaults to "all" and accepts "1" for mixed layers only or "0"
+            for FP32 PV. All modes use the supplied scalar Q and KV scales.
         k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 and V4 use native FP8 rows
             of 656 and 584 bytes respectively. Both require SM89, 8 or 64 query heads, disabled Q norm,
             and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.
@@ -164,6 +207,19 @@ def decode(
             The extra cache has its own page size and page stride.
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
+        use_fp8_compute: opt in to native E4M3 QK/PV on PPU0015. This path
+            accepts raw E4M3 caches with 512 elements per row in both pools;
+            each pool is padded to 64 entries, up to 2176 combined entries.
+            Q is converted on chip after RoPE. Output retains the Mega WV-group
+            permutation. The default uses per-32 UE8M0 output scales; native
+            compute also accepts num_per_channels=4096 with all three output
+            format flags False, returning row-major FP32 [s_q,n_wv_group,1]
+            scales for direct channelwise WO-A consumption.
+        q_scale, kv_scale: scalar dequantization scales for native FP8 compute,
+            default 1.0. Both KV pools share kv_scale. Q is divided by q_scale
+            before E4M3 conversion; RMSNorm remains a per-head score multiplier.
+            Tensor/block scales are unsupported. BF16 compute uses the packed
+            cache scales and requires these arguments to retain their defaults.
 
     Returns:
         - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
@@ -172,14 +228,27 @@ def decode(
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.
         - lse: [s_q, h_q], torch.float32.
     """
-    out, out_sf, lse = _backend.fused_norm_rope_attn_rope_cast_decode(
+    if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
+        raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
+    scale_args = (q_scale, kv_scale) if use_fp8_compute else ()
+    backend_decode = (_backend.fused_norm_rope_attn_rope_cast_decode_fp8
+                      if use_fp8_compute else _backend.fused_norm_rope_attn_rope_cast_decode)
+    if sparse_rows is not None:
+        if not use_fp8_compute or num_per_channels != 4096:
+            raise ValueError("Sparse row snapshots require native FP8 channelwise decode")
+        backend_decode = _backend.fused_norm_rope_attn_rope_cast_decode_fp8_rows
+        scale_args += (sparse_rows.tensor,)
+    result = backend_decode(
         q, k_cache, indices_in_kvcache, sm_scale, d_v,
         attn_sink, topk_length,
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
+        *scale_args
     )
-    return out, out_sf if num_per_channels != 0 else None, lse
+    if sparse_rows is not None:
+        sparse_rows.tensor = result[3]
+    return result[0], result[1] if num_per_channels != 0 else None, result[2]
 
 
 def permute_q_b_proj(
