@@ -3,10 +3,28 @@
 #include "kerutils/common/api_compat.h"
 #include <algorithm>
 #include <mutex>
+#include <map>
 #include <set>
 #include <type_traits>
+#include <utility>
 
 namespace flashmla::dsa::hs64::head_split {
+
+struct Hs64SmallSplitScratch {
+    float* acc;      // [kSmallSplitMaxSlots][16][512][4]
+    float* lse_max;  // [kSmallSplitMaxSlots][64]
+    float* lse_sum;  // [kSmallSplitMaxSlots][64]
+    int*   arrived;  // [kSmallSplitMaxRows]
+};
+
+struct Hs64SmallSplitConfig {
+    int start_pair;
+    int end_pair;
+    int part_idx;
+    int num_parts;
+    int slot_base;
+    int tail_row;
+};
 
 namespace fused = flashmla::fused_norm_rope_attn_rope_cast_fwd;
 namespace splitkv = fused::core_attn::splitkv;
@@ -345,7 +363,7 @@ __device__ __forceinline__ void unpack_staged_fp8_vec(
     store_fp8_packed_with_scale(dst, offset, packed, packed_scale);
 }
 
-template<int RowUnit, bool WideCa, bool TightPitch, bool High, typename Params>
+template<int RowUnit, bool WideCa, bool TightPitch, bool High, bool UseCg = false, typename Params>
 __device__ __forceinline__ void load_reg_fp8_half_cs(
     const Params &p, uint2 rows, int tid, uint4 (&dst)[2]) {
     const int lane = tid & 15;
@@ -360,11 +378,19 @@ __device__ __forceinline__ void load_reg_fp8_half_cs(
             ? uint64_t(row) * 528 : uint64_t(row) * RowUnit;
         const uint64_t addr = reinterpret_cast<uint64_t>(base + byte_offset + kHalfOff + lane * 16);
         uint4 v = {0u, 0u, 0u, 0u};
-        asm(
-            "{ .reg .pred p; ppu.setp.ne.u32 p, %4, %5; "
-            "@p ppu.ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%6]; }"
-            : "+&r"(v.x), "+&r"(v.y), "+&r"(v.z), "+&r"(v.w)
-            : "r"(row_offset), "r"(kInvalidRow), "l"(addr));
+        if constexpr (UseCg) {
+            asm(
+                "{ .reg .pred p; ppu.setp.ne.u32 p, %4, %5; "
+                "@p ppu.ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%6]; }"
+                : "+&r"(v.x), "+&r"(v.y), "+&r"(v.z), "+&r"(v.w)
+                : "r"(row_offset), "r"(kInvalidRow), "l"(addr));
+        } else {
+            asm(
+                "{ .reg .pred p; ppu.setp.ne.u32 p, %4, %5; "
+                "@p ppu.ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%6]; }"
+                : "+&r"(v.x), "+&r"(v.y), "+&r"(v.z), "+&r"(v.w)
+                : "r"(row_offset), "r"(kInvalidRow), "l"(addr));
+        }
         dst[pass] = v;
     }
 }
@@ -707,10 +733,37 @@ __device__ __forceinline__ uint32_t bucket_wide_ca_row(
     return sorted[tid];
 }
 
+__device__ __forceinline__ float hs64_ldcg_f32(const float* ptr) {
+#if ACOMPUTE_VERSION >= 10500
+    uint32_t bits;
+    asm volatile("ppu.ld.global.cg.u32 %0, [%1];"
+                 : "=r"(bits) : "l"(reinterpret_cast<uint64_t>(ptr)) : "memory");
+    return __uint_as_float(bits);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float4 hs64_ldcg_f32x4(const float4* ptr) {
+#if ACOMPUTE_VERSION >= 10500
+    uint32_t x, y, z, w;
+    asm volatile("ppu.ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+                 : "l"(reinterpret_cast<uint64_t>(ptr)) : "memory");
+    return make_float4(__uint_as_float(x), __uint_as_float(y),
+                       __uint_as_float(z), __uint_as_float(w));
+#else
+    return *ptr;
+#endif
+}
+
 template<typename T, bool PreloadCaScales, bool AlignedQueryInputs, bool DeeperQkPipeline,
-         bool SmallCaSingleTail, bool StrictOnline = false>
+         bool SmallCaSingleTail, bool StrictOnline = false, bool SplitKv = false,
+         bool TailWaveOnly = false>
 __device__ __forceinline__ void run_query_impl(
-    const typename T::FusedParams &p, int query, char *wksp_buf) {
+    const typename T::FusedParams &p, int query, char *wksp_buf,
+    const Hs64SmallSplitConfig* split_cfg = nullptr,
+    const Hs64SmallSplitScratch* split_scratch = nullptr) {
     static_assert(T::kBlockN == 64 && T::kBlockM == 64 && T::kHeadDim == 512 &&
                   T::kArch == 89 && T::NUM_THREADS == 512 && !T::kUsePairedCubes);
     constexpr int kSwaRowUnit = T::kPackedOffsets ? 8 : kHs64V41Fp8RowUnitBytes;
@@ -815,7 +868,7 @@ __device__ __forceinline__ void run_query_impl(
     const int q_head = (tid / 2) & 63;
     const int q_dim = 16 * (warp / 4) + 8 * (tid & 1);
     auto *direct_strict_votes = reinterpret_cast<uint32_t *>(rebase_votes);
-    if constexpr (kStrictOnline && kDirectCaPipeline) {
+    if constexpr (kStrictOnline && (kDirectCaPipeline || T::kHeadSplitDirectStrictVote)) {
         if (tid < kTiles - 2) direct_strict_votes[tid] = 0;
     }
     const int *ca_indices = nullptr;
@@ -904,52 +957,56 @@ __device__ __forceinline__ void run_query_impl(
         // Four lanes in each copy group resolve its two A and two B rows.
         // The other lanes can issue SWA copies while the initial Q is in flight.
         constexpr unsigned full = 0xffffffffu;
-        const int copy_lane = lane & 15;
-        uint32_t resolved_row = kInvalidRow;
-        if (copy_lane < 4) {
-            const int tile = copy_lane / 2;
-            const int token = tid / 16 + (copy_lane & 1) * (kTile / 2);
-            const int slot = tile * kTile + token;
-            if ((!T::kUseTopkLengths && !kVariableTopk) || slot < main_length) {
-                const int index = __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot);
-                resolved_row = row_for_index<false, kSwaRowUnit, true, false, kLinearDirectKv>(p, index);
+        const bool split_ca_start = SplitKv && (split_cfg->start_pair >= 1);
+        if (!split_ca_start) {
+            const int copy_lane = lane & 15;
+            uint32_t resolved_row = kInvalidRow;
+            if (copy_lane < 4) {
+                const int tile = copy_lane / 2;
+                const int token = tid / 16 + (copy_lane & 1) * (kTile / 2);
+                const int slot = tile * kTile + token;
+                if ((!T::kUseTopkLengths && !kVariableTopk) || slot < main_length) {
+                    const int index = __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot);
+                    resolved_row = row_for_index<false, kSwaRowUnit, true, false, kLinearDirectKv>(p, index);
+                }
+                kv_rows[slot] = resolved_row;
             }
-            kv_rows[slot] = resolved_row;
-        }
-        const uint2 rows_a = make_uint2(__shfl_sync(full, resolved_row, 0, 16),
-                                      __shfl_sync(full, resolved_row, 1, 16));
-        const uint2 rows_b = make_uint2(__shfl_sync(full, resolved_row, 2, 16),
-                                      __shfl_sync(full, resolved_row, 3, 16));
-        if constexpr (kInterleaveSwaCopies) {
-            // Publish Q, RoPE and the indices with the SWA copy groups still in flight.
-            stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
-            stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
-            if (!skip_swa_b) {
+            const uint2 rows_a = make_uint2(__shfl_sync(full, resolved_row, 0, 16),
+                                          __shfl_sync(full, resolved_row, 1, 16));
+            const uint2 rows_b = make_uint2(__shfl_sync(full, resolved_row, 2, 16),
+                                          __shfl_sync(full, resolved_row, 3, 16));
+            if constexpr (kInterleaveSwaCopies) {
+                // Publish Q, RoPE and the indices with the SWA copy groups still in flight.
                 stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                    p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                    p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
                 stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                    p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
-                FLASH_MLA_PIPE_WAIT_PRIOR(4);
+                    p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                if (!skip_swa_b) {
+                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
+                        p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
+                        p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                    FLASH_MLA_PIPE_WAIT_PRIOR(4);
+                } else {
+                    FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                }
+                __ppu_barrier_sync(0, kThreads, 1u);
             } else {
-                FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                stage_main<kSwaRowUnit>(p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                if (!skip_swa_b) {
+                    stage_main<kSwaRowUnit>(p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                    FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                } else {
+                    FLASH_MLA_PIPE_WAIT_PRIOR(1);
+                }
+                if constexpr (kUseScopedPublication)
+                    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
+                else
+                    __syncthreads();
             }
-            __ppu_barrier_sync(0, kThreads, 1u);
         } else {
-            // Each lane stages both dimension halves in the first BF16
-            // vectors it will later expand.
-            stage_main<kSwaRowUnit>(p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
-            if (!skip_swa_b) {
-                stage_main<kSwaRowUnit>(p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
-                FLASH_MLA_PIPE_WAIT_PRIOR(2);
-            } else {
-                FLASH_MLA_PIPE_WAIT_PRIOR(1);
-            }
-            if constexpr (kUseScopedPublication)
-                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
-            else
-                __syncthreads();
+            FLASH_MLA_PIPE_WAIT_PRIOR(0);
+            __ppu_barrier_sync(0, kThreads, 1u);
         }
 
         // Pair adjacent A/B masks for each N subgroup in an aligned uint2.
@@ -1063,8 +1120,8 @@ __device__ __forceinline__ void run_query_impl(
             }
         }
         if constexpr (!kEarlyRope) rotate_query<T>(q, cached_rope, q_head, q_dim);
-        if constexpr (!kDirectCaPipeline && !kPureSwa && !kWideRowCopy) {
-            if constexpr (kInterleaveSwaCopies)
+        if constexpr ((!kDirectCaPipeline || (SplitKv && TailWaveOnly)) && !kPureSwa && !kWideRowCopy) {
+            if constexpr (kInterleaveSwaCopies || kDirectCaPipeline)
                 __ppu_barrier_sync(0, kThreads, 1u);
             else if constexpr (kUseScopedPublication)
                 hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
@@ -1074,51 +1131,99 @@ __device__ __forceinline__ void run_query_impl(
             for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
         }
 
-        if constexpr (kInterleaveSwaCopies) {
-            if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(1);
-            else FLASH_MLA_PIPE_WAIT_PRIOR(3);
-        } else {
-            if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
-            else FLASH_MLA_PIPE_WAIT_PRIOR(1);
-        }
-        __syncwarp();
-        if constexpr (kDirectCaPipeline) {
-            auto expand_swa_a = [&](auto high, auto pass) {
-                const auto row = load_swa_row<decltype(high)::value, decltype(pass)::value>(
-                    main_a, main_scales_a, tid, swa_lane_offset);
-                expand_swa_fragment<false>(main_a, row);
-                expand_swa_fragment<true>(main_a, row);
-            };
-            expand_swa_a(std::false_type{}, cute::Int<0>{});
-            expand_swa_a(std::false_type{}, cute::Int<1>{});
-            FLASH_MLA_PIPE_WAIT_PRIOR(2);
-            expand_swa_a(std::true_type{}, cute::Int<0>{});
-            expand_swa_a(std::true_type{}, cute::Int<1>{});
-        } else if constexpr (kPipeExpand) {
-            uint32_t swa_a_sc[4];
-            preload_tile_scales(main_scales_a, tid, swa_a_sc);
+        if (!split_ca_start) {
+            if constexpr (kInterleaveSwaCopies) {
+                if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(1);
+                else FLASH_MLA_PIPE_WAIT_PRIOR(3);
+            } else {
+                if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                else FLASH_MLA_PIPE_WAIT_PRIOR(1);
+            }
+            __syncwarp();
+            if constexpr (kDirectCaPipeline) {
+                auto expand_swa_a = [&](auto high, auto pass) {
+                    const auto row = load_swa_row<decltype(high)::value, decltype(pass)::value>(
+                        main_a, main_scales_a, tid, swa_lane_offset);
+                    expand_swa_fragment<false>(main_a, row);
+                    expand_swa_fragment<true>(main_a, row);
+                };
+                expand_swa_a(std::false_type{}, cute::Int<0>{});
+                expand_swa_a(std::false_type{}, cute::Int<1>{});
+                FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                expand_swa_a(std::true_type{}, cute::Int<0>{});
+                expand_swa_a(std::true_type{}, cute::Int<1>{});
+            } else if constexpr (kPipeExpand) {
+                uint32_t swa_a_sc[4];
+                preload_tile_scales(main_scales_a, tid, swa_a_sc);
+                uint4 p0, p1;
+                load_staged_fp8_vec<false, 0>(main_a, tid, swa_lane_offset, p0);
+                load_staged_fp8_vec<false, 1>(main_a, tid, swa_lane_offset, p1);
+                unpack_staged_fp8_vec<false, 0>(main_a, swa_lane_offset, p0, swa_a_sc[0]);
+                unpack_staged_fp8_vec<false, 1>(main_a, swa_lane_offset, p1, swa_a_sc[1]);
+                if constexpr (kInterleaveSwaCopies) {
+                    if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                    else FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                }
+                load_staged_fp8_vec<true, 0>(main_a, tid, swa_lane_offset, p0);
+                load_staged_fp8_vec<true, 1>(main_a, tid, swa_lane_offset, p1);
+                unpack_staged_fp8_vec<true, 0>(main_a, swa_lane_offset, p0, swa_a_sc[2]);
+                unpack_staged_fp8_vec<true, 1>(main_a, swa_lane_offset, p1, swa_a_sc[3]);
+            } else {
+                expand_main<false, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
+                expand_main<false, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
+                if constexpr (kInterleaveSwaCopies) {
+                    if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                    else FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                }
+                expand_main<true, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
+                expand_main<true, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
+            }
+        } else if constexpr (SplitKv && !kDirectCaPipeline && !kExtraFP4 && kPipeExpand && kInterleaveSwaCopies) {
+            const int init_first = 2 * split_cfg->start_pair;
+            if constexpr (kWideRowCopy) {
+                __ppu_barrier_sync(0, kThreads, 1u);
+            }
+            if constexpr (PreloadCaScales) {
+                const int slot = tid - (init_first - 2) * kTile;
+                if (slot >= 0 && slot < 2 * kTile) {
+                    auto* sc = slot < kTile ? main_scales_a : main_scales_b;
+                    cutlass::arch::shared_store<16>(
+                        cute::cast_smem_ptr_to_uint(sc + (slot % kTile) * kMainScaleRowBytes),
+                        &cached_ca_scale);
+                }
+                __ppu_barrier_sync(0, kThreads, 1u);
+            }
+            uint2 ca_rows_a, ca_rows_b;
+            cutlass::arch::shared_load<8>(&ca_rows_a,
+                cute::cast_smem_ptr_to_uint(kv_rows + init_first * kTile + 2 * (tid >> 4)));
+            cutlass::arch::shared_load<8>(&ca_rows_b,
+                cute::cast_smem_ptr_to_uint(kv_rows + (init_first + 1) * kTile + 2 * (tid >> 4)));
+            stage_main<kCaRowUnit, true, kWideCa, T::kHeadSplitStreamCa, Fp8CopyPart::Low,
+                       T::kHeadSplitTightPitch, PreloadCaScales, kCaPol>(
+                p, main_a, main_scales_a, ca_rows_a, tid, swa_lane_offset);
+            stage_main<kCaRowUnit, true, kWideCa, T::kHeadSplitStreamCa, Fp8CopyPart::High,
+                       T::kHeadSplitTightPitch, PreloadCaScales, kCaPol>(
+                p, main_a, main_scales_a, ca_rows_a, tid, swa_lane_offset);
+            stage_main<kCaRowUnit, true, kWideCa, T::kHeadSplitStreamCa, Fp8CopyPart::Low,
+                       T::kHeadSplitTightPitch, PreloadCaScales, kCaPol>(
+                p, main_b, main_scales_b, ca_rows_b, tid, swa_lane_offset);
+            stage_main<kCaRowUnit, true, kWideCa, T::kHeadSplitStreamCa, Fp8CopyPart::High,
+                       T::kHeadSplitTightPitch, PreloadCaScales, kCaPol>(
+                p, main_b, main_scales_b, ca_rows_b, tid, swa_lane_offset);
+            FLASH_MLA_PIPE_WAIT_PRIOR(3);
+            __syncwarp();
+            uint32_t ca_a_sc[4];
+            preload_tile_scales(main_scales_a, tid, ca_a_sc);
             uint4 p0, p1;
             load_staged_fp8_vec<false, 0>(main_a, tid, swa_lane_offset, p0);
             load_staged_fp8_vec<false, 1>(main_a, tid, swa_lane_offset, p1);
-            unpack_staged_fp8_vec<false, 0>(main_a, swa_lane_offset, p0, swa_a_sc[0]);
-            unpack_staged_fp8_vec<false, 1>(main_a, swa_lane_offset, p1, swa_a_sc[1]);
-            if constexpr (kInterleaveSwaCopies) {
-                if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
-                else FLASH_MLA_PIPE_WAIT_PRIOR(2);
-            }
+            unpack_staged_fp8_vec<false, 0>(main_a, swa_lane_offset, p0, ca_a_sc[0]);
+            unpack_staged_fp8_vec<false, 1>(main_a, swa_lane_offset, p1, ca_a_sc[1]);
+            FLASH_MLA_PIPE_WAIT_PRIOR(2);
             load_staged_fp8_vec<true, 0>(main_a, tid, swa_lane_offset, p0);
             load_staged_fp8_vec<true, 1>(main_a, tid, swa_lane_offset, p1);
-            unpack_staged_fp8_vec<true, 0>(main_a, swa_lane_offset, p0, swa_a_sc[2]);
-            unpack_staged_fp8_vec<true, 1>(main_a, swa_lane_offset, p1, swa_a_sc[3]);
-        } else {
-            expand_main<false, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
-            expand_main<false, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
-            if constexpr (kInterleaveSwaCopies) {
-                if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
-                else FLASH_MLA_PIPE_WAIT_PRIOR(2);
-            }
-            expand_main<true, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
-            expand_main<true, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
+            unpack_staged_fp8_vec<true, 0>(main_a, swa_lane_offset, p0, ca_a_sc[2]);
+            unpack_staged_fp8_vec<true, 1>(main_a, swa_lane_offset, p1, ca_a_sc[3]);
         }
         if constexpr (!kInterleaveSwaCopies) {
             if (!skip_swa_b) {
@@ -1171,7 +1276,7 @@ __device__ __forceinline__ void run_query_impl(
                 return read_paired_matrix<false>(address, 64, 129 - 2 * side);
             };
             constexpr int kKeyLookahead = kDirectCaPipeline ? 4
-                : (DeeperQkPipeline ? (kStrictOnline && !kWideRowCopy ? 8 : 10) : (kWideRowCopy ? 8 : 6));
+                : (DeeperQkPipeline ? 6 : (kWideRowCopy ? 8 : 6));
             uint4 keys[kKeyLookahead];
             float score0[8] = {};
             float score1[8] = {};
@@ -1390,19 +1495,20 @@ __device__ __forceinline__ void run_query_impl(
             uint4 p0, p1, p02, p12;
             constexpr bool kEarlyStrictSync = kStrictOnline && first_panel;
             constexpr bool kReadStrictVote = kEarlyStrictSync && decltype(strict_ca)::value;
-            constexpr bool kPreloadFirstP = kReadStrictVote && (kDirectCaPipeline || kRegBHigh);
+            constexpr bool kPreloadFirstP = kReadStrictVote && (kDirectCaPipeline || kRegBHigh || T::kHeadSplitPreloadFirstP);
             if constexpr (kEarlyStrictSync) {
                 hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
                 if constexpr (kReadStrictVote) {
                     uint32_t vote;
                     uint2 votes;
-                    if constexpr (kDirectCaPipeline)
+                    constexpr bool kUseDirectVote = kDirectCaPipeline || T::kHeadSplitDirectStrictVote;
+                    if constexpr (kUseDirectVote)
                         cutlass::arch::shared_load<4>(&vote, cute::cast_smem_ptr_to_uint(direct_strict_vote));
                     else
                         cutlass::arch::shared_load<8>(&votes, cute::cast_smem_ptr_to_uint(rebase_votes + 8 * wg));
                     if constexpr (kPreloadFirstP) p0 = read_matrix(p_base);
                     after_publish();
-                    if constexpr (!kDirectCaPipeline) vote = votes.x | votes.y;
+                    if constexpr (!kUseDirectVote) vote = votes.x | votes.y;
                     if (__builtin_expect(hs64_warp_uniform(vote) != 0u, false)) {
                         // Retire the speculative matrix load before rewriting the panel.
                         if constexpr (kPreloadFirstP)
@@ -1460,16 +1566,19 @@ __device__ __forceinline__ void run_query_impl(
                 }
             };
             if constexpr (marked && !kWideRowCopy) sync_marked_probabilities();
-            if constexpr (kDirectCaPipeline && !first_panel) {
+            constexpr bool kEarlyPvBLoad = kDirectCaPipeline || (T::kHeadSplitEarlyPvBLoadP && kStrictOnline);
+            if constexpr (kEarlyPvBLoad && !first_panel) {
                 static_assert(!marked);
                 // A's WG publication also made B's probabilities visible.
                 load_probabilities();
             }
             auto pv_tiles = [&](auto tile_count) {
                 constexpr int kSlices = decltype(tile_count)::value;
-                constexpr int kDepth = DeeperQkPipeline
-                    ? (kStrictOnline && !kWideRowCopy ? T::kHeadSplitNarrowValueLead : 3)
-                    : (kSlices == 1 ? 4 : (kDirectCaPipeline ? T::kHeadSplitDirectValueLead : 6));
+                constexpr int kDepth = T::kHeadSplitSplitPvLoop
+                    ? (kSlices == 1 ? 4 : T::kHeadSplitNarrowValueLead)
+                    : (DeeperQkPipeline
+                        ? (kStrictOnline && !kWideRowCopy ? T::kHeadSplitNarrowValueLead : 3)
+                        : (kSlices == 1 ? 4 : (kDirectCaPipeline ? T::kHeadSplitDirectValueLead : 6)));
                 uint4 values[kDepth];
                 cute::for_each(cute::make_seq<kDepth>{}, [&](auto i) {
                     constexpr int fragment = decltype(i)::value;
@@ -1479,10 +1588,10 @@ __device__ __forceinline__ void run_query_impl(
                         values[fragment] = load_value(fragment);
                 });
                 if constexpr (marked && kWideRowCopy) sync_marked_probabilities();
-                if constexpr (!marked && (!kDirectCaPipeline || first_panel))
+                if constexpr (!marked && (!kEarlyPvBLoad || first_panel))
                     load_probabilities();
 
-                if constexpr (DeeperQkPipeline) {
+                if constexpr (DeeperQkPipeline && !T::kHeadSplitSplitPvLoop) {
                     // Use each value fragment for both head groups before refilling the ring.
                     cute::for_each(cute::make_seq<kSlices>{}, [&](auto kq) {
                         constexpr int k = decltype(kq)::value;
@@ -1855,27 +1964,29 @@ __device__ __forceinline__ void run_query_impl(
                 }
                 if constexpr (kDirectCaPipeline && swa) {
                     constexpr int step = c;
-                    if constexpr (step <= 12 && step % 4 == 0) {
-                        constexpr int fragment = 8 + step / 2;
-                        q_cache[fragment] = load_q_fragment(fragment);
-                        q_cache[fragment + 1] = load_q_fragment(fragment + 1);
+                    if (!split_ca_start) {
+                        if constexpr (!(SplitKv && TailWaveOnly) && step <= 12 && step % 4 == 0) {
+                            constexpr int fragment = 8 + step / 2;
+                            q_cache[fragment] = load_q_fragment(fragment);
+                            q_cache[fragment + 1] = load_q_fragment(fragment + 1);
+                        }
+                        if constexpr (step == 2) {
+                            FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                            __syncwarp();
+                        }
+                        if constexpr (step == 2 || step == 10 || step == 16 || step == 24) {
+                            constexpr bool high = step < 16;
+                            constexpr int pass = (step == 2 || step == 16) ? 0 : 1;
+                            swa_b_row = load_swa_row<high, pass>(tile_b, main_scales_b, tid, swa_lane_offset);
+                            expand_swa_fragment<false>(tile_b, swa_b_row);
+                        }
+                        if constexpr (step == 4 || step == 14 || step == 20 || step == 28)
+                            expand_swa_fragment<true>(tile_b, swa_b_row);
+                        if constexpr (prefetch_next && step == 6) summarize_direct_ca_tiles();
                     }
-                    if constexpr (step == 2) {
-                        FLASH_MLA_PIPE_WAIT_PRIOR(0);
-                        __syncwarp();
-                    }
-                    if constexpr (step == 2 || step == 10 || step == 16 || step == 24) {
-                        constexpr bool high = step < 16;
-                        constexpr int pass = (step == 2 || step == 16) ? 0 : 1;
-                        swa_b_row = load_swa_row<high, pass>(tile_b, main_scales_b, tid, swa_lane_offset);
-                        expand_swa_fragment<false>(tile_b, swa_b_row);
-                    }
-                    if constexpr (step == 4 || step == 14 || step == 20 || step == 28)
-                        expand_swa_fragment<true>(tile_b, swa_b_row);
-                    if constexpr (prefetch_next && step == 6) summarize_direct_ca_tiles();
                     if constexpr (prefetch_next && step == 12) {
-                        if constexpr (kExtraFP4) gather_direct_ca_tile(2);
-                        else gather_direct_ca_fp8(2, std::false_type{}, direct_fp8_low);
+                        if constexpr (kExtraFP4) gather_direct_ca_tile(first + 2);
+                        else gather_direct_ca_fp8(first + 2, std::false_type{}, direct_fp8_low);
                     }
                 } else if constexpr (kInterleaveSwaCopies && swa) {
                     if constexpr (kSlimPre && kWideRowCopy && c < 4) {
@@ -1989,10 +2100,11 @@ __device__ __forceinline__ void run_query_impl(
                 __ppu_barrier_sync(0, kThreads, 1u);
             if constexpr (swa && !kDirectCaPipeline) {
                 if constexpr (PreloadCaScales && kSlimPre && prefetch_next) {
-                    if (tid < 2 * kTile) {
-                        auto* scales = tid < kTile ? raw : next_b_scales;
+                    const int slot = tid - first * kTile;
+                    if (slot >= 0 && slot < 2 * kTile) {
+                        auto* scales = slot < kTile ? raw : next_b_scales;
                         cutlass::arch::shared_store<16>(cute::cast_smem_ptr_to_uint(
-                            scales + (tid % kTile) * kMainScaleRowBytes), &cached_ca_scale);
+                            scales + (slot % kTile) * kMainScaleRowBytes), &cached_ca_scale);
                     }
                 }
                 // Publish every B producer before QK(B) or consuming A's D exchange.
@@ -2017,11 +2129,11 @@ __device__ __forceinline__ void run_query_impl(
             uint4 prefix_a[kDirectCaPipeline ? 6 : 3], prefix_b[3];
             constexpr bool kPrefetchPV = (kWideRowCopy || kRegBHigh) && !swa;
             // Keep one V fragment in flight during Narrow's strict CA vote.
-            constexpr int kPrefixA = kDirectCaPipeline ? ((kStrictOnline && !swa) ? 4 : T::kHeadSplitDirectValueLead)
-                : (kPrefetchPV ? ((kStrictOnline && !kWideRowCopy) ? 1 : 3) : 0);
+            constexpr int kPrefixA = kDirectCaPipeline ? ((kStrictOnline && !swa) ? T::kHeadSplitDirectCaValueLead : T::kHeadSplitDirectValueLead)
+                : (T::kHeadSplitCustomPrefixA > 0 && !swa ? T::kHeadSplitCustomPrefixA : (kPrefetchPV ? ((kStrictOnline && !kWideRowCopy) ? 1 : 3) : 0));
             auto prime_direct_pv_a = [&] {
                 if constexpr (kDirectCaPipeline) {
-                    constexpr int kCount = (kStrictOnline && !swa) ? 4 : T::kHeadSplitDirectValueLead;
+                    constexpr int kCount = (kStrictOnline && !swa) ? T::kHeadSplitDirectCaValueLead : T::kHeadSplitDirectValueLead;
                     const auto load = pv_loader(tile_a);
                     #pragma unroll
                     for (int i = 0; i < kCount; ++i) prefix_a[i] = load(i);
@@ -2065,7 +2177,7 @@ __device__ __forceinline__ void run_query_impl(
                             if constexpr (c == 0)
                                 gather_direct_ca_fp8(2, std::true_type{}, direct_fp8_high);
                             if constexpr (c == 4)
-                                gather_direct_ca_fp8(3, std::false_type{}, direct_fp8_low);
+                                gather_direct_ca_fp8(first + 3, std::false_type{}, direct_fp8_low);
                             if constexpr (c < 4)
                                 expand_direct_ca_fp8_frag<false, c / 2, (c & 1) != 0>(
                                     next_tile_a, direct_fp8_low[c / 2], swa_lane_offset);
@@ -2171,7 +2283,7 @@ __device__ __forceinline__ void run_query_impl(
                         if constexpr (c == 4) {
                             if constexpr (kDirectCaPipeline) {
                                 next_a_high = unpack_direct_ca_row(direct_ca_rows[1]);
-                                gather_direct_ca_tile(3);
+                                gather_direct_ca_tile(first + 3);
                             } else {
                                 next_a_high = load_extra_row<1, true>(first_ca_raw, tid, fp4_lane_offset, first_ca_scales);
                             }
@@ -2199,7 +2311,7 @@ __device__ __forceinline__ void run_query_impl(
                         expand_extra_word<1, c / 2>(next_tile_a, next_a_high, fp4_lane_offset);
                     }
                     if constexpr (use_reg_b_high && c == T::kHeadSplitRegIssueC) {
-                        load_reg_fp8_half_cs<kCaRowUnit, kWideCa, T::kHeadSplitTightPitch, true>(p, next_b_rows, tid, reg_b_high);
+                        load_reg_fp8_half_cs<kCaRowUnit, kWideCa, T::kHeadSplitTightPitch, true, T::kHeadSplitRegBHighCg>(p, next_b_rows, tid, reg_b_high);
                     }
                     if constexpr (!kDirectCaPipeline && kPrefixA > 0 && c == 7) {
                         const auto load = pv_loader(tile_a);
@@ -2265,7 +2377,7 @@ __device__ __forceinline__ void run_query_impl(
                     sum = finish_sum(__fadd_rn(sum, fixed_pair_sum));
                     // Positive FP32 sums bound every summand, and BF16 rounds 1 exactly.
                     // Check for a possible overshoot with the sum we already computed.
-                    if constexpr (kDirectCaPipeline) {
+                    if constexpr (kDirectCaPipeline || T::kHeadSplitDirectStrictVote) {
                         if (__builtin_expect(__float_as_uint(fixed_pair_sum) > 0x3f800000u, false))
                             atomicOr(direct_strict_vote, 1u);
                     } else {
@@ -2351,6 +2463,9 @@ __device__ __forceinline__ void run_query_impl(
             };
             auto finish_normalizer = [&] {
                 if constexpr (!has_next) {
+                    if constexpr (SplitKv) {
+                        if (split_cfg->num_parts > 1) return;
+                    }
                     int normalizer_head, normalizer_lane;
                     if constexpr (kDirectCaPipeline) {
                         const uint32_t write_tid = read_thread_index_late();
@@ -2578,12 +2693,10 @@ __device__ __forceinline__ void run_query_impl(
                     expand_extra_word<c / 4, c % 4>(tile_a, next_b, fp4_lane_offset);
                 } else if constexpr (kStrictOnline && kDirectCaPipeline && !has_next &&
                                      decltype(chunk)::value == 6) {
-                    load_direct_head_inverses();
+                    if (!SplitKv || split_cfg->num_parts == 1) load_direct_head_inverses();
                 } else if constexpr (!kDirectCaPipeline && !has_next &&
                                      decltype(chunk)::value == ((kStrictOnline && kRegBHigh) ? 6 : 0)) {
-                    // A has produced every head inverse. Publish them here so
-                    // the final PV(B) can cover the four shared reads.
-                    load_head_inverses();
+                    if (!SplitKv || split_cfg->num_parts == 1) load_head_inverses();
                 }
             }, tail_tiles_b, prefix_b, cute::Int<kPrefetchPV ? 3 : 0>{},
                std::bool_constant<kDirectCaPipeline && prefetch_next>{}, finish_normalizer);
@@ -2625,7 +2738,81 @@ __device__ __forceinline__ void run_query_impl(
                              tile_count, correct_probability);
             }
         };
-        if constexpr (kStrictOnline) {
+        if constexpr (SplitKv) {
+            const int first_tile = 2 * split_cfg->start_pair;
+            const int end_tile = 2 * split_cfg->end_pair;
+            const int num_pairs = split_cfg->end_pair - split_cfg->start_pair;
+            if constexpr (kDirectCaPipeline && kExtraFP4) {
+                if (split_ca_start) {
+                    if constexpr (!TailWaveOnly) {
+                        __ppu_barrier_sync(0, kThreads, 1u);
+                    }
+                    summarize_direct_ca_tiles();
+                    if constexpr (!TailWaveOnly) {
+                        #pragma unroll
+                        for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
+                    }
+                    gather_direct_ca_tile(first_tile);
+                    const auto a0 = unpack_direct_ca_row(direct_ca_rows[0]);
+                    const auto a1 = unpack_direct_ca_row(direct_ca_rows[1]);
+                    cute::for_each(cute::make_seq<4>{}, [&](auto w) {
+                        expand_extra_word<0, decltype(w)::value>(k_bank(1), a0, fp4_lane_offset);
+                        expand_extra_word<1, decltype(w)::value>(k_bank(1), a1, fp4_lane_offset);
+                    });
+                    gather_direct_ca_tile(first_tile + 1);
+                    const auto b0 = unpack_direct_ca_row(direct_ca_rows[0]);
+                    const auto b1 = unpack_direct_ca_row(direct_ca_rows[1]);
+                    cute::for_each(cute::make_seq<4>{}, [&](auto w) {
+                        expand_extra_word<0, decltype(w)::value>(k_bank(2), b0, fp4_lane_offset);
+                        expand_extra_word<1, decltype(w)::value>(k_bank(2), b1, fp4_lane_offset);
+                    });
+                }
+            }
+            if constexpr (kDirectCaPipeline) {
+                if constexpr (TailWaveOnly) {
+                    if (num_pairs == 1) {
+                        process_pair_banks(first_tile, 1, 2, 0, std::false_type{}, std::true_type{},
+                                           end_tile, std::false_type{});
+                    } else if (num_pairs == 2) {
+                        process_pair_banks(first_tile, 1, 2, 0, std::true_type{}, std::true_type{},
+                                           end_tile, std::false_type{});
+                        process_pair_banks(first_tile + 2, 0, 1, 2, std::false_type{}, std::false_type{},
+                                           end_tile, std::false_type{});
+                    } else {
+                        process_ca(cute::Int<kTiles>{}, std::false_type{});
+                    }
+                } else {
+                    if (num_pairs == 1) {
+                        process_pair_banks(first_tile, 1, 2, 0, std::false_type{}, std::true_type{},
+                                           end_tile, std::false_type{});
+                    } else {
+                        process_pair_banks(first_tile, 1, 2, 0, std::true_type{}, std::true_type{},
+                                           end_tile, std::false_type{});
+                        int bank_a = 0, bank_b = 1, bank_c = 2;
+                        for (int f = first_tile + 2; f + 2 < end_tile; f += 2) {
+                            process_pair_banks(f, bank_a, bank_b, bank_c, std::true_type{}, std::false_type{},
+                                               end_tile, std::false_type{});
+                            const int retired_b = bank_b;
+                            bank_b = bank_a; bank_a = bank_c; bank_c = retired_b;
+                        }
+                        process_pair_banks(end_tile - 2, bank_a, bank_b, bank_c, std::false_type{}, std::false_type{},
+                                           end_tile, std::false_type{});
+                    }
+                }
+            } else {
+                if (num_pairs == 1) {
+                    process_pair(first_tile, 0, std::false_type{}, std::true_type{}, end_tile, std::false_type{});
+                } else {
+                    process_pair(first_tile, 0, std::true_type{}, std::true_type{}, end_tile, std::false_type{});
+                    int bank = 2;
+                    for (int f = first_tile + 2; f + 2 < end_tile; f += 2) {
+                        process_pair(f, bank, std::true_type{}, std::false_type{}, end_tile, std::false_type{});
+                        bank = bank == 0 ? 2 : bank - 1;
+                    }
+                    process_pair(end_tile - 2, bank, std::false_type{}, std::false_type{}, end_tile, std::false_type{});
+                }
+            }
+        } else if constexpr (kStrictOnline) {
             if constexpr (T::kHeadSplitSwa256) {
                 if (active_tiles == 2)
                     process_pair(0, 0, std::false_type{}, std::true_type{}, cute::Int<2>{}, std::false_type{});
@@ -2739,8 +2926,162 @@ __device__ __forceinline__ void run_query_impl(
         } else {
             process_ca(cute::Int<kTiles>{}, std::false_type{});
         }
+        if constexpr (SplitKv) {
+            if (split_cfg->num_parts > 1) {
+                const auto& sc = *split_scratch;
+                const int part_idx = split_cfg->part_idx;
+                const int num_parts = split_cfg->num_parts;
+                const int slot_base = split_cfg->slot_base;
+                const int slot = slot_base + part_idx;
+                auto *final_peer_sums = reinterpret_cast<float *>(wksp_buf + kRowAddressOffset);
+                __syncthreads();
+                if (n_pair == 0 && (lane & 3) == 0) {
+                    const float den = sum + final_peer_sums[score_head];
+                    const bool live = den > 0.f && isfinite(max_so_far);
+                    sc.lse_max[slot * kRows + score_head] = live ? max_so_far : -INFINITY;
+                    sc.lse_sum[slot * kRows + score_head] = live ? den : 0.f;
+                }
+                int* is_last_smem = reinterpret_cast<int*>(wksp_buf);
+                bool did_fast_last = false;
+                if constexpr (TailWaveOnly) {
+                    int* fast_last_smem = is_last_smem + 1;
+                    __syncthreads();
+                    if (tid == 0) {
+                        const int cur = atomicAdd(&sc.arrived[split_cfg->tail_row], 0);
+                        *fast_last_smem = (cur == num_parts - 1) ? 1 : 0;
+                    }
+                    __syncthreads();
+                    did_fast_last = (*fast_last_smem) != 0;
+                }
+                if (did_fast_last) {
+                    if (tid == 0) {
+                        __threadfence();
+                        sc.arrived[split_cfg->tail_row] = 0;
+                    }
+                    __syncthreads();
+                } else {
+                    float4* slot_acc4 = reinterpret_cast<float4*>(sc.acc) + int64_t(slot) * (16 * kThreads);
+                    {
+                        int vec = 0;
+                        #pragma unroll
+                        for (int g = 0; g < 2; ++g) {
+                            #pragma unroll
+                            for (int n = 0; n < 4; ++n) {
+                                slot_acc4[vec * kThreads + tid] = make_float4(
+                                    acc[g][n][0], acc[g][n][1], acc[g][n][2], acc[g][n][3]);
+                                ++vec;
+                                slot_acc4[vec * kThreads + tid] = make_float4(
+                                    acc[g][n][4], acc[g][n][5], acc[g][n][6], acc[g][n][7]);
+                                ++vec;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        __threadfence();
+                        const int prev = atomicAdd(&sc.arrived[split_cfg->tail_row], 1);
+                        *is_last_smem = (prev == num_parts - 1) ? 1 : 0;
+                    }
+                    __syncthreads();
+                    if (!(*is_last_smem)) return;
+                    if (tid == 0) sc.arrived[split_cfg->tail_row] = 0;
+                }
+
+                float* smem_w = reinterpret_cast<float*>(wksp_buf + 64);
+                float* smem_inv = smem_w + 5 * kRows;
+                if (tid < kRows) {
+                    float m_arr[5], s_arr[5];
+                    float M = -INFINITY;
+                    #pragma unroll
+                    for (int pr = 0; pr < 5; ++pr) {
+                        if (pr < num_parts) {
+                            const int sidx = (slot_base + pr) * kRows + tid;
+                            m_arr[pr] = hs64_ldcg_f32(&sc.lse_max[sidx]);
+                            s_arr[pr] = hs64_ldcg_f32(&sc.lse_sum[sidx]);
+                            if (s_arr[pr] > 0.f) M = fmaxf(M, m_arr[pr]);
+                        }
+                    }
+                    float S = 0.f;
+                    #pragma unroll
+                    for (int pr = 0; pr < 5; ++pr) {
+                        if (pr < num_parts) {
+                            const float w = (s_arr[pr] > 0.f && isfinite(M)) ? exp2f(m_arr[pr] - M) : 0.f;
+                            smem_w[pr * kRows + tid] = w;
+                            S = fmaf(s_arr[pr], w, S);
+                        }
+                    }
+                    const bool live = S > 0.f && isfinite(M);
+                    float inverse = 0.f;
+                    if (live) {
+                        const float sink_delta = p.attn_sink_ptr
+                            ? __ldg(p.attn_sink_ptr + tid) * kLog2E - M : -INFINITY;
+                        if (__builtin_expect(sink_delta > 126.f && isfinite(S), false)) {
+                            const float inverse_sink = exp2f(-sink_delta);
+                            inverse = __fdividef(inverse_sink, fmaf(S, inverse_sink, 1.f));
+                        } else {
+                            inverse = __fdividef(1.f, S + exp2f(sink_delta));
+                        }
+                    }
+                    smem_inv[tid] = inverse;
+                    auto* lse_out = reinterpret_cast<float*>(p.softmax_lse_ptr) + int64_t(query) * kRows;
+                    lse_out[tid] = live ? (log2f(S) + M) * kLn2 : INFINITY;
+                }
+                __syncthreads();
+
+                const int hbase = wg * 32 + (lane / 4);
+                float w_self[4];
+                #pragma unroll
+                for (int gr = 0; gr < 4; ++gr)
+                    w_self[gr] = smem_w[part_idx * kRows + hbase + gr * 8];
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    #pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        acc[g][n][0] *= w_self[2 * g];
+                        acc[g][n][1] *= w_self[2 * g];
+                        acc[g][n][2] *= w_self[2 * g + 1];
+                        acc[g][n][3] *= w_self[2 * g + 1];
+                        acc[g][n][4] *= w_self[2 * g];
+                        acc[g][n][5] *= w_self[2 * g];
+                        acc[g][n][6] *= w_self[2 * g + 1];
+                        acc[g][n][7] *= w_self[2 * g + 1];
+                    }
+                }
+                #pragma unroll 1
+                for (int pr = 0; pr < num_parts; ++pr) {
+                    if (pr == part_idx) continue;
+                    float wp[4];
+                    #pragma unroll
+                    for (int gr = 0; gr < 4; ++gr)
+                        wp[gr] = smem_w[pr * kRows + hbase + gr * 8];
+                    const float4* other_acc4 = reinterpret_cast<const float4*>(sc.acc) + int64_t(slot_base + pr) * (16 * kThreads);
+                    int vec = 0;
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        #pragma unroll
+                        for (int n = 0; n < 4; ++n) {
+                            const float4 v0 = hs64_ldcg_f32x4(&other_acc4[vec * kThreads + tid]);
+                            ++vec;
+                            const float4 v1 = hs64_ldcg_f32x4(&other_acc4[vec * kThreads + tid]);
+                            ++vec;
+                            acc[g][n][0] = fmaf(wp[2 * g],     v0.x, acc[g][n][0]);
+                            acc[g][n][1] = fmaf(wp[2 * g],     v0.y, acc[g][n][1]);
+                            acc[g][n][2] = fmaf(wp[2 * g + 1], v0.z, acc[g][n][2]);
+                            acc[g][n][3] = fmaf(wp[2 * g + 1], v0.w, acc[g][n][3]);
+                            acc[g][n][4] = fmaf(wp[2 * g],     v1.x, acc[g][n][4]);
+                            acc[g][n][5] = fmaf(wp[2 * g],     v1.y, acc[g][n][5]);
+                            acc[g][n][6] = fmaf(wp[2 * g + 1], v1.z, acc[g][n][6]);
+                            acc[g][n][7] = fmaf(wp[2 * g + 1], v1.w, acc[g][n][7]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int gr = 0; gr < 4; ++gr)
+                    output_normalizers[gr] = smem_inv[hbase + gr * 8];
+            }
+        }
         int output_lane;
-        if constexpr (kStrictOnline && kDirectCaPipeline) {
+        if constexpr (kStrictOnline && kDirectCaPipeline && !SplitKv) {
             const uint32_t output_tid = read_thread_index_late();
             output_lane = output_tid & 31;
         } else {
@@ -2849,7 +3190,14 @@ struct FusedHs64HeadSplitWiTraits : Packed {
     static constexpr bool kDirectBlockPairs = false;
     static constexpr bool kBranchlessBlock32 = false;
     static constexpr int kHeadSplitDirectValueLead = 6;
+    static constexpr int kHeadSplitDirectCaValueLead = 4;
     static constexpr int kHeadSplitNarrowValueLead = 3;
+    static constexpr bool kHeadSplitSplitPvLoop = false;
+    static constexpr int kHeadSplitCustomPrefixA = 0;
+    static constexpr bool kHeadSplitDirectStrictVote = false;
+    static constexpr bool kHeadSplitPreloadFirstP = false;
+    static constexpr bool kHeadSplitEarlyPvBLoadP = false;
+    static constexpr bool kHeadSplitRegBHighCg = false;
     static constexpr int  kHeadSplitExactHeadroom = 4;
     static constexpr bool kHeadSplitSwa256 = false;
     static constexpr bool kHeadSplitPreloadCa = false;
@@ -2904,22 +3252,32 @@ struct FusedHs64Fp8NarrowTraits : Base {
     static constexpr bool kHeadSplitFusedNorm = false;
 };
 
-template<typename Base, int CaPolicy = 7>
+template<typename Base, int CaPolicy = 7, int BucketGiB = 0,
+         bool SplitPvLoop = false, int PvDepth = 3, int QkbShift = 4,
+         bool RegBHigh = false, bool RegBHighCg = false>
 struct FusedHs64Fp8WideTraits : Base {
     static constexpr bool kHeadSplitPreloadCa = false;
     static constexpr bool kHeadSplitInterleaveSwa = true;
-    static constexpr bool kHeadSplitRegBHigh = false;
+    static constexpr bool kHeadSplitRegBHigh = RegBHigh;
+    static constexpr bool kHeadSplitRegBHighCg = RegBHighCg;
+    static constexpr int  kHeadSplitRegIssueC = RegBHigh ? 0 : 5;
     static constexpr bool kHeadSplitPipeExpand = true;
     static constexpr bool kHeadSplitSlimPre = true;
     static constexpr bool kHeadSplitWideDeeper = true;
-    static constexpr int  kHeadSplitWideBucketGiB = 0;
+    static constexpr int  kHeadSplitWideBucketGiB = BucketGiB;
     static constexpr bool kHeadSplitWideBucketAll = false;
     static constexpr int  kHeadSplitCaPolicy = CaPolicy;
     static constexpr bool kHeadSplitMicroTune = true;
     static constexpr bool kHeadSplitScopedInterQuery = true;
     static constexpr bool kHeadSplitFusedNorm = !Base::kPerTokenScale && !Base::kHeadSplitBf16Output;
     static constexpr bool kHeadSplitPipeWideQka = true;
-    static constexpr int  kHeadSplitWideQkbShift = 4;
+    static constexpr int  kHeadSplitWideQkbShift = QkbShift;
+    static constexpr bool kHeadSplitSplitPvLoop = SplitPvLoop;
+    static constexpr int  kHeadSplitNarrowValueLead = PvDepth;
+    static constexpr int  kHeadSplitCustomPrefixA = SplitPvLoop ? 3 : 0;
+    static constexpr bool kHeadSplitDirectStrictVote = SplitPvLoop;
+    static constexpr bool kHeadSplitPreloadFirstP = SplitPvLoop;
+    static constexpr bool kHeadSplitEarlyPvBLoadP = SplitPvLoop;
 };
 
 template<typename Base, int Headroom = 4>
@@ -2929,10 +3287,17 @@ struct FusedHs64ExactOnlineTraits : Base {
     static constexpr bool kHeadSplitFusedNorm = !Base::kPerTokenScale && !Base::kHeadSplitBf16Output;
 };
 
-template<typename Base>
+template<typename Base, int ValLead = 6, bool FusedNorm = Base::kHeadSplitFusedNorm>
 struct FusedHs64PeakValueLeadTraits : Base {
-    static constexpr int kHeadSplitDirectValueLead = 5;
+    static constexpr int kHeadSplitDirectValueLead = ValLead;
+    static constexpr int kHeadSplitDirectCaValueLead = ValLead;
     static constexpr bool kHeadSplitRotateDirectEarly = true;
+    static constexpr bool kHeadSplitFusedNorm = FusedNorm;
+};
+
+template<typename Base>
+struct FusedHs64FusedNormTraits : Base {
+    static constexpr bool kHeadSplitFusedNorm = true;
 };
 
 template<typename Base>
@@ -3605,6 +3970,179 @@ static void run_fused_hs64_direct_output(const OutputParams<false>& p, int grid_
     launch_fused_hs64_wi<T>(params, grid_rows, p.stream);
 }
 
+
+constexpr int kSmallSplitMaxRows = 19;
+constexpr int kSmallSplitMaxSlots = 40;
+
+static bool get_hs64_small_split_scratch(
+    int device, hggcStream_t stream,
+    flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch& out) {
+    using Scratch = flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch;
+    static std::mutex mu;
+    static std::map<std::pair<int, uintptr_t>, Scratch> cache;
+    const auto key = std::make_pair(device, reinterpret_cast<uintptr_t>(stream));
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        out = it->second;
+        return true;
+    }
+    hggcStreamCaptureStatus capture_status = hggcStreamCaptureStatusNone;
+    if (hggcStreamIsCapturing(stream, &capture_status) != hggcSuccess ||
+        capture_status != hggcStreamCaptureStatusNone) {
+        return false;
+    }
+    const size_t acc_bytes = size_t(kSmallSplitMaxSlots) * 16 * 512 * sizeof(float4);
+    const size_t lse_bytes = size_t(kSmallSplitMaxSlots) * 64 * sizeof(float);
+    const size_t arr_bytes = size_t(kSmallSplitMaxRows + 1) * sizeof(int);
+    const size_t total = acc_bytes + 2 * lse_bytes + 256 + arr_bytes;
+    void* raw = nullptr;
+    C10_CUDA_CHECK(hggcMalloc(&raw, total));
+    uint8_t* base = reinterpret_cast<uint8_t*>(raw);
+    Scratch sc{};
+    sc.acc = reinterpret_cast<float*>(base);
+    sc.lse_max = reinterpret_cast<float*>(base + acc_bytes);
+    sc.lse_sum = reinterpret_cast<float*>(base + acc_bytes + lse_bytes);
+    sc.arrived = reinterpret_cast<int*>(base + acc_bytes + 2 * lse_bytes + 256);
+    C10_CUDA_CHECK(hggcMemsetAsync(sc.arrived, 0, arr_bytes, stream));
+    cache[key] = sc;
+    out = sc;
+    return true;
+}
+
+template<typename T>
+__global__ void __launch_bounds__(512, 1, 1)
+fused_hs64_small_split_wi_kernel(
+    __grid_constant__ const typename T::FusedParams params,
+    __grid_constant__ const flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch scratch) {
+#if ACOMPUTE_VERSION >= 10500
+    extern __shared__ char wksp_buf[];
+    constexpr int kCores = kFusedHs64PackedSmCount<89>;
+    constexpr bool kDeeperPipeline = T::kHeadSplitFp8CaLookahead && (!T::kHeadSplitWideCa || T::kHeadSplitWideDeeper) && !T::kHeadSplitDirectCaPipeline;
+    const int P = min(5, kCores / params.b);
+    const int tr = blockIdx.z / P;
+    const int part_idx = blockIdx.z % P;
+    flashmla::dsa::hs64::head_split::Hs64SmallSplitConfig cfg{};
+    cfg.start_pair = (part_idx * 5) / P;
+    cfg.end_pair = ((part_idx + 1) * 5) / P;
+    cfg.part_idx = part_idx;
+    cfg.num_parts = P;
+    cfg.slot_base = tr * P;
+    cfg.tail_row = tr;
+    flashmla::dsa::hs64::head_split::run_query_impl<
+        T, T::kHeadSplitPreloadCa, true, kDeeperPipeline, false, true, true, false>(
+        params, tr, wksp_buf, &cfg, &scratch);
+#endif
+}
+
+template<typename T>
+__global__ void __launch_bounds__(512, 1, 1)
+fused_hs64_tail_wave_split_wi_kernel(
+    __grid_constant__ const typename T::FusedParams params,
+    __grid_constant__ const flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch scratch) {
+#if ACOMPUTE_VERSION >= 10500
+    extern __shared__ char wksp_buf[];
+    constexpr int kCores = kFusedHs64PackedSmCount<89>;
+    constexpr bool kDeeperPipeline = T::kHeadSplitFp8CaLookahead && (!T::kHeadSplitWideCa || T::kHeadSplitWideDeeper) && !T::kHeadSplitDirectCaPipeline;
+    const int c = blockIdx.z;
+    const int w = params.b / kCores;
+    const int r = params.b % kCores;
+    const int F = w * kCores;
+    const int P = min(5, kCores / max(1, r));
+    const int n_tasks = w + (c < r * P ? 1 : 0);
+
+    #pragma unroll 1
+    for (int t = 0; t < n_tasks; ++t) {
+        int query;
+        flashmla::dsa::hs64::head_split::Hs64SmallSplitConfig cfg{0, 5, 0, 1, 0, 0};
+        if (c < r) {
+            if (t < w) {
+                query = c * w + t;
+            } else {
+                query = F + c;
+                cfg.start_pair = 0; cfg.end_pair = 1;
+                cfg.part_idx = 0; cfg.num_parts = P;
+                cfg.slot_base = c * P; cfg.tail_row = c;
+            }
+        } else if (c < r * P) {
+            if (t == 0) {
+                const int tq = (c - r) / (P - 1);
+                const int sub = (c - r) % (P - 1);
+                query = F + tq;
+                cfg.start_pair = 1 + (sub * 4) / (P - 1);
+                cfg.end_pair = 1 + ((sub + 1) * 4) / (P - 1);
+                cfg.part_idx = sub + 1; cfg.num_parts = P;
+                cfg.slot_base = tq * P; cfg.tail_row = tq;
+            } else {
+                query = c * w + (t - 1);
+            }
+        } else {
+            query = c * w + t;
+        }
+        flashmla::dsa::hs64::head_split::run_query_impl<
+            T, T::kHeadSplitPreloadCa, true, kDeeperPipeline, false, true, true, true>(
+            params, query, wksp_buf, &cfg, &scratch);
+        if (t + 1 < n_tasks) {
+            flashmla::dsa::hs64::hs64_scoped_barrier_sync<
+                flashmla::dsa::hs64::Hs64BarrierScope::Shared>(0, T::NUM_THREADS);
+        }
+    }
+#endif
+}
+
+template<typename T>
+static bool try_launch_fused_hs64_tail_wave_split(
+    const typename T::FusedParams& params, hggcStream_t stream, int min_r, int max_w) {
+    constexpr int kCores = kFusedHs64PackedSmCount<89>;
+    const int w = params.b / kCores;
+    const int r = params.b % kCores;
+    if (w < 1 || w > max_w || r < min_r || r > 13) return false;
+    constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
+    const int device = get_current_device();
+    flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch sc{};
+    if (!get_hs64_small_split_scratch(device, stream, sc)) return false;
+    static std::mutex attr_mutex;
+    static std::set<int> configured_devices;
+    auto kernel = &fused_hs64_tail_wave_split_wi_kernel<T>;
+    {
+        std::lock_guard<std::mutex> lock(attr_mutex);
+        if (configured_devices.find(device) == configured_devices.end()) {
+            C10_CUDA_CHECK(hggcFuncSetAttribute(
+                kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            configured_devices.insert(device);
+        }
+    }
+    kernel<<<dim3(1, 1, kCores), T::NUM_THREADS, bytes, stream>>>(params, sc);
+    CHECK_CUDA_KERNEL_LAUNCH();
+    return true;
+}
+
+template<typename T>
+static bool try_launch_fused_hs64_small_split(
+    const typename T::FusedParams& params, hggcStream_t stream) {
+    if (params.b < 1 || params.b > kSmallSplitMaxRows) return false;
+    constexpr int kCores = kFusedHs64PackedSmCount<89>;
+    constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
+    const int device = get_current_device();
+    flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch sc{};
+    if (!get_hs64_small_split_scratch(device, stream, sc)) return false;
+    static std::mutex attr_mutex;
+    static std::set<int> configured_devices;
+    auto kernel = &fused_hs64_small_split_wi_kernel<T>;
+    {
+        std::lock_guard<std::mutex> lock(attr_mutex);
+        if (configured_devices.find(device) == configured_devices.end()) {
+            C10_CUDA_CHECK(hggcFuncSetAttribute(
+                kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            configured_devices.insert(device);
+        }
+    }
+    const int parts = std::min(5, kCores / params.b);
+    kernel<<<dim3(1, 1, parts * params.b), T::NUM_THREADS, bytes, stream>>>(params, sc);
+    CHECK_CUDA_KERNEL_LAUNCH();
+    return true;
+}
+
 template<typename T>
 static bool try_launch_direct_first_ca_b(
     const Params& p, const FusedHs64Params<T::kPerTokenScale>& params) {
@@ -3625,37 +4163,49 @@ static bool try_launch_direct_first_ca_b(
             uint64_t(params.extra_k_batch_stride) == uint64_t(params.extra_page_block_size) * 288;
         if (linear_kv && p.topk == 128 && p.extra_topk == 512 && has_aligned_hs64_query_inputs(params)) {
             constexpr int kCores = kFusedHs64PackedSmCount<89>;
-            constexpr uint64_t kFp4SmallCacheBytes = uint64_t{16} << 30;
-            constexpr uint64_t kFp4StridedBytesPerQuery = uint64_t{16} << 20;
+            constexpr uint64_t kFp4OneWaveMaxCacheBytes = uint64_t{4} << 30;
+            constexpr uint64_t kFp4MidNeighbor2MaxCacheBytes = uint64_t{36} << 30;
+            constexpr uint64_t kFp4MidNeighbor2MaxBytesPerQuery = uint64_t{6} << 20;
             const uint64_t cache_bytes =
                 uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
             if (params.topk_len_ptr && params.extra_topk_len_ptr) {
                 using DirectExact = FusedHs64ExactOnlineTraits<Direct, 4>;
                 if constexpr (!T::kHeadSplitBf16Output) {
-                    if (params.b >= 2 * kCores) {
-                        using DirectPeakBase = FusedHs64RegisterCaIndexTraits<
-                            FusedHs64PeakValueLeadTraits<DirectExact>>;
-                        using DirectCand = std::conditional_t<
-                            T::kPerTokenScale, DirectPeakBase, FusedHs64DirectBlockPairTraits<DirectPeakBase>>;
-                        if (params.b == 2 * kCores &&
-                            2 * params.extra_page_block_size == params.page_block_size &&
-                            cache_bytes <= kFp4SmallCacheBytes) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::BalancedQueryRanges, true>, true>(params, kCores, p.stream);
-                        } else if (cache_bytes > kFp4SmallCacheBytes &&
-                            cache_bytes > uint64_t(params.b) * kFp4StridedBytesPerQuery &&
-                            params.b >= 8 * kCores) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::WaveStrided8W, true>, true>(params, 8 * kCores, p.stream);
-                        } else if (cache_bytes > kFp4SmallCacheBytes || params.b >= 64 * kCores) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::LongBalancedQueryRanges, true>, true>(params, 3 * kCores, p.stream);
-                        } else {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
-                        }
-                        return true;
+                    using DirectPeakBase = FusedHs64RegisterCaIndexTraits<
+                        FusedHs64PeakValueLeadTraits<
+                            DirectExact,
+                            T::kPerTokenScale ? 5 : 6,
+                            T::kPerTokenScale ? true : DirectExact::kHeadSplitFusedNorm>>;
+                    using DirectCand = std::conditional_t<
+                        T::kPerTokenScale, DirectPeakBase, FusedHs64DirectBlockPairTraits<DirectPeakBase>>;
+                    using DirectLinear = std::conditional_t<
+                        T::kPerTokenScale,
+                        FusedHs64RegisterCaIndexTraits<FusedHs64PeakValueLeadTraits<DirectExact, 6, true>>,
+                        DirectCand>;
+                    using DirectTailBase = std::conditional_t<
+                        T::kPerTokenScale,
+                        FusedHs64FusedNormTraits<DirectExact>,
+                        FusedHs64DirectBlockPairTraits<DirectExact>>;
+                    using DirectNeighbor2 = FusedHs64NeighborCtaTraits<DirectCand, 2>;
+                    using DirectNeighbor3 = FusedHs64NeighborCtaTraits<DirectCand, 3>;
+                    if (params.b <= kSmallSplitMaxRows &&
+                        try_launch_fused_hs64_small_split<DirectCand>(params, p.stream)) {
+                    } else if (params.b < kCores) {
+                        launch_fused_hs64_wi<DirectLinear, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectLinear, Hs64QueryOrder::Linear, true>, true>(params, params.b, p.stream);
+                    } else if (try_launch_fused_hs64_tail_wave_split<DirectTailBase>(params, p.stream, 8, 3)) {
+                    } else if (cache_bytes <= kFp4OneWaveMaxCacheBytes || params.b < 24 * kCores) {
+                        launch_fused_hs64_wi<DirectNeighbor3, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectNeighbor3, Hs64QueryOrder::BalancedQueryRanges, true>, true>(params, kCores, p.stream);
+                    } else if (cache_bytes <= kFp4MidNeighbor2MaxCacheBytes &&
+                        cache_bytes < uint64_t(params.b) * kFp4MidNeighbor2MaxBytesPerQuery) {
+                        launch_fused_hs64_wi<DirectNeighbor2, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectNeighbor2, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
+                    } else {
+                        launch_fused_hs64_wi<DirectNeighbor3, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectNeighbor3, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
                     }
+                    return true;
                 }
                 launch_fused_hs64_wi<DirectExact, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                     DirectExact, Hs64QueryOrder::Linear, true>, true>(params, params.b, p.stream);
@@ -3690,7 +4240,7 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
     if constexpr (ExtraFP4 && !VariableTopk) {
         if (narrow_offsets) {
             using Direct = FusedHs64HeadSplitWiTraits<Packed, true, false, Bf16Output, true,
-                                                       false, !PerTokenScale && !Bf16Output>;
+                                                       false, !Bf16Output>;
             if (try_launch_direct_first_ca_b<Direct>(p, params)) return true;
         } else if constexpr (PerTokenScale) {
             using PackedDirect = FusedHs64HeadSplitWiTraits<Packed, true, true, false, true>;
@@ -3706,31 +4256,76 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
                         params.page_block_size, 528, flashmla::dsa::kHs64V41Fp8RowUnitBytes, params.k_batch_stride)) {
                     if constexpr (!VariableTopk) {
                         constexpr int kWideFp8LookaheadMinRows = 2 * kFusedHs64PackedSmCount<89>;
-                        if (params.b >= kWideFp8LookaheadMinRows && p.sm_scale > 0.f && p.sm_scale <= 1.f &&
+                        constexpr int kWideCores = kFusedHs64PackedSmCount<89>;
+                        const bool wide_tail_split_eligible = full_width && !Bf16Output &&
+                            params.b > kWideCores && params.b < 5 * kWideCores &&
+                            (params.b % kWideCores) >= 1 && (params.b % kWideCores) <= 13;
+                        if ((params.b >= kWideFp8LookaheadMinRows || (full_width && params.b <= kSmallSplitMaxRows) || wide_tail_split_eligible) &&
+                            p.sm_scale > 0.f && p.sm_scale <= 1.f &&
                             uint64_t(params.extra_k_batch_stride) == uint64_t(params.extra_page_block_size) * 528 &&
                             has_aligned_hs64_query_inputs(params)) {
+                            if constexpr (!Bf16Output) {
+                                if (full_width && (params.b <= kSmallSplitMaxRows || wide_tail_split_eligible)) {
+                                    using TightWideLookahead = FusedHs64HeadSplitWiTraits<
+                                        Packed, true, false, false, false, false, false, true, true, true, true>;
+                                    using WideBase7 = FusedHs64ExactOnlineTraits<
+                                        FusedHs64Fp8WideTraits<TightWideLookahead, 7, 0>, 4>;
+                                    using WideOpt7 = std::conditional_t<
+                                        PerTokenScale, WideBase7, FusedHs64DirectBlockPairTraits<WideBase7>>;
+                                    if (params.b <= kSmallSplitMaxRows &&
+                                        try_launch_fused_hs64_small_split<WideOpt7>(params, p.stream))
+                                        return true;
+                                    if (wide_tail_split_eligible &&
+                                        try_launch_fused_hs64_tail_wave_split<WideOpt7>(params, p.stream, 1, 4))
+                                        return true;
+                                }
+                            }
                             using TightWideLookahead = FusedHs64HeadSplitWiTraits<
                                 Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
                             constexpr int kCores = kFusedHs64PackedSmCount<89>;
-                            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{16} << 20;
+                            constexpr uint64_t kWideNeighborMaxBytesPerQuery = uint64_t{15} << 20;
+                            constexpr uint64_t kWideBucketBytesPerQuery = uint64_t{40} << 20;
+                            constexpr uint64_t kWideBucketTwoWaveBytesPerQuery = uint64_t{65} << 20;
                             const uint64_t cache_bytes =
                                 uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
-                            using WideBase7 = FusedHs64ExactOnlineTraits<FusedHs64Fp8WideTraits<TightWideLookahead, 7>, 4>;
-                            using WideOpt = std::conditional_t<
-                                PerTokenScale || Bf16Output,
-                                WideBase7,
-                                FusedHs64DirectBlockPairTraits<WideBase7>>;
-                            if (cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery &&
-                                params.b >= 8 * kCores) {
-                                launch_fused_hs64_wi<WideOpt,
+                            const int waves = params.b >= 8 * kCores
+                                ? 4 : std::max(1, params.b / (2 * kCores));
+                            if (params.b >= 1024 && cache_bytes < uint64_t(params.b) * kWideNeighborMaxBytesPerQuery) {
+                                using WidePeakBase = FusedHs64ExactOnlineTraits<
+                                    FusedHs64Fp8WideTraits<TightWideLookahead, 7, 80, true, 5, 0, true, true>, 6>;
+                                using WidePeakOpt = std::conditional_t<
+                                    PerTokenScale || Bf16Output,
+                                    WidePeakBase,
+                                    FusedHs64DirectBlockPairTraits<FusedHs64UnfusedNormTraits<WidePeakBase>>>;
+                                using WidePeakN3 = FusedHs64NeighborCtaTraits<WidePeakOpt, 3>;
+                                launch_fused_hs64_wi<WidePeakN3,
                                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                        WideOpt, Hs64QueryOrder::WaveStrided8W, true>, true>(
-                                    params, 8 * kCores, p.stream);
+                                        WidePeakN3, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                                    params, kCores, p.stream);
+                            } else if (cache_bytes >= uint64_t(params.b) * kWideBucketBytesPerQuery) {
+                                using WideBase7Bkt = FusedHs64ExactOnlineTraits<
+                                    FusedHs64Fp8WideTraits<TightWideLookahead, 7, 80, true, 6, 2>, 4>;
+                                using WideOpt7Bkt = std::conditional_t<
+                                    PerTokenScale || Bf16Output,
+                                    WideBase7Bkt,
+                                    FusedHs64DirectBlockPairTraits<WideBase7Bkt>>;
+                                const int bkt_waves = (cache_bytes >= uint64_t(params.b) * kWideBucketTwoWaveBytesPerQuery)
+                                    ? std::min(waves, 2) : waves;
+                                launch_fused_hs64_wi<WideOpt7Bkt,
+                                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                                        WideOpt7Bkt, Hs64QueryOrder::WaveStrided8W, true>, true>(
+                                    params, bkt_waves * kCores, p.stream);
                             } else {
-                                launch_fused_hs64_wi<WideOpt,
+                                using WideBase7 = FusedHs64ExactOnlineTraits<
+                                    FusedHs64Fp8WideTraits<TightWideLookahead, 7, 0>, 4>;
+                                using WideOpt7 = std::conditional_t<
+                                    PerTokenScale || Bf16Output,
+                                    WideBase7,
+                                    FusedHs64DirectBlockPairTraits<WideBase7>>;
+                                launch_fused_hs64_wi<WideOpt7,
                                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                        WideOpt, Hs64QueryOrder::UpperFourWaveRanges, true>, true>(
-                                    params, 4 * kCores, p.stream);
+                                        WideOpt7, Hs64QueryOrder::WaveStrided8W, true>, true>(
+                                    params, waves * kCores, p.stream);
                             }
                             return true;
                         }
@@ -3757,65 +4352,99 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
         return true;
     }
     if constexpr (!ExtraFP4 && !VariableTopk) {
-        if (p.extra_topk > 0 && params.b >= kFp8LookaheadMinRows && p.sm_scale > 0.f && p.sm_scale <= 1.f &&
+        if (p.extra_topk > 0 && (params.b >= kFp8LookaheadMinRows || full_width) &&
+            p.sm_scale > 0.f && p.sm_scale <= 1.f &&
             has_aligned_hs64_query_inputs(params)) {
             using StreamWithLengths = FusedHs64HeadSplitWiTraits<
                 Packed, true, false, Bf16Output, false, false, false, false, true, true>;
+            using TightWideLookahead = FusedHs64HeadSplitWiTraits<
+                Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
+            using WideBase7 = FusedHs64ExactOnlineTraits<
+                FusedHs64Fp8WideTraits<TightWideLookahead, 7, 0>, 4>;
+            using WideOpt7 = std::conditional_t<
+                PerTokenScale || Bf16Output,
+                WideBase7,
+                FusedHs64DirectBlockPairTraits<WideBase7>>;
+            using WidePeakBase = FusedHs64ExactOnlineTraits<
+                FusedHs64Fp8WideTraits<TightWideLookahead, 7, 80, true, 5, 0, true, true>, 6>;
+            using WidePeakOpt = std::conditional_t<
+                PerTokenScale || Bf16Output,
+                WidePeakBase,
+                FusedHs64DirectBlockPairTraits<FusedHs64UnfusedNormTraits<WidePeakBase>>>;
+            using WidePeakN3 = FusedHs64NeighborCtaTraits<WidePeakOpt, 3>;
+            using NarrowOpt = FusedHs64ExactOnlineTraits<
+                FusedHs64Fp8NarrowTraits<FusedHs64CaTailPublishTraits<StreamWithLengths>>, 4>;
+            using NarrowPeak = std::conditional_t<
+                PerTokenScale || Bf16Output,
+                FusedHs64NeighborCtaTraits<NarrowOpt, 3>,
+                FusedHs64NeighborCtaTraits<
+                    FusedHs64BranchlessBlock32Traits<FusedHs64UnfusedNormTraits<NarrowOpt>>, 3>>;
             constexpr int kCores = kFusedHs64PackedSmCount<89>;
             constexpr uint64_t kMidWideMinCacheBytes = uint64_t{2} << 30;
-            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{9} << 20;
-            constexpr uint64_t kNarrowTwoWaveMaxCacheBytes = uint64_t{12} << 30;
+            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{15} << 20;
             const uint64_t cache_bytes =
                 uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
             const bool tight_pitch =
                 uint64_t(params.extra_k_batch_stride) == uint64_t(params.extra_page_block_size) * 528;
-            if (tight_pitch && cache_bytes >= kMidWideMinCacheBytes &&
-                cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
-                using TightWideLookahead = FusedHs64HeadSplitWiTraits<
-                    Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
-                using WideBase3 = FusedHs64ExactOnlineTraits<FusedHs64Fp8WideTraits<TightWideLookahead, 3>, 4>;
-                using WideOpt = std::conditional_t<
-                    PerTokenScale || Bf16Output,
-                    WideBase3,
-                    FusedHs64DirectBlockPairTraits<WideBase3>>;
-                const int waves = std::max(1, std::min(8, params.b / (4 * kCores)));
-                launch_fused_hs64_wi<WideOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        WideOpt, Hs64QueryOrder::WaveStrided8W, true>, true>(
-                    params, waves * kCores, p.stream);
-                return true;
+            if (params.b < kCores) {
+                if constexpr (!Bf16Output) {
+                    if (tight_pitch) {
+                        if (full_width && params.b <= kSmallSplitMaxRows &&
+                            try_launch_fused_hs64_small_split<WideOpt7>(params, p.stream)) {
+                            return true;
+                        }
+                        launch_fused_hs64_wi<WideOpt7,
+                            &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                                WideOpt7, Hs64QueryOrder::Linear, true>, true>(
+                            params, params.b, p.stream);
+                        return true;
+                    }
+                }
             }
-            using NarrowOpt = FusedHs64ExactOnlineTraits<
-                FusedHs64Fp8NarrowTraits<FusedHs64CaTailPublishTraits<StreamWithLengths>>, 4>;
-            if (params.b < 16 * kCores) {
-                launch_fused_hs64_wi<NarrowOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
-                    params, kCores, p.stream);
-            } else if (cache_bytes <= kNarrowTwoWaveMaxCacheBytes) {
-                if (params.b >= 4096) {
-                    using NarrowPeak = std::conditional_t<
-                        PerTokenScale || Bf16Output,
-                        FusedHs64NeighborCtaTraits<NarrowOpt, 3>,
-                        FusedHs64NeighborCtaTraits<
-                            FusedHs64BranchlessBlock32Traits<FusedHs64UnfusedNormTraits<NarrowOpt>>, 3>>;
-                    launch_fused_hs64_wi<NarrowPeak,
-                        &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                            NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
-                        params, kCores, p.stream);
+            if constexpr (!Bf16Output) {
+                if (full_width && tight_pitch &&
+                    try_launch_fused_hs64_tail_wave_split<WideOpt7>(params, p.stream, 1, 4)) {
                     return true;
                 }
-                launch_fused_hs64_wi<NarrowOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(
-                    params, 2 * kCores, p.stream);
-            } else {
-                launch_fused_hs64_wi<NarrowOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::LongBalancedQueryRanges, true>, true>(
-                    params, 3 * kCores, p.stream);
             }
-            return true;
+            if (params.b < kCores) {
+                // Non-tight-pitch or BF16 output falls through below.
+            } else if (params.b < kFp8LookaheadMinRows) {
+                if constexpr (!PerTokenScale && !Bf16Output) {
+                    if (tight_pitch) {
+                        launch_fused_hs64_wi<WideOpt7,
+                            &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                                WideOpt7, Hs64QueryOrder::Linear, true>, true>(
+                            params, params.b, p.stream);
+                        return true;
+                    }
+                }
+                launch_fused_hs64_wi<NarrowPeak,
+                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                        NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                    params, kCores, p.stream);
+                return true;
+            } else if (tight_pitch && cache_bytes >= kMidWideMinCacheBytes &&
+                cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
+                const int waves = std::max(1, std::min(8, params.b / (8 * kCores)));
+                launch_fused_hs64_wi<WideOpt7,
+                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                        WideOpt7, Hs64QueryOrder::WaveStrided8W, true>, true>(
+                    params, waves * kCores, p.stream);
+                return true;
+            } else if (tight_pitch) {
+                launch_fused_hs64_wi<WidePeakN3,
+                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                        WidePeakN3, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                    params, kCores, p.stream);
+                return true;
+            } else {
+                launch_fused_hs64_wi<NarrowPeak,
+                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                        NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                    params, kCores, p.stream);
+                return true;
+            }
         }
     }
     if constexpr (Bf16Output && ExtraFP4 && !VariableTopk) {
