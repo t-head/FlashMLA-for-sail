@@ -2904,7 +2904,7 @@ struct FusedHs64Fp8NarrowTraits : Base {
     static constexpr bool kHeadSplitFusedNorm = false;
 };
 
-template<typename Base, int CaPolicy = 7>
+template<typename Base, int CaPolicy = 7, int BucketGiB = 0>
 struct FusedHs64Fp8WideTraits : Base {
     static constexpr bool kHeadSplitPreloadCa = false;
     static constexpr bool kHeadSplitInterleaveSwa = true;
@@ -2912,7 +2912,7 @@ struct FusedHs64Fp8WideTraits : Base {
     static constexpr bool kHeadSplitPipeExpand = true;
     static constexpr bool kHeadSplitSlimPre = true;
     static constexpr bool kHeadSplitWideDeeper = true;
-    static constexpr int  kHeadSplitWideBucketGiB = 0;
+    static constexpr int  kHeadSplitWideBucketGiB = BucketGiB;
     static constexpr bool kHeadSplitWideBucketAll = false;
     static constexpr int  kHeadSplitCaPolicy = CaPolicy;
     static constexpr bool kHeadSplitMicroTune = true;
@@ -3632,30 +3632,29 @@ static bool try_launch_direct_first_ca_b(
             if (params.topk_len_ptr && params.extra_topk_len_ptr) {
                 using DirectExact = FusedHs64ExactOnlineTraits<Direct, 4>;
                 if constexpr (!T::kHeadSplitBf16Output) {
-                    if (params.b >= 2 * kCores) {
-                        using DirectPeakBase = FusedHs64RegisterCaIndexTraits<
-                            FusedHs64PeakValueLeadTraits<DirectExact>>;
-                        using DirectCand = std::conditional_t<
-                            T::kPerTokenScale, DirectPeakBase, FusedHs64DirectBlockPairTraits<DirectPeakBase>>;
-                        if (params.b == 2 * kCores &&
-                            2 * params.extra_page_block_size == params.page_block_size &&
-                            cache_bytes <= kFp4SmallCacheBytes) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::BalancedQueryRanges, true>, true>(params, kCores, p.stream);
-                        } else if (cache_bytes > kFp4SmallCacheBytes &&
-                            cache_bytes > uint64_t(params.b) * kFp4StridedBytesPerQuery &&
-                            params.b >= 8 * kCores) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::WaveStrided8W, true>, true>(params, 8 * kCores, p.stream);
-                        } else if (cache_bytes > kFp4SmallCacheBytes || params.b >= 64 * kCores) {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::LongBalancedQueryRanges, true>, true>(params, 3 * kCores, p.stream);
-                        } else {
-                            launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                DirectCand, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
-                        }
-                        return true;
+                    using DirectPeakBase = FusedHs64RegisterCaIndexTraits<
+                        FusedHs64PeakValueLeadTraits<DirectExact>>;
+                    using DirectCand = std::conditional_t<
+                        T::kPerTokenScale, DirectPeakBase, FusedHs64DirectBlockPairTraits<DirectPeakBase>>;
+                    if (params.b < kCores) {
+                        launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectCand, Hs64QueryOrder::Linear, true>, true>(params, params.b, p.stream);
+                    } else if (params.b < 4 * kCores && cache_bytes <= kFp4SmallCacheBytes) {
+                        launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectCand, Hs64QueryOrder::BalancedQueryRanges, true>, true>(params, kCores, p.stream);
+                    } else if (cache_bytes > kFp4SmallCacheBytes &&
+                        cache_bytes > uint64_t(params.b) * kFp4StridedBytesPerQuery &&
+                        params.b >= 8 * kCores) {
+                        launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectCand, Hs64QueryOrder::WaveStrided8W, true>, true>(params, 8 * kCores, p.stream);
+                    } else if (cache_bytes > kFp4SmallCacheBytes || params.b >= 64 * kCores) {
+                        launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectCand, Hs64QueryOrder::LongBalancedQueryRanges, true>, true>(params, 3 * kCores, p.stream);
+                    } else {
+                        launch_fused_hs64_wi<DirectCand, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                            DirectCand, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
                     }
+                    return true;
                 }
                 launch_fused_hs64_wi<DirectExact, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                     DirectExact, Hs64QueryOrder::Linear, true>, true>(params, params.b, p.stream);
@@ -3712,24 +3711,33 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
                             using TightWideLookahead = FusedHs64HeadSplitWiTraits<
                                 Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
                             constexpr int kCores = kFusedHs64PackedSmCount<89>;
-                            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{16} << 20;
+                            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{9} << 20;
                             const uint64_t cache_bytes =
                                 uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
-                            using WideBase7 = FusedHs64ExactOnlineTraits<FusedHs64Fp8WideTraits<TightWideLookahead, 7>, 4>;
-                            using WideOpt = std::conditional_t<
+                            using WideBase3Bkt = FusedHs64ExactOnlineTraits<
+                                FusedHs64Fp8WideTraits<TightWideLookahead, 3, 80>, 4>;
+                            using WideOpt3Bkt = std::conditional_t<
                                 PerTokenScale || Bf16Output,
-                                WideBase7,
-                                FusedHs64DirectBlockPairTraits<WideBase7>>;
-                            if (cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery &&
-                                params.b >= 8 * kCores) {
-                                launch_fused_hs64_wi<WideOpt,
+                                WideBase3Bkt,
+                                FusedHs64DirectBlockPairTraits<WideBase3Bkt>>;
+                            if (cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
+                                const int waves = params.b >= 8 * kCores
+                                    ? 8 : std::max(1, params.b / (4 * kCores));
+                                launch_fused_hs64_wi<WideOpt3Bkt,
                                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                        WideOpt, Hs64QueryOrder::WaveStrided8W, true>, true>(
-                                    params, 8 * kCores, p.stream);
+                                        WideOpt3Bkt, Hs64QueryOrder::WaveStrided8W, true>, true>(
+                                    params, waves * kCores, p.stream);
                             } else {
-                                launch_fused_hs64_wi<WideOpt,
+                                using WideBase3 = FusedHs64ExactOnlineTraits<
+                                    FusedHs64Fp8WideTraits<TightWideLookahead, 3, 0>, 4>;
+                                using WideOpt3 = std::conditional_t<
+                                    PerTokenScale || Bf16Output,
+                                    WideBase3,
+                                    FusedHs64DirectBlockPairTraits<WideBase3>>;
+                                using WideNeighbor3 = FusedHs64NeighborCtaTraits<WideOpt3, 3>;
+                                launch_fused_hs64_wi<WideNeighbor3,
                                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                                        WideOpt, Hs64QueryOrder::UpperFourWaveRanges, true>, true>(
+                                        WideNeighbor3, Hs64QueryOrder::UpperFourWaveRanges, true>, true>(
                                     params, 4 * kCores, p.stream);
                             }
                             return true;
@@ -3757,65 +3765,73 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
         return true;
     }
     if constexpr (!ExtraFP4 && !VariableTopk) {
-        if (p.extra_topk > 0 && params.b >= kFp8LookaheadMinRows && p.sm_scale > 0.f && p.sm_scale <= 1.f &&
+        if (p.extra_topk > 0 && (params.b >= kFp8LookaheadMinRows || full_width) &&
+            p.sm_scale > 0.f && p.sm_scale <= 1.f &&
             has_aligned_hs64_query_inputs(params)) {
             using StreamWithLengths = FusedHs64HeadSplitWiTraits<
                 Packed, true, false, Bf16Output, false, false, false, false, true, true>;
+            using TightWideLookahead = FusedHs64HeadSplitWiTraits<
+                Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
+            using WideBase3 = FusedHs64ExactOnlineTraits<
+                FusedHs64Fp8WideTraits<TightWideLookahead, 3, 0>, 4>;
+            using WideOpt3 = std::conditional_t<
+                PerTokenScale || Bf16Output,
+                WideBase3,
+                FusedHs64DirectBlockPairTraits<WideBase3>>;
+            using NarrowOpt = FusedHs64ExactOnlineTraits<
+                FusedHs64Fp8NarrowTraits<FusedHs64CaTailPublishTraits<StreamWithLengths>>, 4>;
+            using NarrowPeak = std::conditional_t<
+                PerTokenScale || Bf16Output,
+                FusedHs64NeighborCtaTraits<NarrowOpt, 3>,
+                FusedHs64NeighborCtaTraits<
+                    FusedHs64BranchlessBlock32Traits<FusedHs64UnfusedNormTraits<NarrowOpt>>, 3>>;
             constexpr int kCores = kFusedHs64PackedSmCount<89>;
             constexpr uint64_t kMidWideMinCacheBytes = uint64_t{2} << 30;
-            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{9} << 20;
-            constexpr uint64_t kNarrowTwoWaveMaxCacheBytes = uint64_t{12} << 30;
+            constexpr uint64_t kWideStridedBytesPerQuery = uint64_t{7} << 20;
             const uint64_t cache_bytes =
                 uint64_t(params.extra_num_blocks) * params.extra_k_batch_stride;
             const bool tight_pitch =
                 uint64_t(params.extra_k_batch_stride) == uint64_t(params.extra_page_block_size) * 528;
-            if (tight_pitch && cache_bytes >= kMidWideMinCacheBytes &&
-                cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
-                using TightWideLookahead = FusedHs64HeadSplitWiTraits<
-                    Packed, true, false, Bf16Output, false, false, false, true, true, true, true>;
-                using WideBase3 = FusedHs64ExactOnlineTraits<FusedHs64Fp8WideTraits<TightWideLookahead, 3>, 4>;
-                using WideOpt = std::conditional_t<
-                    PerTokenScale || Bf16Output,
-                    WideBase3,
-                    FusedHs64DirectBlockPairTraits<WideBase3>>;
-                const int waves = std::max(1, std::min(8, params.b / (4 * kCores)));
-                launch_fused_hs64_wi<WideOpt,
+            if (params.b < kCores) {
+                if constexpr (!Bf16Output) {
+                    if (tight_pitch) {
+                        launch_fused_hs64_wi<WideOpt3,
+                            &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                                WideOpt3, Hs64QueryOrder::Linear, true>, true>(
+                            params, params.b, p.stream);
+                        return true;
+                    }
+                }
+            } else if (params.b < kFp8LookaheadMinRows) {
+                if constexpr (!PerTokenScale && !Bf16Output) {
+                    if (tight_pitch) {
+                        launch_fused_hs64_wi<WideOpt3,
+                            &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                                WideOpt3, Hs64QueryOrder::Linear, true>, true>(
+                            params, params.b, p.stream);
+                        return true;
+                    }
+                }
+                launch_fused_hs64_wi<NarrowPeak,
                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        WideOpt, Hs64QueryOrder::WaveStrided8W, true>, true>(
+                        NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                    params, kCores, p.stream);
+                return true;
+            } else if (tight_pitch && cache_bytes >= kMidWideMinCacheBytes &&
+                cache_bytes >= uint64_t(params.b) * kWideStridedBytesPerQuery) {
+                const int waves = std::max(1, std::min(8, params.b / (8 * kCores)));
+                launch_fused_hs64_wi<WideOpt3,
+                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
+                        WideOpt3, Hs64QueryOrder::WaveStrided8W, true>, true>(
                     params, waves * kCores, p.stream);
                 return true;
-            }
-            using NarrowOpt = FusedHs64ExactOnlineTraits<
-                FusedHs64Fp8NarrowTraits<FusedHs64CaTailPublishTraits<StreamWithLengths>>, 4>;
-            if (params.b < 16 * kCores) {
-                launch_fused_hs64_wi<NarrowOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
-                    params, kCores, p.stream);
-            } else if (cache_bytes <= kNarrowTwoWaveMaxCacheBytes) {
-                if (params.b >= 4096) {
-                    using NarrowPeak = std::conditional_t<
-                        PerTokenScale || Bf16Output,
-                        FusedHs64NeighborCtaTraits<NarrowOpt, 3>,
-                        FusedHs64NeighborCtaTraits<
-                            FusedHs64BranchlessBlock32Traits<FusedHs64UnfusedNormTraits<NarrowOpt>>, 3>>;
-                    launch_fused_hs64_wi<NarrowPeak,
-                        &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                            NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
-                        params, kCores, p.stream);
-                    return true;
-                }
-                launch_fused_hs64_wi<NarrowOpt,
-                    &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(
-                    params, 2 * kCores, p.stream);
             } else {
-                launch_fused_hs64_wi<NarrowOpt,
+                launch_fused_hs64_wi<NarrowPeak,
                     &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                        NarrowOpt, Hs64QueryOrder::LongBalancedQueryRanges, true>, true>(
-                    params, 3 * kCores, p.stream);
+                        NarrowPeak, Hs64QueryOrder::BalancedQueryRanges, true>, true>(
+                    params, kCores, p.stream);
+                return true;
             }
-            return true;
         }
     }
     if constexpr (Bf16Output && ExtraFP4 && !VariableTopk) {
