@@ -7,14 +7,6 @@ template void run_flash_sparse_prefill_fwd_wg<cutlass::bfloat16_t, 89, 512>(Spar
 namespace flashmla::sparse_prefill::wipc {
 
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
-__global__ void __launch_bounds__(512, 1, 1)
-flash_sparse_prefill_fwd_kernel(__grid_constant__ const WipcParams params) {
-#if ACOMPUTE_VERSION >= 10500
-    wipc_prefill_body<HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64>(params);
-#endif
-}
-
-template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {
     using Plan = WipcSmemPlan<HEAD_DIM, false, false, false, H_Q_STATIC>;
     const int device = get_current_device();
