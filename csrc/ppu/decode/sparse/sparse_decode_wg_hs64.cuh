@@ -6683,8 +6683,11 @@ __forceinline__ __device__ void hs64_attention(
                 }
                 else if constexpr (kHs64FusedDirectQueries<T> || kV40CompleteQueries<T>)
                     extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
-                ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
             }
+            // Packed 256 also serves SWA alone. Its second pair of tiles
+            // belongs to the main cache even when no extra pool is present.
+            if (kPackedMain<T> == 256 || params.extra_topk >= 0)
+                ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
         }
         const int total_k = seqlen_kpad + cute::round_up(extra_seqlen_k, kBlockN * 2);
         const int start_block_idx = kFixedPrefillBlocks != 0 ? 0
@@ -8021,8 +8024,15 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                 ? sparse_decode_hs64_v41_kv_offsets_fit_u32<true>(params, T::kExtraFP4)
                 : sparse_decode_hs64_kv_offsets_fit_u32(params));
         if (!narrow) {
+            // Wide FP8 rows reuse the batch kernel with or without extra KV.
+            // With the single-row grid (grid.z == b), its loop runs once.
+            constexpr bool single_fp8 = std::is_same_v<T,
+                Hs64PackedFp8ExtraWorklist<128, Hs64Worklist::Single>>;
+            using Wide = std::conditional_t<single_fp8,
+                Hs64PackedFp8ExtraWorklist<128, Hs64Worklist::Batch>, T>;
+            static_assert(sizeof(typename Wide::SharedMemoryPlan) == sizeof(typename T::SharedMemoryPlan));
             mla_kernel = &flash_sparse_decode_wg_kernel_hs64<
-                Hs64KvOffsetTraits<T, typename T::index_t>, AllowExtra>;
+                Hs64KvOffsetTraits<Wide, typename T::index_t>, AllowExtra || single_fp8>;
             if constexpr (T::kV41FP8 && kPackedMain<T> == 0) {
                 if (sparse_decode_hs64_v41_kv_offsets_fit_u32<false>(params, T::kExtraFP4)) {
                     mla_kernel = &flash_sparse_decode_wg_kernel_hs64<Hs64RowUnitOffsetTraits<T>, AllowExtra>;

@@ -70,6 +70,182 @@ def _cuda_case(dtype):
 
 
 @torch.inference_mode()
+def test_v41_fp8_decode_large_scales():
+    """One live token per query, rotating through all ten 64-token tiles."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("V4.1 SM89 head-split decode")
+    with _cuda_case(torch.bfloat16):
+        b, sq = 26, 3
+        q = torch.zeros(b, sq, 64, 512)
+        cache = torch.zeros(1, 128, 1, 528, dtype=torch.uint8)
+        # Mix signs, zeros and subnormals so this also checks the order of
+        # column pairs after the four-lane transpose. Exclude E4M3 NaNs.
+        codes = torch.arange(256, dtype=torch.uint8).repeat(2)
+        codes[(codes & 0x7f) == 0x7f] = 0
+        cache[0, 0, 0, :512] = codes
+        cache[0, 0, 0, 512:] = torch.arange(127, 143, dtype=torch.uint8)
+        cache = cache.view(torch.float8_e4m3fn)
+        ids = torch.full((b * sq, 640), -1, dtype=torch.int32)
+        row = torch.arange(b * sq)
+        ids[row, (row % 10) * 64] = 0
+        main, extra = ids.view(b, sq, 640).split([128, 512], dim=-1)
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, cache, None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            is_fp8_kvcache=True, indices=main.contiguous(),
+            extra_k_cache=cache.view(2, 64, 1, 528),
+            extra_indices_in_kvcache=extra.contiguous(),
+        )
+        scales = (2 ** torch.arange(16)).float().repeat_interleave(32)
+        expected = (codes.view(torch.float8_e4m3fn).float() * scales).to(out.dtype)
+        torch.testing.assert_close(out, expected.expand_as(out), atol=0, rtol=0)
+        torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_v41_fp8_decode_256_window():
+    """Check both pools, especially the tail of a flattened verify window."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("V4.1 SM89 head-split decode")
+    with _cuda_case(torch.bfloat16):
+        slots = [0, 63, 64, 127, 128, 129, 133, 143, 144, 191, 192, 193, 255]
+        slots += [256 + 64 * i for i in range(8)] + [767]
+        batch = 4 * len(slots)
+        q = torch.zeros(batch, 1, 64, 512)
+        cache = torch.zeros(1, 256, 1, 528, dtype=torch.uint8)
+        extra = torch.zeros(8, 64, 1, 528, dtype=torch.uint8)
+        # Different signs distinguish equal indices in the two physical pools.
+        for pool, code in [(cache, 0x38), (extra, 0xb8)]:
+            pool[0, 0, 0, :512] = code
+            pool[0, 0, 0, 512:] = torch.arange(127, 143, dtype=torch.uint8)
+        slot = torch.tensor(slots * 4)
+        rows = torch.arange(batch)
+        ids = torch.full((batch, 768), -1, dtype=torch.int32)
+        scales = (2 ** torch.arange(16)).repeat_interleave(32)
+
+        def check(expected, count, main_len=None, extra_len=None):
+            out, lse = flash_mla.flash_mla_with_kvcache(
+                q, cache.view(torch.float8_e4m3fn), None, None, 512,
+                flash_mla.get_mla_metadata()[0], None, is_fp8_kvcache=True,
+                indices=ids[:, None, :256], topk_length=main_len,
+                extra_k_cache=extra.view(torch.float8_e4m3fn),
+                extra_indices_in_kvcache=ids[:, None, 256:], extra_topk_length=extra_len,
+            )
+            expected = expected.view(batch, 1, 1, 1) * scales
+            torch.testing.assert_close(out, expected.to(out.dtype).expand_as(out), atol=0, rtol=0)
+            torch.testing.assert_close(lse, torch.full_like(lse, math.log(count)), atol=1e-6, rtol=0)
+
+        ids[rows, slot] = 0
+        # One live row. Both lengths must also mask positive indices just
+        # beyond the window, including the case of an empty unused pool.
+        main_len = torch.where(slot < 256, slot + 1, 0)
+        extra_len = torch.where(slot >= 256, slot - 255, 0)
+        for start, length, cap in [(0, main_len, 256), (256, extra_len, 512)]:
+            valid = length < cap
+            ids[rows[valid], start + length[valid]] = 0
+        check(torch.where(slot < 256, 1, -1), 1, main_len.int(), extra_len.int())
+
+        # A two-token row triggers probability refinement. The first
+        # compressed pair can also be the last, so the residual and the
+        # inverse normalizer must be live at the same time.
+        ids.fill_(-1)
+        ids[:, 256:258] = 0
+        ids[1::2, 0] = 0
+        main_len = (rows % 2).int()
+        check(main_len - 1, 2, main_len, 2 - main_len)
+
+        # Without length tensors, both sides of the pool boundary are live.
+        ids.fill_(-1)
+        ids[:, 255:257] = 0
+        check(torch.zeros_like(rows), 2)
+
+
+@torch.inference_mode()
+def test_v41_fp8_decode_swa_tail():
+    """The last two tiles of a long SWA row still use the main cache."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("V4.1 SM89 packed decode")
+    with _cuda_case(torch.bfloat16):
+        lengths = torch.tensor([1, 128, 129, 144, 145, 192, 193, 256] * 6, dtype=torch.int32)
+        batch = lengths.numel()
+        q = torch.zeros(batch, 2, 64, 512)
+        cache = torch.zeros(2, 256, 1, 528, dtype=torch.uint8)
+        cache[0, :, :, :512] = 0x38
+        cache[1, :, :, :512] = 0xb8
+        cache[..., 512:] = 127
+        ids = torch.full((batch, 2, 256), -1, dtype=torch.int32)
+        rows = torch.arange(batch)
+        ids[rows, 0, lengths - 1] = 0
+        ids[rows, 1, lengths - 1] = 511
+        mask = lengths < 256
+        ids[rows[mask], :, lengths[mask]] = 1
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, cache.view(torch.float8_e4m3fn), None, None, 512,
+            flash_mla.get_mla_metadata()[0], None, is_fp8_kvcache=True,
+            indices=ids, topk_length=lengths,
+        )
+        expected = torch.tensor([1., -1.], dtype=out.dtype).view(1, 2, 1, 1)
+        torch.testing.assert_close(out, expected.expand_as(out), atol=0, rtol=0)
+        torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch,pad", [(1, 0), (77, 0), (78, 0), (79, 8)])
+@torch.inference_mode()
+def test_v41_shared_fp8_decode_output(batch, pad):
+    """Check all fused stores for 256+512 inputs and the padded fallback."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("SM89 V4.1 dual-pool decode")
+    with _cuda_case(torch.bfloat16):
+        q = torch.zeros(batch, 64, 512)
+        rope = torch.zeros(1, 64, dtype=torch.float32)
+        rope[:, :32] = 1
+        positions = torch.zeros(batch, dtype=torch.int32)
+        # With Q=0, each row reads exactly one of two opposing values.
+        # The padded page pitch also exercises the 8-byte offset variant.
+        raw = torch.zeros(2, 256 * 528 + pad, dtype=torch.uint8)
+        main = raw[:, :256 * 528].view(2, 256, 1, 528)
+        extra = torch.zeros(1, 64, 1, 528, dtype=torch.uint8)
+        # UE8M0 exponents 135 and 136 used to overflow the packed BF16
+        # scale on the fallback path, even for these finite values.
+        for pool, code, scale in [(main, 0x38, 135), (extra, 0xb8, 136)]:
+            pool[..., :512] = code
+            pool[..., 512:] = scale
+        ids = torch.full((batch, 768), -1, dtype=torch.int32)
+        ids[0::2, 255] = 256
+        ids[1::2, 256] = 0
+        expected = torch.where(torch.arange(batch) % 2 == 0, 256., -512.)[:, None, None].float()
+        # Give each 4096-value group a different peak. The last group
+        # exercises the scale floor and the zero-normalizer path.
+        sink = torch.arange(8, dtype=torch.float32).log()
+        sink[-1] = torch.inf
+        channel_ref = expected * torch.sigmoid(-sink).view(1, 8, 1)
+        for channels in (0, 32, 4096):
+            block = channels == 32
+            out, sf, lse = flash_mla.fused_norm_rope_attn_rope_cast.decode(
+                enable_q_norm=False, rms_norm_eps=0., token_positions=positions,
+                is_rope_neox_style=False, rope_dim=64, cos_sin_cache=rope,
+                n_wv_group=8, num_per_channels=channels, use_tma_aligned_col_major_sf=block,
+                round_sf=block, use_packed_ue8m0=block, q=q, sm_scale=512 ** -0.5,
+                attn_sink=sink.repeat_interleave(8) if channels == 4096 else None,
+                k_cache=main.view(torch.float8_e4m3fn), indices_in_kvcache=ids[:, :256],
+                extra_k_cache=extra.view(torch.float8_e4m3fn), extra_indices_in_kvcache=ids[:, 256:],
+            )
+            if block:
+                exp = sf.contiguous().view(torch.uint8).float() - 127
+                values = out.float() * torch.exp2(exp).repeat_interleave(32, dim=-1)
+            elif channels == 4096:
+                assert sf.shape == (batch, 8, 1) and sf.dtype == torch.float32 and sf.is_contiguous()
+                ref_sf = channel_ref.abs().clamp_min(1e-4) / 448
+                torch.testing.assert_close(sf, ref_sf, atol=0, rtol=1e-5)
+                values = out.float() * sf
+            else:
+                assert sf is None
+                values = out.float()
+            ref = channel_ref if channels == 4096 else expected
+            torch.testing.assert_close(values, ref.expand_as(values), atol=0, rtol=1e-5 if channels == 4096 else 0)
+            torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)
+
+
+@torch.inference_mode()
 def _check_dense(*, dtype, b, s_q, s_k, h_q, block_size, is_causal, separated_pages=False):
     torch_dtype = DTYPES[dtype]
     with _cuda_case(torch_dtype):

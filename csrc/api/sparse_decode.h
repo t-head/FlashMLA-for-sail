@@ -97,6 +97,7 @@ static int v41_h8_direct_parts(const Flash_fwd_params &p) {
 
 namespace flashmla::dsa::hs64 {
 bool supports_v41_packed_flat_mtp(const Flash_fwd_params &, int extra_bytes);
+bool try_v41_fp8_head_split(const Flash_fwd_params &, hggcStream_t);
 void run_v41_packed_page_decode(Flash_fwd_params &, hggcStream_t, bool sm80);
 void run_legacy_int8_decode(Flash_fwd_params &, hggcStream_t);
 }
@@ -165,16 +166,22 @@ static bool use_v41_packed_h64(const Flash_fwd_params &p) {
                    flashmla::dsa::hs64::supports_v41_packed_flat_mtp(p, extra_bytes);
         }
     }
+    // On FP8 + FP8, a full query per CTA also wins when the last of
+    // the first two waves fills at least half the CUs. Retain split-KV
+    // for smaller tails where it can balance work across more CUs.
+    const int64_t queries = int64_t(p.b) * p.q_orig;
+    const bool packed_grid = queries >= 2 * sm_count ||
+        (!ExtraFP4 && queries > 0 && (queries - 1) % sm_count >= sm_count / 2);
     if (p.q_orig != 1)
         return fixed_window && (p.q_orig == 3 || p.q_orig == 4 || p.q_orig == 5) &&
-               int64_t(p.b) * p.q_orig >= 2 * sm_count;
+               packed_grid;
 
     // At B64 the split scheduler groups complete queries on the same CTA.
     // Assign each query its own CTA in the existing packed kernel.
     const bool small_fixed_batch = ExtraFP4 && p.b == 64 && fixed_lengths &&
         p.seqlen_q == 64 && p.o_batch_stride > 0 && p.o_batch_stride % 8 == 0 &&
         p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0;
-    return p.b >= 2 * sm_count || small_fixed_batch;
+    return packed_grid || small_fixed_batch;
 }
 
 static bool use_v41_packed_fp8_extra_h64(const Flash_fwd_params &p) {
@@ -193,6 +200,24 @@ static bool use_v41_packed_fp8_extra_h64(const Flash_fwd_params &p) {
            affine(p.o_batch_stride, p.o_row_stride, sq * 64) &&
            affine(p.indices_batch_stride, p.indices_row_stride, sq) &&
            affine(p.extra_indices_batch_stride, p.extra_indices_row_stride, sq);
+}
+
+static bool use_v41_packed_swa_h64(const Flash_fwd_params &p) {
+    // One CTA owns a whole SWA row (one or two pairs of 64-token tiles).
+    // Packed addressing requires unpadded pages matching the index capacity.
+    const auto aligned = [](const void *ptr) { return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0; };
+    const auto valid_stride = [](int64_t stride) {
+        return stride >= 512 && stride <= std::numeric_limits<int>::max() && stride % 8 == 0;
+    };
+    return p.extra_topk < 0 && p.b <= 65535 && p.q_orig > 0 &&
+           int64_t(p.b) * p.q_orig <= std::numeric_limits<int>::max() / 64 &&
+           (p.topk == 128 || p.topk == 256) && p.page_block_size == p.topk &&
+           p.k_batch_stride == p.page_block_size * 528 &&
+           flashmla::dsa::sparse_decode_hs64_v41_supported(p, false) &&
+           aligned(p.q_ptr) && aligned(p.o_ptr) && aligned(p.k_ptr) &&
+           valid_stride(p.q_row_stride) && valid_stride(p.o_row_stride) &&
+           p.q_batch_stride > 0 && p.q_batch_stride % 8 == 0 &&
+           p.o_batch_stride > 0 && p.o_batch_stride % 8 == 0 && p.indices_batch_stride >= 0;
 }
 
 static std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>,
@@ -605,7 +630,13 @@ sparse_attn_decode_interface(
         dense_vector(topk_length, batch_size) && dense_vector(extra_topk_length, batch_size) &&
         dense_vector(attn_sink, ngroups) &&
         use_v41_packed_fp8_extra_h64(params);
-    if (page_alias && !packed_h64 && !packed_fp8_extra_h64) {
+    const bool packed_swa_h64 = !enable_batch_invariant && is_v41_fp8 &&
+        cc_major == 8 && cc_minor == 9 && !extra_kv && !extra_indices && !extra_topk_length &&
+        kv.device() == q.device() && out.device() == q.device() && indices.device() == q.device() &&
+        dense_vector(topk_length, batch_size) && dense_vector(attn_sink, ngroups) &&
+        use_v41_packed_swa_h64(params);
+    const bool packed_decode = packed_h64 || packed_fp8_extra_h64 || packed_swa_h64;
+    if (page_alias && !packed_decode) {
         params.num_blocks = num_blocks;
         params.page_block_size = page_block_size;
         params.k_batch_stride = kv.stride(0);
@@ -622,7 +653,7 @@ sparse_attn_decode_interface(
         params.b >= 2 * 39 && v40_queries <= std::numeric_limits<int>::max() / 64 &&
         flashmla::dsa::sparse_decode_hs64_v40_supported(params);
     at::Tensor hs64_metadata, hs64_num_splits_t;
-    if (legacy_int8_hs64 || use_v40_hs64 || (!packed_h64 && !packed_fp8_extra_h64 && is_v41_fp8 &&
+    if (legacy_int8_hs64 || use_v40_hs64 || (!packed_decode && is_v41_fp8 &&
         flashmla::dsa::sparse_decode_hs64_v41_supported(params, is_extra_fp4) &&
         is_sm89_or_newer())) {
         // The default packed-cache scheduler advances by 64 tokens. HS64
@@ -690,7 +721,7 @@ sparse_attn_decode_interface(
     //std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
     //    params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
     //    head_size, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
-    if (!enable_batch_invariant && !packed_h64 && !packed_fp8_extra_h64 && !h8_direct_parts) {
+    if (!enable_batch_invariant && !packed_decode && !h8_direct_parts) {
         softmax_lse_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q}, opts.dtype(at::kFloat));
         out_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
         params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
@@ -706,8 +737,15 @@ sparse_attn_decode_interface(
     if (h8_direct_parts) {
         params.num_sm_parts = h8_direct_parts;
         flashmla::dsa::v41::run_h8_fp8_fp4_direct(params, stream);
-    } else if (packed_h64 || packed_fp8_extra_h64) {
-        flashmla::dsa::hs64::run_v41_packed_page_decode(params, stream, cc_major == 8 && cc_minor == 0);
+    } else if (packed_decode) {
+        if (packed_swa_h64) {
+            // The shared loader may form addresses for masked lookahead lanes.
+            // Keep their bases valid without enabling any extra tokens.
+            params.extra_k_ptr = params.k_ptr;
+            params.extra_indices_ptr = params.indices_ptr;
+        }
+        if (!packed_fp8_extra_h64 || !flashmla::dsa::hs64::try_v41_fp8_head_split(params, stream))
+            flashmla::dsa::hs64::run_v41_packed_page_decode(params, stream, cc_major == 8 && cc_minor == 0);
     } else if (legacy_int8_hs64) {
         flashmla::dsa::hs64::run_legacy_int8_decode(params, stream);
     } else if (use_v40_hs64) {
