@@ -93,6 +93,7 @@ struct FusedHs64Params : Flash_fwd_mla_params {
     int64_t stride_out_sf_group;
     int64_t stride_out_sf_word;
     bool enable_q_norm = false;
+    bool channel_output = false;  // Runtime format for FP8 kernels sharing FusedHs64Params<false>.
 };
 
 template<bool Norm, typename Base, bool WideOutput = false, bool SkipNextKPrefetch = false,
@@ -617,7 +618,7 @@ struct FusedHs64Traits : Base {
             };
             if (rotate) store_bf16_groups(std::true_type{});
             else store_bf16_groups(std::false_type{});
-        } else if constexpr (PerTokenScale) {
+        } else if constexpr (T::kPerTokenScale) {
             const int32_t floor = magnitude(1e-4f);
             auto* group_peaks = peaks;
             using flashmla::dsa::hs64::hs64_warp_uniform;

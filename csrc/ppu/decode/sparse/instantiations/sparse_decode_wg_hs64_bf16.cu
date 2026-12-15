@@ -149,7 +149,9 @@ void run_v41_packed_page_decode(Flash_fwd_params &params, hggcStream_t stream, b
             launch_flash_sparse_decode_wg_hs64<IntKV, true>(params, stream);
         return;
     }
-    if (params.extra_k_row_stride == 528)
+    if (params.extra_topk < 0 && params.topk == 128) {
+        launch_flash_sparse_decode_wg_hs64<PackedCodec<128, Hs64Worklist::Single, false>, false>(params, stream);
+    } else if (params.extra_topk < 0 || params.extra_k_row_stride == 528)
         run_v41_packed_page_decode_typed<false>(params, stream);
     else
         run_v41_packed_page_decode_typed<true>(params, stream);
