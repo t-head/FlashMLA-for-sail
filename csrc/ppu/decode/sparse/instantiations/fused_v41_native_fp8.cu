@@ -5,12 +5,19 @@
 #include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
+#include <hgrt/hggc_extend_fp16_functions.h>
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 namespace {
 using namespace cute;
 using namespace flashmla_fp8_std;
 constexpr int Threads = 256;
+constexpr int V32HeadDim = 576;
+constexpr int V32CacheBytes = 656;
+constexpr int V32ScaleWidth = 128;
+constexpr int V32RopeOffset = DV + (DV / V32ScaleWidth) * sizeof(float);
+constexpr int V32TailBytes = 64 * (V32CacheBytes - DV);
+static_assert(V32CacheBytes == V32RopeOffset + (V32HeadDim - DV) * sizeof(cutlass::bfloat16_t));
 constexpr int BaseShared = 3 * 64 * 512 + 64 * 64 + 2176 * 4 + 11 * 64 * 4 + 256;
 constexpr int Shared = 64 * 512 * sizeof(float);
 constexpr int CompactVerifyShared = 85 * 1024;
@@ -31,30 +38,214 @@ static_assert(ThreeStageShared <= Shared);
 constexpr int ValidityWords = (2176 + 31) / 32;
 static_assert(BaseShared + 64 * sizeof(float) + ValidityWords * sizeof(uint32_t) <= Shared);
 
-// The native converter inserts a pair in the low half and shifts the
-// preceding pair into the high half. Four BF16 values form one FP8 word.
-__device__ __forceinline__ cute::uint128_t load_projected_q16(const void* source) {
+using flashmla::sparse_native_fp8::load_projected_q16;
+
+__device__ __forceinline__ float2 rotate(float2 x, float c, float s) {
+    return {fmaf(x.x, c, -x.y * s), fmaf(x.x, s, x.y * c)};
+}
+
+// Round-nearest BF16 pair as a single 32-bit word (low half = v.x).
+__device__ __forceinline__ uint32_t pack_bf16_pair(float2 v) {
+    const __ppu_bfloat162 bf = __floats2bfloat162_rn(v.x, v.y);
+    return *reinterpret_cast<const uint32_t*>(&bf);
+}
+
+__device__ __forceinline__ cute::uint128_t pack_v32_bf16_16(
+    const cutlass::bfloat16_t* src, float inv_scale, const float* rope = nullptr, int first_pair = 0) {
+    if (!rope && inv_scale == 1.f)
+        return load_projected_q16(src);
+
+    const auto* input = reinterpret_cast<const cute::uint128_t*>(src);
+    const auto lo = input[0], hi = input[1];
+    cute::uint128_t packed;
+    auto* pairs = reinterpret_cast<uint16_t*>(&packed);
+    CUTE_UNROLL
+    for (int j = 0; j < 16; j += 2) {
+        const auto* half = reinterpret_cast<const cutlass::bfloat16_t*>(j < 8 ? &lo : &hi);
+        float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
+        if (rope) {
+            const int pair = first_pair + j / 2;
+            x = rotate(x, rope[pair], rope[32 + pair]);
+            x = {float(cutlass::bfloat16_t(x.x)), float(cutlass::bfloat16_t(x.y))};
+        }
+        pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
+            make_float2(x.x * inv_scale, x.y * inv_scale));
+    }
+    return packed;
+}
+
+// Raw Q is native [token, head, 576] E4M3 (or BF16 converted when qbf) with
+// no RoPE. Fused Q is BF16 [token, dim-major, head] with RoPE and dequant
+// scale when qbf, otherwise already post-RoPE, q_scale-quantized native
+// [token, head, 576] E4M3. All share the prefix/tail packing.
+template<bool Raw, int Heads, int LogicalHeads, int Prefix, class P, class QTile, class TailTile>
+__device__ __forceinline__ void prepare_v32_q(
+    const P& p, int token, int group, QTile& sq, TailTile& tail, int tid) {
+    const int64_t row = int64_t(token) * p.stride_q_s_q;
+    [[maybe_unused]] const auto* bf16_base = static_cast<const cutlass::bfloat16_t*>(p.q);
+    [[maybe_unused]] const auto* e4m3_base = static_cast<const E4M3*>(p.q);
+    [[maybe_unused]] const auto* rope = (!Raw && p.qbf)
+        ? p.cos_sin_cache + int64_t(p.token_positions[token]) * 64 : nullptr;
+    [[maybe_unused]] const float inv_scale = (!Raw && p.qbf) ? 1.f / p.q_scale : 1.f;
+    CUTE_UNROLL
+    for (int chunk = tid; chunk < Heads * (V32HeadDim / 16); chunk += Threads) {
+        const int head = chunk % Heads;
+        const int dim = chunk / Heads * 16;
+        cute::uint128_t packed{};
+        if (head < LogicalHeads) {
+            const int h = group * LogicalHeads + head;
+            if (!p.qbf) {
+                const int64_t off = row + int64_t(h) * V32HeadDim + dim;
+                packed = *reinterpret_cast<const cute::uint128_t*>(e4m3_base + off);
+            } else if constexpr (Raw) {
+                const int64_t off = row + int64_t(h) * V32HeadDim + dim;
+                packed = flashmla::sparse_native_fp8::load_bf16_as_fp8_16(bf16_base + off);
+            } else {
+                const auto* src = bf16_base + row + int64_t(dim) * p.h_q + int64_t(h) * 16;
+                packed = pack_v32_bf16_16(src, inv_scale, dim >= DV ? rope : nullptr, (dim - DV) / 2);
+            }
+        }
+        if (dim < Prefix * 32)
+            *reinterpret_cast<cute::uint128_t*>(&sq(head, dim)) = packed;
+        else
+            *reinterpret_cast<cute::uint128_t*>(&tail(head, dim - Prefix * 32)) = packed;
+    }
+}
+
+template<bool HalfProduct>
+__device__ __forceinline__ cute::uint128_t pack_v32_nope_16(cute::uint128_t loaded, float scale) {
+    if constexpr (HalfProduct) {
+        const auto multiplier = __floats2half2_rn(scale, scale);
+        const auto* src = reinterpret_cast<const __hg_fp8x2_e4m3*>(&loaded);
+        cute::uint128_t result;
+        auto* dst = reinterpret_cast<uint32_t*>(&result);
+        CUTE_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            const auto high = __hmul2(static_cast<__half2>(src[2 * i + 1]), multiplier);
+            const auto low = __hmul2(static_cast<__half2>(src[2 * i]), multiplier);
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    const auto* input = static_cast<const uint4*>(source);
-    const uint4 first = input[0], second = input[1];
+            dst[i] = __ppu_f162e4m3_rtte(low, __ppu_f162e4m3_rtte(high, 0, 0), 0);
+#else
+            dst[i] = __hg_fp8x2_e4m3(low).__x | (uint32_t(__hg_fp8x2_e4m3(high).__x) << 16);
+#endif
+        }
+        return result;
+    }
+    const auto* values = reinterpret_cast<const __hg_fp8x4_e4m3*>(&loaded);
     cute::uint128_t packed;
     auto* words = reinterpret_cast<uint32_t*>(&packed);
     CUTE_UNROLL
     for (int i = 0; i < 4; ++i) {
-        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(i < 2 ? &first : &second);
-        const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
-        const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
-        const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
-        words[i] = __ppu_f322e4m3_rtte(lower.x, lower.y, high, 0);
+        const float4 x = static_cast<float4>(values[i]);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        const int high = __ppu_f322e4m3_rtte(x.z * scale, x.w * scale, 0, 0);
+        words[i] = __ppu_f322e4m3_rtte(x.x * scale, x.y * scale, high, 0);
+#else
+        const uint32_t lo = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(x.x * scale, x.y * scale));
+        const uint32_t hi = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(x.z * scale, x.w * scale));
+        words[i] = lo | (hi << 16);
+#endif
     }
     return packed;
-#else
-    return flashmla::sparse_native_fp8::load_bf16_as_fp8_16(source);
-#endif
 }
 
-__device__ __forceinline__ float2 rotate(float2 x, float c, float s) {
-    return {fmaf(x.x, c, -x.y * s), fmaf(x.x, s, x.y * c)};
+template<class KTile>
+__device__ __forceinline__ void issue_v32_k(
+    const Params& p, KTile& stage, uint8_t* tail, const int* ids, int tid, int unit_mode) {
+    // Four adjacent lanes gather 64 contiguous channels of the same row.
+    const int row = tid / 4, stripe = (tid & 3) * 16;
+    const int index = ids[row];
+    if (index < 0) return;
+
+    int64_t offset;
+    if (unit_mode != 0) {
+        // ids[] already hold non-negative 16-byte-unit offsets for the flat or
+        // pow2-plus-padding layouts qualified on the host.
+        offset = static_cast<int64_t>(static_cast<uint32_t>(index)) << 4;
+    } else {
+        const int page_size = p.page_block_size;
+        const bool power_of_two_page = (page_size & (page_size - 1)) == 0;
+        const int page = power_of_two_page ? index >> (__ffs(page_size) - 1) : index / page_size;
+        const int slot = index - page * page_size;
+        offset = int64_t(page) * p.stride_kv_s_kv + int64_t(slot) * V32CacheBytes;
+    }
+    const auto* src = static_cast<const uint8_t*>(p.kv) + offset;
+    // NoPE lands in its final swizzled tile. Only the FP32 scales and BF16
+    // tail need extra storage until the in-place conversion.
+    auto copy = [](const uint8_t* from, void* to) {
+        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            *reinterpret_cast<const cute::uint128_t*>(from),
+            *reinterpret_cast<cute::uint128_t*>(to), true);
+    };
+    CUTE_UNROLL
+    for (int dim = stripe; dim < DV; dim += 64) copy(src + dim, &stage(row, dim));
+    if (stripe == 0) copy(src + DV, tail + row * 16);
+    CUTE_UNROLL
+    for (int i = 0; i < 2; ++i)
+        copy(src + V32RopeOffset + 2 * stripe + i * 16, tail + 64 * 16 + tid * 32 + i * 16);
+}
+
+template<int Unroll, class KTile>
+__device__ __forceinline__ void finish_v32_k(
+    const Params& p, KTile& stage, const uint8_t* tail, const int* ids, int tid) {
+    const int row = tid / 4, stripe = (tid & 3) * 16;
+    const bool valid = ids[row] >= 0;
+    const float inv_scale = 1.f / p.kv_scale;
+    // Invalid lanes vote true and never touch tail, so a full warp of valid
+    // power-of-two rows still keeps the FP16 path when neighbours are masked.
+    // Compute the vote before the early return so every lane participates.
+    float scale = 0.f;
+    bool half_product = true;
+    if (valid) {
+        scale = reinterpret_cast<const float*>(tail)[tid] * inv_scale;
+        half_product = (__float_as_uint(scale) & 0x7fffffu) == 0
+                       && scale >= 0x1p-14f && scale <= 128.f;
+    }
+    // The existing H64 short-list specialization (Unroll == 4) keeps the
+    // per-lane decision and a compact FP32 loop; every other shape keeps the
+    // warp vote, so no new kernel variants are introduced.
+    constexpr bool ShortList = Unroll == 4;
+    const bool use_half =
+        ShortList ? half_product : __all_sync(0xffffffffu, half_product);
+    if (!valid) {
+        CUTE_UNROLL
+        for (int dim = stripe; dim < V32HeadDim; dim += 64)
+            *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)) = cute::uint128_t{};
+        return;
+    }
+    const auto* rope = reinterpret_cast<const cutlass::bfloat16_t*>(tail + 64 * 16 + tid * 32);
+    *reinterpret_cast<cute::uint128_t*>(&stage(row, DV + stripe)) = pack_v32_bf16_16(rope, inv_scale);
+
+    // Each of the four lanes now owns one 128-channel scale block. Rotate
+    // the 16-byte accesses so the lanes use different shared-memory banks.
+    auto chunk = [&](int i) {
+        const int dim = (tid & 3) * V32ScaleWidth + ((i * 16) ^ stripe);
+        return reinterpret_cast<cute::uint128_t*>(&stage(row, dim));
+    };
+    // The whole warp takes FP16 only when every lane's product is exact there;
+    // a single FP32 lane sends all lanes down the uniform FP32 loop so mixed
+    // blocks no longer serialize the two branches.
+    if (use_half) {
+        if constexpr (Unroll == 8) {
+            // Read every chunk before writing any back, so the shared loads
+            // issue as one burst instead of interleaving with the stores.
+            cute::uint128_t loaded[V32ScaleWidth / 16];
+            CUTE_UNROLL
+            for (int i = 0; i < V32ScaleWidth / 16; ++i) loaded[i] = *chunk(i);
+            CUTE_UNROLL
+            for (int i = 0; i < V32ScaleWidth / 16; ++i)
+                *chunk(i) = pack_v32_nope_16<true>(loaded[i], scale);
+        } else {
+#pragma unroll Unroll
+            for (int i = 0; i < V32ScaleWidth / 16; ++i)
+                *chunk(i) = pack_v32_nope_16<true>(*chunk(i), scale);
+        }
+    } else {
+        constexpr int FloatUnroll = ShortList ? 1 : 2;
+#pragma unroll FloatUnroll
+        for (int i = 0; i < V32ScaleWidth / 16; ++i)
+            *chunk(i) = pack_v32_nope_16<false>(*chunk(i), scale);
+    }
 }
 
 // Each eight-lane group owns one head. The input is the same dim-16/head
@@ -386,7 +577,7 @@ __device__ __forceinline__ void store_block32_warp_output(
     }
 }
 
-template<int Heads, class Output>
+template<int Heads, bool InverseRope = true, class Output>
 __device__ __forceinline__ void store_channelwise_output(
     const Params& p, int token, int group, const Output& staged, int thread) {
     const int warp = thread / 32, lane = thread & 31;
@@ -394,7 +585,7 @@ __device__ __forceinline__ void store_channelwise_output(
     // no cross-warp scratch or CTA barrier, including the compact H32 tile.
     if (warp >= Heads / 8) return;
     const int actual_group = group * (Heads / 8) + warp;
-    const float* rope = p.cos_sin_cache + int64_t(p.token_positions[token]) * 64;
+    const float* rope = InverseRope ? p.cos_sin_cache + int64_t(p.token_positions[token]) * 64 : nullptr;
     float values[128];
     float maximum = 0.f;
     CUTE_UNROLL
@@ -405,9 +596,11 @@ __device__ __forceinline__ void store_channelwise_output(
         CUTE_UNROLL
         for (int i = 0; i < 16; i += 2) {
             float2 x{staged(head, dim + i), staged(head, dim + i + 1)};
-            if (dim >= 448) {
-                const int pair = (dim - 448 + i) / 2;
-                x = rotate(x, rope[pair], -rope[32 + pair]);
+            if constexpr (InverseRope) {
+                if (dim >= 448) {
+                    const int pair = (dim - 448 + i) / 2;
+                    x = rotate(x, rope[pair], -rope[32 + pair]);
+                }
             }
             values[step * 16 + i] = x.x;
             values[step * 16 + i + 1] = x.y;
@@ -436,7 +629,8 @@ __device__ __forceinline__ void store_channelwise_output(
 
 // The QK N warps own complementary 16-column halves of a PV K32 atom.
 // Pack the two half-fragments directly into the reader's lane order.
-template<class Traits, int BM, int ScoreValues, bool CheckSaturation = false, bool LaneSum = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, class Scores>
+template<class Traits, int BM, int ScoreValues, bool CheckSaturation = false, bool LaneSum = false,
+         ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool CenterBeforeScaling = false, class Scores>
 __device__ __forceinline__ unsigned publish_pv_fragments(
     Scores& scores, E4M3* shared_p, float* sums, int lane, int wm, int wn,
     int r0, int r1, float mx0, float mx1, float scale_log2, float2* lane_sum = nullptr) {
@@ -446,7 +640,7 @@ __device__ __forceinline__ unsigned publish_pv_fragments(
     float partial[2] = {};
     uint16_t pairs[ScoreValues / 2];
     auto save_pair = [&](int e, uint16_t word) { pairs[e / 2] = word; };
-    flashmla_fp8_std::quantize_probability<Traits, ScoreValues>(
+    flashmla_fp8_std::quantize_probability<Traits, ScoreValues, CenterBeforeScaling>(
         scores, partial, mx0, mx1, scale_log2, save_pair);
     CUTE_UNROLL
     for (int k = 0; k < ScoreValues / 8; ++k) {
@@ -937,7 +1131,7 @@ __device__ __forceinline__ void accumulate_pv_sixteen_warps(
     }
 }
 
-template<int Heads, class Output, class Stage>
+template<int Heads, int LogicalHeads = Heads, bool StoreBF16 = false, class Output, class Stage>
 __device__ __forceinline__ void normalize_direct_pv(
     const Output& output, Stage& stage, const float (&row_scales)[Heads / 8], int lane, int warp) {
     CUTE_UNROLL
@@ -947,12 +1141,19 @@ __device__ __forceinline__ void normalize_direct_pv(
         for (int m = 0; m < Heads / 16; ++m) {
             CUTE_UNROLL
             for (int half = 0; half < 2; ++half) {
+                if (16 * m + 8 * half >= LogicalHeads) continue;
                 const int head = 16 * m + lane / 4 + 8 * half;
                 const float scale = row_scales[m * 2 + half];
                 const int j = 2 * half;
-                *reinterpret_cast<float4*>(&stage(head, dim)) = make_float4(
-                    output(j, m, n) * scale, output(j + 4, m, n) * scale,
-                    output(j + 1, m, n) * scale, output(j + 5, m, n) * scale);
+                if constexpr (StoreBF16) {
+                    *reinterpret_cast<uint2*>(&stage(head, dim)) = make_uint2(
+                        pack_bf16_pair(make_float2(output(j, m, n) * scale, output(j + 4, m, n) * scale)),
+                        pack_bf16_pair(make_float2(output(j + 1, m, n) * scale, output(j + 5, m, n) * scale)));
+                } else {
+                    *reinterpret_cast<float4*>(&stage(head, dim)) = make_float4(
+                        output(j, m, n) * scale, output(j + 4, m, n) * scale,
+                        output(j + 1, m, n) * scale, output(j + 5, m, n) * scale);
+                }
             }
         }
     }
@@ -962,14 +1163,15 @@ __device__ __forceinline__ void normalize_direct_pv(
 // The PV fragment owns contiguous four-channel pieces. Keep them in registers
 // through normalization and inverse RoPE. Eight warps contribute to each
 // scale for the following WO-A contraction (eight heads by 512 channels).
-template<int Groups = 8, class Output>
+template<int Groups = 8, bool InverseRope = true, bool WidePV = false, class Output, int ScaleCount>
 __device__ __forceinline__ void store_channelwise_fragment(
-    const Params& p, int token, int head_group, Output& acc, const float (&rs)[Groups],
+    const Params& p, int token, int head_group, Output& acc, const float (&rs)[ScaleCount],
     char* scratch, int warp, int lane) {
+    static_assert(Groups <= ScaleCount);
     auto* partial = reinterpret_cast<float*>(scratch);
     auto* inverses = partial + 8 * Groups;
     const int tid = warp * 32 + lane;
-    const auto* rope = p.cos_sin_cache + int64_t(p.token_positions[token]) * 64;
+    const auto* rope = InverseRope ? p.cos_sin_cache + int64_t(p.token_positions[token]) * 64 : nullptr;
     CUTE_UNROLL
     for (int g = 0; g < Groups; ++g) {
         const int m = g / 2, j = 2 * (g & 1);
@@ -978,7 +1180,7 @@ __device__ __forceinline__ void store_channelwise_fragment(
         for (int n = 0; n < 4; ++n) {
             float2 a{acc(j, m, n) * rs[g], acc(j + 4, m, n) * rs[g]};
             float2 b{acc(j + 1, m, n) * rs[g], acc(j + 5, m, n) * rs[g]};
-            if (warp == 7) {
+            if (InverseRope && warp == 7) {
                 const int pair = n * 8 + (lane & 3) * 2;
                 a = rotate(a, rope[pair], -rope[32 + pair]);
                 b = rotate(b, rope[pair + 1], -rope[33 + pair]);
@@ -997,12 +1199,13 @@ __device__ __forceinline__ void store_channelwise_fragment(
     }
     __syncthreads();
     const int64_t group_base = int64_t(token) * p.n_wv_group + head_group * Groups;
-    if (tid < 8 * Groups) {
-        float maximum = partial[tid];
+    if (tid < (Groups == 1 ? 32 : 8 * Groups)) {
+        // For H8 replicate the single reduction across a complete warp.
+        float maximum = partial[Groups == 1 ? (lane & 7) : tid];
         CUTE_UNROLL
         for (int d = 4; d > 0; d /= 2)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
-        if ((lane & 7) == 0) {
+        if ((lane & 7) == 0 && tid < 8 * Groups) {
             const float scale = fmaxf(maximum, 1e-4f) / 448.f;
             inverses[tid / 8] = 1.f / scale;
             reinterpret_cast<float*>(p.out_sf)[group_base + tid / 8] = scale;
@@ -1016,12 +1219,13 @@ __device__ __forceinline__ void store_channelwise_fragment(
         const float inv = inverses[g];
         CUTE_UNROLL
         for (int n = 0; n < 4; ++n) {
-            const int dim = warp * 64 + n * 16 + (lane & 3) * 4;
+            const int dim = (WidePV ? warp * 32 + (n & 1) * 16 + (n >> 1) * 256
+                                    : warp * 64 + n * 16) + (lane & 3) * 4;
             const int offset = g * 4096 + (dim / 32) * 256 + (lane / 4) * 32 + (dim & 31);
             const uint32_t low = flashmla::sparse_native_fp8::pack_e4m3_pair(
-                make_float2(acc(j, m, n) * inv, acc(j + 4, m, n) * inv));
+                make_float2(acc(j, m, n) * inv, acc(j + (WidePV ? 1 : 4), m, n) * inv));
             const uint32_t high = flashmla::sparse_native_fp8::pack_e4m3_pair(
-                make_float2(acc(j + 1, m, n) * inv, acc(j + 5, m, n) * inv));
+                make_float2(acc(j + (WidePV ? 4 : 1), m, n) * inv, acc(j + 5, m, n) * inv));
             *reinterpret_cast<uint32_t*>(output + offset) = low | (high << 16);
         }
     }
@@ -2593,47 +2797,310 @@ void retry_half_pv_rows(Params p, int n_tiles) {
 
 template<int Heads>
 struct CompactMegaTraits : flashmla_fp8_std::ScoreRows {
-    static constexpr int Threads = 256, QKThreads = Heads / 16 * 128, QKWarpN = 4, MaxTopk = 2176;
-    static constexpr bool Compact = false;
+    static constexpr int Threads = 256;
+    static constexpr int QKWarpN = Heads == 64 ? 2 : 4;
+    static constexpr int QKThreads = (Heads / 16) * QKWarpN * 32;
+    static constexpr int MaxTopk = 2176;
     using MmaQK = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
-        Layout<Shape<Int<Heads / 16>, _4, _1>>, Tile<Int<Heads>, _64, _32>>;
+        Layout<Shape<Int<Heads / 16>, Int<QKWarpN>, _1>>, Tile<Int<Heads>, Int<16 * QKWarpN>, _32>>;
     using MmaPV = TiledMMA<MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>,
         Layout<Shape<_1, _8, _1>>, Tile<_16, _128, _32>>;
     using LayoutP = decltype(tile_to_shape(AtomS8{}, Shape<Int<Heads>, _64>{}));
     CUTE_HOST_DEVICE static constexpr int output_row(int e) {
-        return (Heads == 32 ? ((e >> 3) & 1) * 16 : 0) + ((e >> 1) & 1) * 8;
+        return ((e >> 3) % (Heads / 16)) * 16 + ((e >> 1) & 1) * 8;
     }
 };
 constexpr int CompactShared = 2 * 64 * 512 + 32 * 256 + 32 * 64 + 2176 * 4 + 11 * 32 * 4 + 256;
 static_assert(CompactShared * 3 <= 256 * 1024);
 
-template<bool Channelwise = false, int BM = 32>
-__global__ __launch_bounds__(Threads, 3)
-void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
-    constexpr int DQK = 512, DenseThreads = Threads, BlockN = 64;
-    constexpr int LogicalHeads = BM, Prefix = 8;
+template<int Heads>
+constexpr int v32_shared_bytes() {
+    constexpr int pipeline_bytes = 2 * 64 * V32HeadDim + Heads * (V32HeadDim - 8 * 32)
+        + Heads * 64 + CompactMegaTraits<Heads>::MaxTopk * sizeof(int)
+        + 11 * Heads * sizeof(float) + 16 + V32TailBytes;
+    return (pipeline_bytes + 255) / 256 * 256;
+}
+static_assert(v32_shared_bytes<16>() <= Shared && v32_shared_bytes<32>() <= Shared
+              && v32_shared_bytes<64>() <= Shared);
+
+struct V32Params : Params {
+    SplitKVParams split;
+    // 0 keeps the full 64-bit path; 1/2 select 16-byte-unit offsets that the
+    // host qualified for the flat / pow2-plus-padding layouts.
+    int kv_unit_mode;
+    bool qbf;
+};
+
+// Qualify the flat and pow2-plus-padding layouts that fit 16-byte-unit offsets
+// in 32 bits; every other layout keeps the 64-bit page/slot path.
+inline int v32_kv_unit_mode(const Params& p) {
+    if (p.s_kv <= 0 || p.page_block_size <= 0) return 0;
+    const int page = p.page_block_size;
+    const int64_t flat = int64_t(page) * V32CacheBytes;
+    const int64_t stride = p.stride_kv_s_kv;
+    const int64_t last = int64_t(p.s_kv) - 1;
+    constexpr int64_t unit = V32CacheBytes / 16;
+    int64_t max_unit;
+    int mode;
+    if (stride == flat) {
+        mode = 1;
+        max_unit = last * unit;
+    } else if ((page & (page - 1)) == 0 && stride == flat + V32CacheBytes) {
+        mode = 2;
+        max_unit = (last + (last >> __builtin_ctz(page))) * unit;
+    } else {
+        return 0;
+    }
+    if (max_unit > int64_t(std::numeric_limits<int32_t>::max())) return 0;
+    return mode;
+}
+
+// Raw single-pool D576 decode drives the same Mega loop with untransformed
+// E4M3 KV (one contiguous 576-byte row per slot) and a BF16 result pointer.
+struct RawV32Params : V32Params {
+    cutlass::bfloat16_t* out;
+    int lse_queries;
+};
+// v32_shared_bytes<64>() minus the fused BF16-rope/per-row-scale tail; that tail
+// (V32TailBytes) is a multiple of 256, so the result stays 256-aligned.
+constexpr int V32RawShared = v32_shared_bytes<64>() - V32TailBytes;
+static_assert(V32RawShared <= Shared);
+
+// Raw KV rows are already [slot, 576] E4M3. Four lanes move nine 16-byte
+// vectors each; invalid indices zero-fill from safe row zero.
+template<class KTile>
+__device__ __forceinline__ void issue_raw_k(
+    const RawV32Params& p, KTile& stage, const int* ids, int tid) {
+    const int row = tid / 4, stripe = (tid & 3) * 16;
+    if (row >= 64) return;
+    const int index = ids[row];
+    const auto* base = static_cast<const E4M3*>(p.kv);
+    const E4M3* src = base + int64_t(index >= 0 ? index : 0) * V32HeadDim;
+    CUTE_UNROLL
+    for (int dim = stripe; dim < V32HeadDim; dim += 64)
+        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            *reinterpret_cast<const cute::uint128_t*>(src + dim),
+            *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)), index >= 0);
+}
+
+constexpr int V32MarkWords = 4096;
+
+__global__ void clear_v32_bits(unsigned int* bits, int words) {
+    for (int w = blockIdx.x * blockDim.x + threadIdx.x; w < words; w += gridDim.x * blockDim.x)
+        bits[w] = 0u;
+}
+
+// Mark the rows selected by any query through one shared bitmap per CTA. The
+// input is a packed [s_q, topk] list, so stream it as one contiguous range.
+template<int MarkWords>
+__global__ void mark_v32_bits(Params p, unsigned int* bits, int64_t offset, int64_t size,
+        const int* done) {
+    if (done != nullptr && *done != 0) return;
+    __shared__ unsigned int map[MarkWords];
+    const int words = (p.s_kv + 31) / 32;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) map[w] = 0u;
+    __syncthreads();
+    const int* base = p.indices + offset;
+    const int64_t thread = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    int previous = -1;
+    auto mark = [&](int id) {
+        if (id != previous && unsigned(id) < unsigned(p.s_kv))
+            atomicOr(map + (id >> 5), 1u << (id & 31));
+        previous = id;
+    };
+    if ((reinterpret_cast<uintptr_t>(base) & 15) == 0 && (size & 3) == 0) {
+        const int4* ids = reinterpret_cast<const int4*>(base);
+        const int64_t vectors = size >> 2;
+        for (int64_t v = thread; v < vectors; v += stride) {
+            const int4 loaded = ids[v];
+            mark(loaded.x);
+            mark(loaded.y);
+            mark(loaded.z);
+            mark(loaded.w);
+        }
+    } else {
+        for (int64_t i = thread; i < size; i += stride) mark(base[i]);
+    }
+    __syncthreads();
+    for (int w = threadIdx.x; w < words; w += blockDim.x) {
+        const unsigned int marked = map[w];
+        if (marked) atomicOr(bits + w, marked);
+    }
+}
+
+// Single-CTA check that every valid slot bit is set in the global bitmap.
+__global__ void verify_v32_bits(const unsigned int* bits, int* done, int s_kv) {
+    __shared__ unsigned int missing;
+    if (threadIdx.x == 0) missing = 0u;
+    __syncthreads();
+    const int words = (s_kv + 31) / 32;
+    int absent = 0;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) {
+        unsigned int valid = 0xffffffffu;
+        if (w == words - 1 && (s_kv & 31))
+            valid = (1u << (s_kv & 31)) - 1u;
+        if ((bits[w] & valid) != valid) absent = 1;
+    }
+    if (absent) atomicOr(&missing, 1u);
+    __syncthreads();
+    if (threadIdx.x == 0) *done = missing ? 0 : 1;
+}
+
+// Convert one prefetched 8-dim BF16 rope segment into 8 E4M3 bytes matching
+// pack_v32_bf16_16 and load_projected_q16 bit for bit.
+__device__ __forceinline__ uint64_t pack_v32_rope8(cute::uint128_t value, float inv_scale) {
+    if (inv_scale == 1.f) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&value);
+        uint64_t packed;
+        auto* words = reinterpret_cast<uint32_t*>(&packed);
+        CUTE_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
+            const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
+            const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
+            words[i] = __ppu_f322e4m3_rtte(lower.x, lower.y, high, 0);
+        }
+        return packed;
+#else
+        uint64_t packed;
+        auto* pairs = reinterpret_cast<__hg_fp8x2_storage_t*>(&packed);
+        CUTE_UNROLL
+        for (int j = 0; j < 4; ++j)
+            pairs[j] = flashmla::sparse_native_fp8::pack_e4m3_pair(
+                reinterpret_cast<const __ppu_bfloat162_raw*>(&value)[j]);
+        return packed;
+#endif
+    }
+    uint64_t packed;
+    auto* pairs = reinterpret_cast<uint16_t*>(&packed);
+    const auto* half = reinterpret_cast<const cutlass::bfloat16_t*>(&value);
+    CUTE_UNROLL
+    for (int j = 0; j < 8; j += 2) {
+        const float2 x{float(half[j]), float(half[j + 1])};
+        pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
+            make_float2(x.x * inv_scale, x.y * inv_scale));
+    }
+    return packed;
+}
+
+// Transform the selected raw rows into the flat [slot, 576] E4M3 pool once;
+// the wide scan then gathers it with its ordinary valid-index mask.
+__global__ void pack_v32_flat(Params p, E4M3* out, const unsigned int* bits, int kv_unit_mode) {
+    const int row = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (row >= p.s_kv) return;
+    if (!((bits[row >> 5] >> (row & 31)) & 1u)) return;
+    const int lane = threadIdx.x & 7;
+    const uint8_t* src;
+    if (kv_unit_mode != 0) {
+        // Dense (mode 1, shift 31) and pow2-plus-one-row-pad (mode 2) layouts
+        // qualified on the host. (row + (row >> shift)) * 656 stays in int32
+        // bytes for s_kv <= 262144.
+        const uint32_t r = static_cast<uint32_t>(row);
+        const uint32_t shift = kv_unit_mode == 1 ? 31u
+            : static_cast<uint32_t>(__ffs(p.page_block_size) - 1);
+        const uint32_t offset = (r + (r >> shift)) * uint32_t(V32CacheBytes);
+        src = static_cast<const uint8_t*>(p.kv) + offset;
+    } else {
+        const int page = row / p.page_block_size, off = row - page * p.page_block_size;
+        src = static_cast<const uint8_t*>(p.kv)
+            + int64_t(page) * p.stride_kv_s_kv + int64_t(off) * V32CacheBytes;
+    }
+    const float inv = 1.f / p.kv_scale;
+    E4M3* dst = out + int64_t(row) * V32HeadDim;
+    // Each of the eight lanes prefetches one contiguous 16-byte BF16 rope
+    // segment, four 16-byte NoPE vectors and the four shared scales before
+    // converting. Vector j (c = lane + 8*j) belongs to scale block j.
+    const cute::uint128_t rope_loaded =
+        *reinterpret_cast<const cute::uint128_t*>(src + V32RopeOffset + lane * 16);
+    const cute::uint128_t loaded0 = *reinterpret_cast<const cute::uint128_t*>(src + lane * 16);
+    const cute::uint128_t loaded1 = *reinterpret_cast<const cute::uint128_t*>(src + (lane + 8) * 16);
+    const cute::uint128_t loaded2 = *reinterpret_cast<const cute::uint128_t*>(src + (lane + 16) * 16);
+    const cute::uint128_t loaded3 = *reinterpret_cast<const cute::uint128_t*>(src + (lane + 24) * 16);
+    const float4 scales = *reinterpret_cast<const float4*>(src + DV);
+    const float scale0 = scales.x * inv;
+    const float scale1 = scales.y * inv;
+    const float scale2 = scales.z * inv;
+    const float scale3 = scales.w * inv;
+    const bool half0 = (__float_as_uint(scale0) & 0x7fffffu) == 0u
+        && scale0 >= 0x1p-14f && scale0 <= 128.f;
+    const bool half1 = (__float_as_uint(scale1) & 0x7fffffu) == 0u
+        && scale1 >= 0x1p-14f && scale1 <= 128.f;
+    const bool half2 = (__float_as_uint(scale2) & 0x7fffffu) == 0u
+        && scale2 >= 0x1p-14f && scale2 <= 128.f;
+    const bool half3 = (__float_as_uint(scale3) & 0x7fffffu) == 0u
+        && scale3 >= 0x1p-14f && scale3 <= 128.f;
+    *reinterpret_cast<cute::uint128_t*>(dst + lane * 16) =
+        half0 ? pack_v32_nope_16<true>(loaded0, scale0) : pack_v32_nope_16<false>(loaded0, scale0);
+    *reinterpret_cast<cute::uint128_t*>(dst + (lane + 8) * 16) =
+        half1 ? pack_v32_nope_16<true>(loaded1, scale1) : pack_v32_nope_16<false>(loaded1, scale1);
+    *reinterpret_cast<cute::uint128_t*>(dst + (lane + 16) * 16) =
+        half2 ? pack_v32_nope_16<true>(loaded2, scale2) : pack_v32_nope_16<false>(loaded2, scale2);
+    *reinterpret_cast<cute::uint128_t*>(dst + (lane + 24) * 16) =
+        half3 ? pack_v32_nope_16<true>(loaded3, scale3) : pack_v32_nope_16<false>(loaded3, scale3);
+    // Each lane converts its 8-dim BF16 rope segment into 8 E4M3 bytes.
+    *reinterpret_cast<uint64_t*>(dst + DV + lane * 8) = pack_v32_rope8(rope_loaded, inv);
+}
+
+// Fused and unfused decode share the N128 QK and PV loop. Large FP8 Q pools
+// interleave the two gather rows.
+struct WideFusedPolicy {
+    static constexpr bool InterleaveGather = false;
+    template <class QTile>
+    static __device__ __forceinline__ void prepare_q(
+        const V32Params& p, int token, int group, QTile& sQt, int tid) {
+        prepare_v32_q<false, 64, 64, 18>(p, token, group, sQt, sQt, tid);
+    }
+
+    // Natural-log LSE (empty row -> +inf) then the shared channelwise FP8 store.
+    template <class Output, int ScaleCount>
+    static __device__ __forceinline__ void store_out(
+        const V32Params& p, int token, int group, Output& acc, const float (&rs)[ScaleCount],
+        char* scratch, int warp, int lane, const float* run_max, const float* run_sum) {
+        const int tid = warp * 32 + lane;
+        if (tid < 64 && p.lse) {
+            const float m = run_max[tid], s = run_sum[tid];
+            p.lse[int64_t(token) * p.h_q + group * 64 + tid] =
+                (s > 0.f) ? (m + log2f(s * (1.f / P_SCALE))) * 0.6931471805599453f : INFINITY;
+        }
+        store_channelwise_fragment<8, false, true>(p, token, group, acc, rs, scratch, warp, lane);
+    }
+};
+
+struct WideFusedInterleavedPolicy : WideFusedPolicy {
+    static constexpr bool InterleaveGather = true;
+};
+
+template<bool Channelwise = false, int BM = 32, int DQK = 512, int LogicalHeads = BM, int V32Unroll = 8,
+    bool Raw = false>
+__global__ __launch_bounds__(Threads, DQK == V32HeadDim ? 2 : 3)
+void mega_fp8_compact_std_kernel(
+    std::conditional_t<Raw, RawV32Params, std::conditional_t<DQK == V32HeadDim, V32Params, Params>> p,
+    int n_tiles) {
+    constexpr int BN = 64, Prefix = 8;
+    constexpr bool V32 = DQK == V32HeadDim;
+    static_assert(DQK == 512 || (V32 && Channelwise));
+    static_assert(!Raw || (V32 && Channelwise), "raw path requires the channelwise V3.2 Mega loop");
     const int h_q = p.h_q;
     const float qk_scale_log2 = p.sm_scale_log2;
     using Traits = CompactMegaTraits<BM>;
-    constexpr int BN = BlockN;
-    constexpr bool SingleTile = BlockN == 128;
-    constexpr bool COMPACT = Traits::Compact;
     static_assert(LogicalHeads == BM || (BM == 16 && LogicalHeads == 8),
         "supported partial head tile");
-    constexpr int NTHR = Traits::Threads, QK_THREADS = Traits::QKThreads;
+    constexpr int QK_THREADS = Traits::QKThreads;
     using MmaQK = typename Traits::MmaQK;
     using MmaPV = typename Traits::MmaPV;
     using LayoutP8 = typename Traits::LayoutP;
-    static_assert(DQK == 512 || DQK == 576, "supported q8 sparse head dims are 512 and 576");
     static constexpr int NK_QK = DQK / 32;
     static constexpr int NFrag = (BN / 16) / Traits::QKWarpN, ScoreValues = 8 * NFrag;
-    static constexpr int QTILE = BM * DQK, KTILE = BN * DQK;
+    static constexpr int KTILE = BN * DQK;
     using LayoutQ8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BM>, Int<DQK>>{}));
     using LayoutK8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BN>, Int<DQK>>{}));
 
     extern __shared__ char smem[];
     E4M3 *pK = reinterpret_cast<E4M3 *>(smem);
-    E4M3 *pQ = pK; // Startup Q aliases KV0 after prefix/tail retention.
+    // V3.2 can fetch KV0 while Q is still live in KV1.
+    E4M3 *pQ = pK + (V32 ? KTILE : 0);
     E4M3 *pQTail = pK + 2 * KTILE;
     E4M3 *pP = pQTail + BM * (DQK - Prefix * 32);
     int *sIdx = reinterpret_cast<int *>(pP + BM * BN);
@@ -2644,19 +3111,38 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
 
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32;
     // Keep head groups adjacent to reuse KV, without the grid.y size limit.
-    const int head_groups = COMPACT ? 1 : h_q / BM;
+    const int head_groups = h_q / LogicalHeads;
     const int q_token = blockIdx.x / head_groups;
     const int head_group = blockIdx.x % head_groups;
 
-    const int topk_length = n_tiles * BN;
     const int main_length = p.topk_length ? max(0, min(p.topk, p.topk_length[q_token])) : p.topk;
     const int extra_length = p.extra_topk_length
         ? max(0, min(p.extra_topk, p.extra_topk_length[q_token])) : p.extra_topk;
     const int main_tiles = (main_length + BN - 1) / BN;
     const int valid_tiles = main_tiles + (extra_length + BN - 1) / BN;
-    const int active_tiles = max(1, valid_tiles);
+    const int splits = V32 ? int(gridDim.y) : 1;
+    const int part = V32 ? int(blockIdx.y) : 0;
+    const int first_tile = main_tiles * part / splits;
+    int active_tiles = max(1, valid_tiles);
+    const int64_t part_row = (int64_t(q_token) * splits + part) * h_q + head_group * LogicalHeads;
+    if constexpr (V32) {
+        if (splits > 1) {
+            if (part == 0 && head_group == 0 && tid == 0) {
+                p.split.num_splits[q_token] = q_token * splits;
+                if (q_token == p.s_q - 1) p.split.num_splits[p.s_q] = p.s_q * splits;
+            }
+            // Divide the live prefix on device so graph replay can change lengths.
+            active_tiles = main_tiles * (part + 1) / splits - first_tile;
+            if (!active_tiles) {
+                // The combine kernel skips the output load for zero-weight parts.
+                if (tid < LogicalHeads) p.split.lse_accum[part_row + tid] = -INFINITY;
+                return;
+            }
+        }
+    }
     const int main_padded_tiles = (p.topk + BN - 1) / BN;
     auto source_tile = [&](int tile) {
+        if constexpr (V32) return tile;
         return valid_tiles == 0 ? 0
             : tile < main_tiles ? tile : main_padded_tiles + tile - main_tiles;
     };
@@ -2665,8 +3151,31 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
     Tensor sQt = make_tensor(make_smem_ptr(pQ), LayoutQ8{});
     Tensor sKt0 = make_tensor(make_smem_ptr(pK), LayoutK8{});
     Tensor sPt = make_tensor(make_smem_ptr(pP), LayoutP8{});
-    prepare_q_unit_compact<BM, Threads>(p, q_token, head_group, sQt, tid);
-    prepare_indices(p, q_token, sIdx, topk_length, tid);
+    if constexpr (V32) {
+        const auto* indices = p.indices + int64_t(q_token) * p.stride_indices_s_q;
+        // Fused V3.2 may pre-encode 16-byte-unit offsets so the gather skips the
+        // page-stride multiply; raw keeps native row ids (invalid stays -1).
+        int unit_mode = 0, page_shift = 0;
+        if constexpr (!Raw) {
+            unit_mode = p.kv_unit_mode;
+            if (unit_mode == 2) page_shift = __ffs(p.page_block_size) - 1;
+        }
+        const int unit_scale = V32CacheBytes / 16;
+        for (int i = tid; i < active_tiles * BN; i += Threads) {
+            const int col = first_tile * BN + i;
+            const int id = col < main_length ? indices[col] : -1;
+            int value = -1;
+            if (unsigned(id) < unsigned(p.s_kv)) {
+                if (unit_mode == 1) value = id * unit_scale;
+                else if (unit_mode == 2) value = (id + (id >> page_shift)) * unit_scale;
+                else value = id;
+            }
+            sIdx[i] = value;
+        }
+    } else {
+        prepare_q_unit_compact<BM, Threads>(p, q_token, head_group, sQt, tid);
+        prepare_indices(p, q_token, sIdx, n_tiles * BN, tid);
+    }
 
     MmaQK mqk;
     auto tqk = mqk.get_slice(tid % QK_THREADS);
@@ -2697,17 +3206,64 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
         sRunSum[tid] = 0.f;
     }
     __syncthreads();
+    [[maybe_unused]] auto* raw_tail = reinterpret_cast<uint8_t*>(sFlag + 4);
+    if constexpr (Raw) {
+        issue_raw_k(p, sKt0, sIdx, tid);
+        cute::cp_async_fence();
+    } else if constexpr (V32) {
+        issue_v32_k(p, sKt0, raw_tail, sIdx, tid, p.kv_unit_mode);
+        cute::cp_async_fence();
+    }
     using TailLayout = decltype(tile_to_shape(AtomS8{}, Shape<Int<BM>, Int<DQK - Prefix * 32>>{}));
     auto tail = make_tensor(make_smem_ptr(pQTail), TailLayout{});
-    for (int chunk = tid; chunk < BM * ((DQK - Prefix * 32) / 16); chunk += Threads) {
-        const int row = chunk / ((DQK - Prefix * 32) / 16);
-        const int col = chunk % ((DQK - Prefix * 32) / 16) * 16;
-        *reinterpret_cast<uint128_t*>(&tail(row, col)) =
-            *reinterpret_cast<const uint128_t*>(&sQt(row, col + Prefix * 32));
+    if constexpr (V32) {
+        // Overlap KV0 with Q packing. Only the register-resident prefix
+        // uses the future KV1 slot. The tail goes straight to its final tile.
+        bool async_q = false;
+        if constexpr (BM == 64 && LogicalHeads == 64) {
+            if (!p.qbf) {
+                const auto* q_src = static_cast<const E4M3*>(p.q)
+                    + int64_t(q_token) * p.stride_q_s_q
+                    + int64_t(head_group) * LogicalHeads * V32HeadDim;
+                for (int i = tid; i < BM * (DQK / 16); i += Threads) {
+                    const int row = i / (DQK / 16);
+                    const int dim = i % (DQK / 16) * 16;
+                    const auto* src = q_src + int64_t(row) * V32HeadDim + dim;
+                    auto* dst = dim < Prefix * 32
+                        ? reinterpret_cast<cute::uint128_t*>(&sQt(row, dim))
+                        : reinterpret_cast<cute::uint128_t*>(&tail(row, dim - Prefix * 32));
+                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                        *reinterpret_cast<const cute::uint128_t*>(src), *dst, true);
+                }
+                cute::cp_async_fence();
+                cute::cp_async_wait<0>();
+                async_q = true;
+            }
+        }
+        if (!async_q)
+            prepare_v32_q<Raw, BM, LogicalHeads, Prefix>(p, q_token, head_group, sQt, tail, tid);
+        __syncthreads();
+    } else {
+        for (int chunk = tid; chunk < BM * ((DQK - Prefix * 32) / 16); chunk += Threads) {
+            const int row = chunk / ((DQK - Prefix * 32) / 16);
+            const int col = chunk % ((DQK - Prefix * 32) / 16) * 16;
+            *reinterpret_cast<uint128_t*>(&tail(row, col)) =
+                *reinterpret_cast<const uint128_t*>(&sQt(row, col + Prefix * 32));
+        }
     }
     auto issue_K = [&](int t) {
         Tensor stage = make_tensor(make_smem_ptr(pK + (t & 1) * KTILE), LayoutK8{});
-        issue_k<true>(p, stage, sIdx + source_tile(t) * BN, tid);
+        const auto* tile_indices = sIdx + source_tile(t) * BN;
+        if constexpr (Raw)
+            issue_raw_k(p, stage, tile_indices, tid);
+        else if constexpr (V32)
+            issue_v32_k(p, stage, raw_tail, tile_indices, tid, p.kv_unit_mode);
+        else
+            issue_k<true>(p, stage, tile_indices, tid);
+    };
+    auto finish_K = [&](int t) {
+        Tensor stage = make_tensor(make_smem_ptr(pK + (t & 1) * KTILE), LayoutK8{});
+        finish_v32_k<V32Unroll>(p, stage, raw_tail, sIdx + t * BN, tid);
     };
     // PV reads the same swizzled KV stage as QK for both head tiles.
     const int vrow = (lane & 3) * 4 + ((lane >> 2) & 3);
@@ -2720,8 +3276,17 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
             PPU_LDM((uint32_t *)&rQ(0, 0, k), qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2, qk_lbo_a,
                 qk_sbo_a);
     }
-    __syncthreads(); // No KV0 overwrite before every prefix/tail read completes.
-    flashmla_fp8_std::prime_kv_pipeline(issue_K);
+    if constexpr (V32) {
+        cute::cp_async_wait<0>();
+        __syncthreads();
+        if constexpr (!Raw) {
+            finish_K(0);
+            __syncthreads();
+        }
+    } else {
+        __syncthreads(); // All Q reads must finish before KV0 overwrites them.
+        flashmla_fp8_std::prime_kv_pipeline(issue_K);
+    }
 
     for (int t = 0; t < active_tiles; ++t) {
         flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
@@ -2787,8 +3352,6 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
                 const int col = wn * 16 + (e / 8) * Traits::QKWarpN * 16 + (lane % 4) * 2 +
                                 ((e >> 2) & 1) * 8 + (e & 1);
                 const bool valid = sIdx[source_tile(t) * BN + col] >= 0;
-
-
                 acc_s(e) = valid ? acc_s(e) : -INFINITY;
             }
             if (tid == 0)
@@ -2797,34 +3360,15 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
             flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
         } // All participating QK warps reconverge before the block barrier.
         __syncthreads();
-        if constexpr (!SingleTile) {
         if (tid < BM) {
             flashmla_fp8_std::update_running_max<Traits, BM>(sPmax, sRunMax, sScale, sFlag, tid, qk_scale_log2);
         }
         __syncthreads();
 
-        }
         if (tid < QK_THREADS) {
-            float mx0, mx1;
-            if constexpr (SingleTile) {
-                float m0 = fmaxf(sPmax[r0], sPmax[BM + r0]);
-                float m1 = fmaxf(sPmax[r1], sPmax[BM + r1]);
-                if constexpr (Traits::QKWarpN == 4) {
-                    m0 = fmaxf(m0, fmaxf(sPmax[2 * BM + r0], sPmax[3 * BM + r0]));
-                    m1 = fmaxf(m1, fmaxf(sPmax[2 * BM + r1], sPmax[3 * BM + r1]));
-                }
-                mx0 = fmaxf(NEG_INF, ceilf(m0 * qk_scale_log2));
-                mx1 = fmaxf(NEG_INF, ceilf(m1 * qk_scale_log2));
-                if (wn == 0 && (lane & 3) == 0) {
-                    sRunMax[r0] = mx0;
-                    sRunMax[r1] = mx1;
-                }
-            } else {
-                mx0 = sRunMax[r0];
-                mx1 = sRunMax[r1];
-            }
+            const float mx0 = sRunMax[r0], mx1 = sRunMax[r1];
             if constexpr (Channelwise) {
-                publish_pv_fragments<Traits, BM, ScoreValues>(
+                publish_pv_fragments<Traits, BM, ScoreValues, false, false, ProbabilityLayout::Interleaved, V32>(
                     acc_s, pP, sPsum, lane, wm, wn, r0, r1, mx0, mx1, qk_scale_log2);
             } else {
                 flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues>(
@@ -2832,49 +3376,112 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
             }
         }
 
-        if (!SingleTile && *sFlag) {
+        if (*sFlag) {
             flashmla_fp8_std::rescale_output<Traits, BM>(acc_o, sScale, mi);
+        }
+        if constexpr (V32) {
+            if (t + 1 < active_tiles) cute::cp_async_wait<0>();
         }
         __syncthreads();
 
         if (tid < BM) {
-            flashmla_fp8_std::update_running_sum<Traits, BM, SingleTile>(sPsum, sRunSum, sScale, tid);
+            flashmla_fp8_std::update_running_sum<Traits, BM, false>(sPsum, sRunSum, sScale, tid);
         }
 
         // Accumulate PV directly in the running output fragment.
         // Fragment storage follows the logical PV operand shape. Actual loads
         // transpose four-byte pieces from the swizzled KV stage into that shape.
         if constexpr (Channelwise) {
-            accumulate_pv_direct<BM>(pK + (t & 1) * KTILE, pP, rP, mpv, acc_o);
+            if constexpr (V32 && BM == 64) {
+                accumulate_pv_64_heads<true, false>(pK + (t & 1) * KTILE, pP, rP, mpv, acc_o);
+            } else {
+                accumulate_pv_direct<BM>(pK + (t & 1) * KTILE, pP, rP, mpv, acc_o);
+            }
         } else {
             flashmla_fp8_std::accumulate_pv<Traits, BM, BN>(
                 tpv, rP, mpv, acc_o, pK + (t & 1) * KTILE, ptsm0, voff);
         }
 
-        flashmla_fp8_std::wait_next_kv(t, active_tiles);
+        if constexpr (V32) {
+            if (t + 1 < active_tiles) {
+                if constexpr (!Raw) finish_K(t + 1);
+                __syncthreads();
+            }
+        } else {
+            flashmla_fp8_std::wait_next_kv(t, active_tiles);
+        }
     }
-    // Publish the final running sum before any PV warp consumes it.
-    __syncthreads();
-    float rs[BM / 8];
-#pragma unroll
-    for (int j = 0; j < BM / 8; ++j) {
-        float s = sRunSum[j * 8 + mi];
-        if (p.attn_sink) {
+    // Fold the sink and inverse sum into a per-row factor. The H64 V3.2 loop,
+    // including the raw native path, lets each row owner publish sScale once:
+    // its last-tile running sum and max are already final when the loop exits.
+    // All other sScale readers are ordered before the write: rescale_output
+    // runs before the loop's per-tile barrier, and update_running_sum runs on
+    // the same row owner, so no extra barrier is needed. The existing final
+    // CTA barrier then publishes the factors to every consumer, which reads
+    // them instead of repeating the sink load, exp2 and divide per lane.
+    auto row_scale = [&](int row) {
+        float s = sRunSum[row];
+        if (splits == 1 && p.attn_sink && row < LogicalHeads) {
             // s is P_SCALE * sum(exp2(logit - running_max)). attn_sink is in
             // natural-log space, matching sparse_prefill_fwd's public contract.
-            const float sink_log2 = p.attn_sink[head_group * BM + j * 8 + mi] * 1.4426950408889634f;
-            s += exp2f(sink_log2 - sRunMax[j * 8 + mi] + LOG2_P_SCALE);
+            const float sink_log2 = p.attn_sink[head_group * LogicalHeads + row] * 1.4426950408889634f;
+            s += exp2f(sink_log2 - sRunMax[row] + LOG2_P_SCALE);
         }
-        rs[j] = (s > 0.f && s == s) ? (p.kv_scale / s) : 0.f;
+        return (s > 0.f && s == s) ? (p.kv_scale / s) : 0.f;
+    };
+    float rs[BM / 8];
+    if constexpr (V32 && BM == 64) {
+        if (tid < BM) sScale[tid] = row_scale(tid);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < BM / 8; ++j) rs[j] = sScale[j * 8 + mi];
+    } else {
+        // Smaller V3.2 head tiles and the V4.1 loop keep the original per-lane
+        // epilogue and its existing barrier position.
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < BM / 8; ++j) rs[j] = row_scale(j * 8 + mi);
     }
 
-    if (tid < BM) {
+    if (tid < LogicalHeads) {
         const float sum = sRunSum[tid];
-        p.lse[int64_t(q_token) * p.h_q + head_group * BM + tid] = sum > 0.f
-            ? (sRunMax[tid] + log2f(sum / P_SCALE)) * float(M_LN2) : INFINITY;
+        if constexpr (Raw) {
+            // Native flat contract: base-2 LSE, -inf for an empty row, no sink.
+            flashmla::sparse_native_fp8::store_lse(p.lse, q_token,
+                head_group * LogicalHeads + tid, p.h_q, p.lse_queries,
+                sum > 0.f ? sRunMax[tid] + log2f(sum / P_SCALE) : -INFINITY);
+        } else {
+            float* lse = p.lse;
+            if constexpr (V32) {
+                if (splits > 1) lse = p.split.lse_accum;
+            }
+            lse[part_row + tid] = sum > 0.f
+                ? (sRunMax[tid] + log2f(sum / P_SCALE)) * float(M_LN2)
+                : (splits > 1 ? -INFINITY : INFINITY);
+        }
+    }
+    if constexpr (V32) {
+        if constexpr (Raw) {
+            // Raw output has no inverse RoPE; write packed BF16 channels
+            // straight to the native result tensor.
+            auto out = make_tensor(make_gmem_ptr(p.out + part_row * DV),
+                Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
+            normalize_direct_pv<BM, LogicalHeads, true>(acc_o, out, rs, lane, wp);
+            return;
+        }
+        if (splits > 1) {
+            auto partial = make_tensor(make_gmem_ptr(p.split.o_accum + part_row * DV),
+                Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
+            normalize_direct_pv<BM, LogicalHeads>(acc_o, partial, rs, lane, wp);
+            return;
+        }
+        // V3.2 has no inverse output RoPE. Reduce and pack each eight-head
+        // group directly from the PV registers, including the H64 tile.
+        store_channelwise_fragment<LogicalHeads / 8, false>(p, q_token, head_group, acc_o, rs, smem, wp, lane);
+        return;
     }
     // All normalization factors are now in registers. Reuse Q/K/P shared
-    // memory for FP32 output, then apply inverse RoPE and block-32 quantization.
+    // memory for FP32 output and the selected output postprocessing.
     __syncthreads();
     using OutputAtom = decltype(composition(Swizzle<2, 2, 3>{},
         Layout<Shape<_8, _16>, Stride<_16, _1>>{}));
@@ -2891,7 +3498,7 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
         }
     }
     __syncthreads();
-    if constexpr (Channelwise) store_channelwise_output<BM>(p, q_token, head_group, staged, tid);
+    if constexpr (Channelwise) store_channelwise_output<LogicalHeads, !V32>(p, q_token, head_group, staged, tid);
     else store_output<BM>(p, q_token, head_group, staged, tid);
 
 }
@@ -3190,6 +3797,146 @@ void run_fused_norm_rope_attn_rope_cast_decode_fp8(const Params& p) {
 
 void run_fused_norm_rope_attn_rope_cast_decode_fp8_channelwise(const Params& p) {
     launch_native_fp8<true>(p);
+}
+
+void run_fused_norm_rope_attn_rope_cast_decode_v32_fp8(
+        const Params& p, const SplitKVParams& split, bool qbf) {
+    const bool h8 = p.h_q == 8;
+    const int splits = split.num_splits ? split.num_sm_parts : 1;
+    const bool split_heads = !h8 && splits == 1 && p.s_q <= 16;
+    const int head_groups = split_heads ? 2 : 1;
+    const int shared = h8 ? v32_shared_bytes<16>()
+                       : split_heads ? v32_shared_bytes<32>() : v32_shared_bytes<64>();
+    auto kernel = h8 ? mega_fp8_compact_std_kernel<true, 16, V32HeadDim, 8>
+                     : split_heads ? mega_fp8_compact_std_kernel<true, 32, V32HeadDim>
+                                   : mega_fp8_compact_std_kernel<true, 64, V32HeadDim>;
+    // Partial KV unrolling is faster for large batches of short lists.
+    if (!h8 && p.s_q >= 512 && p.topk <= 256)
+        kernel = mega_fp8_compact_std_kernel<true, 64, V32HeadDim, 64, 4>;
+    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+    kernel<<<dim3(p.s_q * head_groups, splits), Threads, shared, p.stream>>>(
+        V32Params{p, split, v32_kv_unit_mode(p), qbf}, (p.topk + 63) / 64);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Non-fused native D576 decode through the shared Mega loop. Returns false
+// outside the H64 single-split shape so the caller keeps its own path.
+bool try_v32_shared_decode(const flashmla::sparse_native_fp8::AttentionParams& params) {
+    if (params.dim != V32HeadDim || params.heads != 64) return false;
+    if (params.splits != 1 || params.qpr != 1) return false;
+    if (params.queries <= 0 || params.kvrows <= 0) return false;
+    if (params.width <= 0 || params.width > 2048 || params.width % 64 != 0) return false;
+    // E4M3 only wins on the short fixed list; long lists keep the wide kernel,
+    // while BF16 accepts both.
+    if (params.width != 128 && !(params.qbf && params.width >= 512)) return false;
+    if (params.queries < 2 * params.compute_units) return false;
+    if (params.compute_units != 39) return false;
+    if (params.maxima != nullptr) return false;
+    if (params.extra != nullptr || params.extra_width != 0 || params.extra_rows != 0) return false;
+    if (params.idx == nullptr) return false;
+    // Single flat pool: contiguous [token, head, dim] Q in the native layout.
+    if (params.qst != params.heads * params.dim || params.qsh != params.dim) return false;
+    if (!params.q || !params.kv || !params.out || !params.lse) return false;
+    if ((reinterpret_cast<uintptr_t>(params.q) & 15) || (reinterpret_cast<uintptr_t>(params.kv) & 15))
+        return false;
+    if (reinterpret_cast<uintptr_t>(params.out) & 7) return false;
+
+    RawV32Params rp{};
+    rp.q = params.q;
+    rp.kv = params.kv;
+    rp.indices = params.idx;
+    rp.topk_length = params.lengths;
+    rp.attn_sink = params.sink;
+    rp.s_kv = params.kvrows;
+    rp.s_q = params.queries;
+    rp.h_q = params.heads;
+    rp.topk = params.width;
+    rp.stride_q_s_q = params.qst;
+    rp.stride_indices_s_q = params.width;
+    rp.q_scale = 1.f;
+    rp.kv_scale = params.os;
+    rp.sm_scale_log2 = params.scale;
+    rp.lse = params.lse;
+    rp.out = static_cast<cutlass::bfloat16_t*>(params.out);
+    rp.lse_queries = params.lse_queries;
+    rp.qbf = params.qbf;
+    rp.stream = params.stream;
+
+    const int shared = V32RawShared;
+    auto kernel = mega_fp8_compact_std_kernel<true, 64, V32HeadDim, 64, 8, true>;
+    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+    kernel<<<dim3(params.queries, 1), Threads, shared, params.stream>>>(rp, 0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return true;
+}
+
+// Flatten only the selected 656-byte rows into the 576-byte native pool inside
+// the same call, then run the unfused N128 wide scan with the fused Q
+// preparation and channelwise FP8 epilogue.
+void run_fused_norm_rope_attn_rope_cast_decode_v32_fp8_reuse(
+        const Params& p, void* flat, void* bits, bool qbf) {
+    TORCH_INTERNAL_ASSERT(p.s_kv > 0 && p.s_kv <= 2 * V32MarkWords * 32
+        && p.page_block_size > 0 && p.s_q > 0 && p.topk > 0,
+        "V3.2 reuse decode needs a bounded flat pool and non-empty grid");
+    auto* marked = static_cast<unsigned int*>(bits);
+    const int words = (p.s_kv + 31) / 32;
+    clear_v32_bits<<<(words + 255) / 256, 256, 0, p.stream>>>(marked, words);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const int64_t total = int64_t(p.s_q) * p.topk;
+    const auto* device = flashmla::sparse_native_fp8::device_properties();
+    const bool wide_mark = !qbf && p.s_kv >= 65536 &&
+        device != nullptr && device->max_threads >= 1024;
+    auto mark = [&](int64_t offset, int64_t size, const int* done) {
+        // Mid pool uses one or two groups of 39 CTAs by per-call size.
+        // The large bitmap keeps two groups.
+        const bool single_wave = words <= V32MarkWords && size < (int64_t(1) << 20);
+        const int blocks = wide_mark ? (single_wave ? 39 : 78) : 128;
+        const int threads = wide_mark ? 1024 : 256;
+        if (words <= V32MarkWords)
+            mark_v32_bits<V32MarkWords><<<blocks, threads, 0, p.stream>>>(p, marked, offset, size, done);
+        else
+            mark_v32_bits<2 * V32MarkWords><<<blocks, threads, 0, p.stream>>>(p, marked, offset, size, done);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    const bool high_reuse = !qbf && total >= (1LL << 22) && total >= 40LL * p.s_kv;
+    if (high_reuse) {
+        // Flag borrows flat[0] before pack, unmarked slots are never decoded.
+        const int64_t split = int64_t(16) * p.s_kv;
+        auto* done = reinterpret_cast<int*>(flat);
+        mark(0, split, nullptr);
+        verify_v32_bits<<<1, 256, 0, p.stream>>>(marked, done, p.s_kv);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        mark(split, total - split, done);
+    } else {
+        mark(0, total, nullptr);
+    }
+    const int kv_unit_mode = v32_kv_unit_mode(p);
+    pack_v32_flat<<<int((int64_t(p.s_kv) + 31) / 32), 256, 0, p.stream>>>(
+        p, static_cast<E4M3*>(flat), marked, kv_unit_mode);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    constexpr int WideShared = flashmla_fp8_std::WideScanSharedBytes;
+    static_assert(V32HeadDim == 576);
+    const bool partial_wide = (p.topk % 128) == 64;
+    const int n_tiles = partial_wide ? (p.topk + 127) / 128 : p.topk / 128;
+    using flashmla_fp8_std::resident_wide_scan_kernel;
+    const bool aiu_q = !qbf && !partial_wide &&
+        flashmla::sparse_native_fp8::aiu_q_eligible(
+            p.topk, p.s_kv, p.h_q, p.d_qk, p.q, p.stride_q_s_q);
+    auto kernel = resident_wide_scan_kernel<false, false, false, V32Params, WideFusedPolicy>(aiu_q);
+    if (partial_wide) {
+        kernel = resident_wide_scan_kernel<false, false, true, V32Params, WideFusedPolicy>();
+    } else if (!qbf && p.s_kv >= V32MarkWords * 32) {
+        kernel = resident_wide_scan_kernel<false, false, false, V32Params, WideFusedInterleavedPolicy>(aiu_q);
+    }
+    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, WideShared));
+    kernel<<<dim3(p.s_q), 256, WideShared, p.stream>>>(
+        V32Params{p, SplitKVParams{}, 0, qbf}, static_cast<const E4M3*>(flat), p.indices,
+        static_cast<cutlass::bfloat16_t*>(nullptr),
+        p.sm_scale_log2, n_tiles, p.s_kv, p.kv_scale, p.h_q,
+        nullptr, nullptr, p.attn_sink, p.topk_length, nullptr,
+        0, nullptr, nullptr, nullptr, partial_wide ? p.topk : 0, 0, 1, 0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn
