@@ -93,14 +93,14 @@ struct SwaStorePair {
     }
 };
 
-template<typename T, bool AlignedQueryInputs>
+template<typename T, bool AlignedQ, bool AlignedRope>
 __device__ __forceinline__ void stage_query(
     const typename T::FusedParams &p, int query, Element *dst, float *cached_rope,
     int tid, int q_head, int q_dim, int *ca_index_stage, const int *ca_indices, bool stage_ca_indices) {
     static_assert(!T::kUsePairedCubes);
     constexpr int kCubeElements = kRows * 64;
     const auto *q = reinterpret_cast<const Element *>(p.q_ptr) + int64_t(query) * p.stride_q_s_q;
-    const bool aligned = AlignedQueryInputs || (reinterpret_cast<uintptr_t>(q) & 15) == 0;
+    const bool aligned = AlignedQ || (reinterpret_cast<uintptr_t>(q) & 15) == 0;
     const auto *input = q + (q_dim / 16) * (kRows * 16) + q_head * 16 + (q_dim & 15);
     auto *output = dst + T::q_offset(q_head, q_dim);
     // Advancing by 64 channels preserves the per-head offset and swizzle.
@@ -122,7 +122,7 @@ __device__ __forceinline__ void stage_query(
     if (tid < 64) {
         const int pos = __ldg(p.token_positions + query);
         const auto *rope = p.cos_sin_cache + int64_t(pos) * 64;
-        if (AlignedQueryInputs || (reinterpret_cast<uintptr_t>(rope) & 15) == 0) {
+        if (AlignedRope || (reinterpret_cast<uintptr_t>(rope) & 15) == 0) {
             if (tid < 16)
                 copy_async<1>(cached_rope + 4 * tid, rope + 4 * tid);
         } else {
@@ -757,21 +757,35 @@ __device__ __forceinline__ float4 hs64_ldcg_f32x4(const float4* ptr) {
 #endif
 }
 
+struct SwaRowState {
+    uint32_t offset = 0;
+    int end = 0;
+    bool staged = false;
+    int group_length = 0;
+    int next_index = -1;
+    int tiles = -1;  // Number of expanded N16 tiles in B, -1 invalidates both banks.
+};
+
 template<typename T, bool PreloadCaScales, bool AlignedQueryInputs, bool DeeperQkPipeline,
          bool SmallCaSingleTail, bool StrictOnline = false, bool SplitKv = false,
          bool TailWaveOnly = false>
 __device__ __forceinline__ void run_query_impl(
     const typename T::FusedParams &p, int query, char *wksp_buf,
     const Hs64SmallSplitConfig* split_cfg = nullptr,
-    const Hs64SmallSplitScratch* split_scratch = nullptr) {
+    const Hs64SmallSplitScratch* split_scratch = nullptr,
+    SwaRowState* previous = nullptr) {
     static_assert(T::kBlockN == 64 && T::kBlockM == 64 && T::kHeadDim == 512 &&
                   T::kArch == 89 && T::NUM_THREADS == 512 && !T::kUsePairedCubes);
     constexpr int kSwaRowUnit = T::kPackedOffsets ? 8 : kHs64V41Fp8RowUnitBytes;
     constexpr bool kExtraFP4 = T::kHeadSplitExtraFP4;
     constexpr bool kPureSwa = !T::kPackedHasExtra;
-    constexpr bool kDeferLse = !StrictOnline && (T::kHeadSplitFixedWidth || kPureSwa || SmallCaSingleTail);
+    constexpr bool kSwaTail16 = T::kHeadSplitSwa256 && T::kPerTokenScale && !T::kPackedOffsets;
+    constexpr bool kDeferLse = !StrictOnline &&
+        (T::kHeadSplitFixedWidth || kPureSwa || kSwaTail16 || SmallCaSingleTail);
     constexpr bool kWideCa = T::kHeadSplitWideCa;
-    constexpr bool kFp8CaLookahead = T::kHeadSplitFp8CaLookahead;
+    // The second SWA pair aliases the FP8 extra stream. Stage its B-low
+    // half during QK(B), before PV(A) retires the destination bank.
+    constexpr bool kFp8CaLookahead = T::kHeadSplitFp8CaLookahead || kSwaTail16;
     constexpr bool kWideRowCopy = kWideCa && T::kHeadSplitTightPitch &&
         kFp8CaLookahead && AlignedQueryInputs;
     constexpr bool kRegBHigh = T::kHeadSplitRegBHigh && kFp8CaLookahead && AlignedQueryInputs;
@@ -792,10 +806,10 @@ __device__ __forceinline__ void run_query_impl(
     constexpr bool kDirectCaPipeline = kStrictOnline && T::kHeadSplitDirectCaPipeline;
     constexpr float kActiveHeadroom = float(T::kHeadSplitExactHeadroom);
     constexpr bool kLinearDirectKv = kDirectCaPipeline && AlignedQueryInputs && !kWideCa;
-    constexpr bool kRegisterCaIndex = kLinearDirectKv && T::kHeadSplitRegisterCaIndex;
+    constexpr bool kRegisterCaIndex = kSwaTail16 || (kLinearDirectKv && T::kHeadSplitRegisterCaIndex);
     // FP8 CA and SWA can share the SWA copy timing with the fixed FP4 route.
-    // Variable widths and FP8 lookahead retain their own copy schedules.
-    constexpr bool kInterleaveSwaCopies = kDirectCaPipeline || T::kHeadSplitInterleaveSwa ||
+    // Keep the initial SWA copies interleaved even when the second pair uses lookahead.
+    constexpr bool kInterleaveSwaCopies = kSwaTail16 || kDirectCaPipeline || T::kHeadSplitInterleaveSwa ||
         (!kExtraFP4 && !kFp8CaLookahead && !kVariableTopk && !kStrictOnline);
     static_assert(!kDirectCaPipeline || (!kPureSwa && !DeeperQkPipeline && !PreloadCaScales));
     constexpr bool kUseHeadroom = kStrictOnline;
@@ -845,6 +859,15 @@ __device__ __forceinline__ void run_query_impl(
     auto *reduction = reinterpret_cast<float *>(wksp_buf + kReductionOffset);
     auto *cached_rope = reduction + 2 * kRows;
     auto *correction = cached_rope + 64;
+    // The draft loop stages the next row during output conversion. Keep
+    // both RoPE rows live until the current row's last output read.
+    constexpr bool kDraftLoop = kSwaTail16 && !AlignedQueryInputs;
+    constexpr size_t kRopeOffset = kRowAddressOffset + kRowAddressBytes;
+    static_assert(!kDraftLoop || kRopeOffset + 64 * sizeof(float) <= sizeof(Plan));
+    auto draft_rope = [&](int row) {
+        return (row & 1) ? reinterpret_cast<float*>(wksp_buf + kRopeOffset) : reduction + 2 * kRows;
+    };
+    if constexpr (kDraftLoop) cached_rope = draft_rope(query);
     auto *group_peaks = reduction + 4 * kRows;
     auto *head_inv = group_peaks + 64;
     auto *valid_masks = reinterpret_cast<uint32_t *>(wksp_buf + kMaskOffset);
@@ -881,10 +904,16 @@ __device__ __forceinline__ void run_query_impl(
         }
     }
     auto stage_head_split_query = [&] {
-        stage_query<T, AlignedQueryInputs>(p, query, q, cached_rope, tid, q_head, q_dim,
-                       ca_index_stage, ca_indices, stage_ca_indices);
+        // try_launch_hs64_decode_wi checks Q and its stride. For 128+16 the
+        // two schedules are selected by row count, so both check RoPE here.
+        stage_query<T, AlignedQueryInputs || kSwaTail16, AlignedQueryInputs && !kSwaTail16>(
+            p, query, q, cached_rope, tid, q_head, q_dim, ca_index_stage, ca_indices, stage_ca_indices);
     };
-    stage_head_split_query();
+    if constexpr (kDraftLoop) {
+        if (!previous->staged) stage_head_split_query();
+    } else {
+        stage_head_split_query();
+    }
     auto effective_length = [&](int width, const int* lengths) {
         if constexpr (T::kUseTopkLengths) {
             if (lengths) return min(max(__ldg(lengths + query), 0), width);
@@ -919,7 +948,10 @@ __device__ __forceinline__ void run_query_impl(
         return (kTiles - 2) * kTile;
     }();
     int registered_ca_index = -1;
-    if constexpr (kRegisterCaIndex) {
+    if constexpr (kSwaTail16) {
+        // Overlap the short index gather with the first two SWA tiles.
+        if (tid < extra_length) registered_ca_index = __ldg(ca_indices + tid);
+    } else if constexpr (kRegisterCaIndex) {
         if (tid < extra_length) {
             const uint64_t address = reinterpret_cast<uint64_t>(ca_indices + tid);
             asm volatile("ppu.ld.global.cg.u32 %0, [%1];" : "=r"(registered_ca_index) : "l"(address) : "memory");
@@ -958,6 +990,7 @@ __device__ __forceinline__ void run_query_impl(
         // The other lanes can issue SWA copies while the initial Q is in flight.
         constexpr unsigned full = 0xffffffffu;
         const bool split_ca_start = SplitKv && (split_cfg->start_pair >= 1);
+        bool reuse_main = false;
         if (!split_ca_start) {
             const int copy_lane = lane & 15;
             uint32_t resolved_row = kInvalidRow;
@@ -966,29 +999,44 @@ __device__ __forceinline__ void run_query_impl(
                 const int token = tid / 16 + (copy_lane & 1) * (kTile / 2);
                 const int slot = tile * kTile + token;
                 if ((!T::kUseTopkLengths && !kVariableTopk) || slot < main_length) {
-                    const int index = __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot);
+                    const int index = kDraftLoop && previous->staged ? previous->next_index
+                        : __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot);
                     resolved_row = row_for_index<false, kSwaRowUnit, true, false, kLinearDirectKv>(p, index);
                 }
                 kv_rows[slot] = resolved_row;
+            }
+            if ((kSwaTail16 || (kPureSwa && T::kPerTokenScale)) && previous != nullptr) {
+                // Each warp owns the same A/B rows for both staging and unpacking.
+                // Compare resolved offsets (including masked rows) before reusing
+                // its two banks. On short windows only the active B tiles are
+                // expanded. A tail beyond 16 tokens overwrites the main banks.
+                const bool matched = !__any_sync(full, resolved_row != previous->offset);
+                reuse_main = previous->tiles == swa_b_tiles && extra_length <= 16 && matched;
+                previous->offset = resolved_row;
+                previous->tiles = extra_length <= 16 ? swa_b_tiles : -1;
             }
             const uint2 rows_a = make_uint2(__shfl_sync(full, resolved_row, 0, 16),
                                           __shfl_sync(full, resolved_row, 1, 16));
             const uint2 rows_b = make_uint2(__shfl_sync(full, resolved_row, 2, 16),
                                           __shfl_sync(full, resolved_row, 3, 16));
             if constexpr (kInterleaveSwaCopies) {
-                // Publish Q, RoPE and the indices with the SWA copy groups still in flight.
-                stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                    p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
-                stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                    p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
-                if (!skip_swa_b) {
-                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                        p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
-                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                        p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
-                    FLASH_MLA_PIPE_WAIT_PRIOR(4);
+                if (reuse_main) {
+                    FLASH_MLA_PIPE_WAIT_PRIOR(0);
                 } else {
-                    FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                    // Publish Q, RoPE and the indices with the SWA copy groups still in flight.
+                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
+                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                    stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
+                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                    if (!skip_swa_b) {
+                        stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
+                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                        stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
+                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                        FLASH_MLA_PIPE_WAIT_PRIOR(4);
+                    } else {
+                        FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                    }
                 }
                 __ppu_barrier_sync(0, kThreads, 1u);
             } else {
@@ -1060,6 +1108,11 @@ __device__ __forceinline__ void run_query_impl(
                 + 2 * (j & 3) + side;
             return read_paired_matrix<false>(address, 513 - 2 * side, 64);
         };
+        if constexpr (kDraftLoop) {
+            // Delay the primary CTA's vote until Q and the first KV pair are in flight.
+            if (!previous->staged && !__all_sync(full, previous->group_length <= 144))
+                previous->end = query + 1;
+        }
         if constexpr (kEarlyRope) rotate_query<T>(q, cached_rope, q_head, q_dim);
         // In both D groups the first eight fragments are outside the RoPE tail.
         #pragma unroll
@@ -1101,7 +1154,7 @@ __device__ __forceinline__ void run_query_impl(
                         reinterpret_cast<uint32_t*>(ca_index_stage), tid, warp, lane);
                 }
             }
-            publish_paired_row(2 * kTile + tid, extra_row);
+            if (!kSwaTail16 || extra_length > 0) publish_paired_row(2 * kTile + tid, extra_row);
             if constexpr (PreloadCaScales) {
                 if (extra_row != kInvalidRow) {
                     const auto* base = reinterpret_cast<const uint8_t*>(p.extra_k_ptr);
@@ -1121,17 +1174,20 @@ __device__ __forceinline__ void run_query_impl(
         }
         if constexpr (!kEarlyRope) rotate_query<T>(q, cached_rope, q_head, q_dim);
         if constexpr ((!kDirectCaPipeline || (SplitKv && TailWaveOnly)) && !kPureSwa && !kWideRowCopy) {
-            if constexpr (kInterleaveSwaCopies || kDirectCaPipeline)
-                __ppu_barrier_sync(0, kThreads, 1u);
-            else if constexpr (kUseScopedPublication)
-                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
-            else
-                __syncthreads();
-            #pragma unroll
-            for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
+            // Without extra rows, Q stays live until the pair-entry barrier.
+            if (!kSwaTail16 || extra_length > 0) {
+                if constexpr (kInterleaveSwaCopies || kDirectCaPipeline)
+                    __ppu_barrier_sync(0, kThreads, 1u);
+                else if constexpr (kUseScopedPublication)
+                    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
+                else
+                    __syncthreads();
+                #pragma unroll
+                for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
+            }
         }
 
-        if (!split_ca_start) {
+        if (!split_ca_start && !reuse_main) {
             if constexpr (kInterleaveSwaCopies) {
                 if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(1);
                 else FLASH_MLA_PIPE_WAIT_PRIOR(3);
@@ -1258,10 +1314,12 @@ __device__ __forceinline__ void run_query_impl(
         constexpr int kScorePlaneBytes = kThreads * 16;
         static_assert(2 * kScorePlaneBytes <= kRawBytes);
         const uint32_t retired_raw = cute::cast_smem_ptr_to_uint(raw);
-        auto warpgroup_cooperative_qkt_gemm = [&](const auto &sK, float (&score)[8], auto first_side,
+        auto warpgroup_cooperative_qkt_gemm = [&](const auto &sK, auto &score, auto first_side,
                                   auto late_chunk, auto split_swa_b, uint32_t first_score_exchange,
                                   auto after_priming, auto stage_microchunk, int tail_tiles) {
             constexpr bool first_panel = decltype(first_side)::value;
+            constexpr bool single_atom = sizeof(score) == 4 * sizeof(float);
+            static_assert(single_atom || sizeof(score) == 8 * sizeof(float));
             constexpr bool direct_steady_a = kDirectCaPipeline && first_panel && decltype(late_chunk)::value;
             constexpr int chunk_stride = decltype(late_chunk)::value ? 8 : 4;
             constexpr int chunk_phase = decltype(late_chunk)::value ? 6 : 0;
@@ -1306,7 +1364,13 @@ __device__ __forceinline__ void run_query_impl(
                 });
 
             };
-            if constexpr (kPureSwa && !first_panel) {
+            if constexpr (single_atom) {
+                // Only N pair zero participates in the final N16 atom.
+                cute::for_each(cute::make_seq<16>{}, [&](auto i) {
+                    constexpr int j = decltype(i)::value;
+                    bf16_mma(score0, q_cache[j], load_key(2 * j));
+                });
+            } else if constexpr (kPureSwa && !first_panel) {
                 const int pair_tiles = tail_tiles - 2 * n_pair;
                 if (tail_tiles > 0 && pair_tiles < 2) {
                     // Last nonempty N pair may own only its even N16 atom.
@@ -1343,29 +1407,34 @@ __device__ __forceinline__ void run_query_impl(
                 // Keep both fragment rows scalarized. A runtime subscript
                 // materializes the scores in thread-local memory.
                 send[index] = d_group ? score0[row0] : score0[row1];
-                send[index + 4] = d_group ? score1[row0] : score1[row1];
+                if constexpr (!single_atom)
+                    send[index + 4] = d_group ? score1[row0] : score1[row1];
                 score[index] = d_group ? score0[row1] : score0[row0];
-                score[index + 4] = d_group ? score1[row1] : score1[row0];
+                if constexpr (!single_atom)
+                    score[index + 4] = d_group ? score1[row1] : score1[row0];
             });
-            const uint32_t base = first_panel ? first_score_exchange : exchange;
+            const uint32_t base = single_atom ? retired_raw : (first_panel ? first_score_exchange : exchange);
             const int write_lane = first_panel ? first_exchange_lane : tid;
             cutlass::arch::shared_store<16>(base + write_lane * 16, send);
-            cutlass::arch::shared_store<16>(base + write_lane * 16 + kScorePlaneBytes, send + 4);
+            if constexpr (!single_atom)
+                cutlass::arch::shared_store<16>(base + write_lane * 16 + kScorePlaneBytes, send + 4);
         };
-        auto merge_scores = [&](float (&score)[8], auto first_side, uint32_t first_score_exchange) {
+        auto merge_scores = [&](auto &score, auto first_side, uint32_t first_score_exchange) {
             constexpr bool first_panel = decltype(first_side)::value;
-            const uint32_t base = first_panel ? first_score_exchange : exchange;
+            constexpr int count = sizeof(score) / sizeof(float);
+            const uint32_t base = count == 4 ? retired_raw : (first_panel ? first_score_exchange : exchange);
             const int read_lane = first_panel ? first_exchange_lane ^ 64 : peer_lane;
             alignas(16) float peer[8];
             cutlass::arch::shared_load<16>(peer, base + read_lane * 16);
-            cutlass::arch::shared_load<16>(peer + 4, base + read_lane * 16 + kScorePlaneBytes);
+            if constexpr (count == 8)
+                cutlass::arch::shared_load<16>(peer + 4, base + read_lane * 16 + kScorePlaneBytes);
             #pragma unroll
-            for (int i = 0; i < 8; ++i) score[i] += peer[i];
+            for (int i = 0; i < count; ++i) score[i] += peer[i];
             if constexpr (kVariableTopk) {
                 if (p.enable_q_norm) {
                     // Match the WI order by applying RMS before softmax scaling.
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) score[i] *= q_norm;
+                    for (int i = 0; i < count; ++i) score[i] *= q_norm;
                 }
             }
         };
@@ -1403,13 +1472,13 @@ __device__ __forceinline__ void run_query_impl(
             }
         };
 
-        auto pair_maximum = [&](const float (&scores)[2][8]) {
+        auto pair_maximum = [&](const float (&scores)[2][8], float tail_max = -INFINITY) {
             float maxima[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i)
                 maxima[i] = fmaxf(fmaxf(scores[0][i], scores[0][i + 4]),
                                   fmaxf(scores[1][i], scores[1][i + 4]));
-            float partial = fmaxf(-INFINITY,
+            float partial = fmaxf(tail_max,
                 fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])));
             partial = fmaxf(partial, __shfl_xor_sync(full, partial, 1));
             partial = fmaxf(partial, __shfl_xor_sync(full, partial, 2));
@@ -1858,6 +1927,8 @@ __device__ __forceinline__ void run_query_impl(
             constexpr bool has_next = decltype(produce_next)::value;
             constexpr bool prefetch_next = has_next && !kVariableTopk;
             constexpr bool swa = decltype(first_pair)::value;
+            constexpr bool tail16 = kSwaTail16 && std::is_same_v<decltype(last_tile), cute::Int<3>>;
+            static_assert(!tail16 || (swa && !has_next && kInterleaveSwaCopies && !kStrictOnline));
             auto *direct_strict_vote = swa ? nullptr : direct_strict_votes + first - 2 + wg;
             constexpr bool kStrictResidual =
                 kStrictOnline && T::kUseTopkLengths && !T::kHeadSplitSwa256 && !kPureSwa;
@@ -1889,6 +1960,18 @@ __device__ __forceinline__ void run_query_impl(
                     }
                 }
             }
+            // One warp per extra row. The paired row table interleaves rows
+            // 0..31 with 32..63. Invalid rows must also produce zero V.
+            uint4 tail_payload{};
+            uint8_t tail_scale = 0;
+            if constexpr (tail16) {
+                const uint32_t row = kv_rows[2 * kTile + 2 * warp];
+                if (row != kInvalidRow) {
+                    const auto *src = reinterpret_cast<const uint8_t *>(p.extra_k_ptr) + uint64_t(row) * kCaRowUnit;
+                    tail_payload = __ldg(reinterpret_cast<const uint4 *>(src) + lane);
+                    tail_scale = __ldg(src + kHeadDim + lane / 2);
+                }
+            }
             // When the previous PV tail publishes KV, no pair-entry
             // rendezvous is needed after the initial SWA pair.
             if constexpr ((!kPublishInPvTail && !kDirectCaPipeline) || swa) {
@@ -1911,7 +1994,8 @@ __device__ __forceinline__ void run_query_impl(
                 // Use the idle score exchange while the remaining Q fragments are live.
                 stage_ca_fp8(next_tile_a, first + 2, copy_first_ca_low);
             }
-            if constexpr ((kPureSwa || (kWideRowCopy && !kSlimPre)) && swa) {
+            if constexpr ((kPureSwa || (kWideRowCopy && !kSlimPre) ||
+                           (kSwaTail16 && !has_next && !tail16)) && swa) {
                 // The pair-entry barrier also publishes the rotated Q tail.
                 #pragma unroll
                 for (int j = 8; j < 16; ++j) q_cache[j] = load_q_fragment(j);
@@ -1944,6 +2028,12 @@ __device__ __forceinline__ void run_query_impl(
                 }
             }
             float scores[2][8];
+            float tail_scores[4];
+            // After expanding B, reuse its scratch for the tail D exchange
+            // and a disjoint P panel in the normal swizzled layout.
+            static_assert(2 * kScorePlaneBytes + kRows * kTile * sizeof(Element) <= kRawBytes);
+            auto tail_panel = cute::make_tensor(cute::make_smem_ptr(
+                reinterpret_cast<Element *>(raw + 2 * kScorePlaneBytes)), typename T::SmemLayoutP0{});
             auto panel_a = sP(false);
             auto panel_b = sP(true);
             float fixed_pair_sum = 0.f;
@@ -2017,7 +2107,7 @@ __device__ __forceinline__ void run_query_impl(
                             }
                         }
                     } else if constexpr (c == 0 || c == 2 || c == 4 || c == 6) {
-                        if (!skip_swa_b) {
+                        if (!skip_swa_b && !reuse_main) {
                             if constexpr (c == 0) {
                                 // Ordinary FP8 CA0, if present, is the sole newer copy group.
                                 FLASH_MLA_PIPE_WAIT_PRIOR(prefetch_next ? 1 : 0);
@@ -2096,6 +2186,13 @@ __device__ __forceinline__ void run_query_impl(
                     }
                 }
             }, false);
+            if constexpr (tail16) {
+                // Q is retired. Publish its replacement with B below.
+                const uint32_t offset = PairedKvLayout{}(warp, lane * 16);
+                const SwaStorePair dst{kv_data(next_tile_a), offset};
+                hs64_store_v41_fp8_from_stage<T, true, Hs64Fp8Scale::PackedBF16>(
+                    dst, 0, 0, 0, tail_payload, tail_scale, true);
+            }
             if constexpr (kDirectCaPipeline && (swa || !has_next))
                 __ppu_barrier_sync(0, kThreads, 1u);
             if constexpr (swa && !kDirectCaPipeline) {
@@ -2231,7 +2328,8 @@ __device__ __forceinline__ void run_query_impl(
                                 if constexpr (c == 5 || c == 7)
                                     expand_main<true, (c == 7 ? 1 : 0), T>(next_tile_a, raw, tid, swa_lane_offset);
                             }
-                        } else if constexpr (kPipeExpand && !kWideRowCopy) {
+                        } else if constexpr ((kPipeExpand || kSwaTail16) && !kWideRowCopy) {
+                            // Pipeline the first extra tile while QK consumes the second SWA tile.
                             constexpr int kS = T::kHeadSplitQkbShift;
                             if constexpr (c == kS) {
                                 FLASH_MLA_PIPE_WAIT_PRIOR(1);
@@ -2319,6 +2417,11 @@ __device__ __forceinline__ void run_query_impl(
                         for (int i = 0; i < kPrefixA; ++i) prefix_a[i] = load(i);
                     }
                 }, tail_tiles_b);
+                if constexpr (tail16) {
+                    if (n_pair == 0)
+                        warpgroup_cooperative_qkt_gemm(next_tile_a, tail_scores, std::false_type{},
+                            std::false_type{}, std::false_type{}, retired_raw, [] {}, [](auto) {}, 1);
+                }
                 // The CA pair writes to two disjoint buffers, both published here.
                 hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(d_barrier, 64);
                 if constexpr (!swa && !kDirectCaPipeline)
@@ -2386,11 +2489,39 @@ __device__ __forceinline__ void run_query_impl(
                     }
                 }
             } else if constexpr (swa) {
-                max_so_far = pair_maximum(scores);
+                float tail_max = -INFINITY;
+                if constexpr (tail16) {
+                    if (n_pair == 0) {
+                        merge_scores(tail_scores, std::false_type{}, retired_raw);
+                        const uint32_t active = valid_masks[2 * kTile / 32] >> token0;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t bit = 1u << ((i / 2) * 8 + (i & 1));
+                            if (!scale_after_max) tail_scores[i] *= softmax_scale;
+                            if (!(active & bit)) tail_scores[i] = -INFINITY;
+                            tail_max = fmaxf(tail_max, tail_scores[i]);
+                        }
+                    }
+                }
+                max_so_far = pair_maximum(scores, tail_max);
                 if constexpr (has_next) {
                     if (!refine_pv()) max_so_far += kCenterHeadroom;
                 }
-                sum = finish_sum(pack_probabilities(scores, panel_a, panel_b, std::true_type{}).sum);
+                float pair_sum = pack_probabilities(scores, panel_a, panel_b, std::true_type{}).sum;
+                if constexpr (tail16) {
+                    if (n_pair == 0) {
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            const float x = max_so_far == -INFINITY ? 0.f : probability(tail_scores[2 * i]);
+                            const float y = max_so_far == -INFINITY ? 0.f : probability(tail_scores[2 * i + 1]);
+                            pair_sum += x + y;
+                            const auto packed = FLASH_MLA_FLOAT22BF162_RN(make_float2(x, y));
+                            *reinterpret_cast<uint32_t *>(&tail_panel(score_head, token0 + i * 8)) =
+                                *reinterpret_cast<const uint32_t *>(&packed);
+                        }
+                    }
+                }
+                sum = finish_sum(pair_sum);
             } else {
                 if constexpr (!use_retired_raw) {
                     // Finish the D exchange before reusing its P panels.
@@ -2700,6 +2831,18 @@ __device__ __forceinline__ void run_query_impl(
                 }
             }, tail_tiles_b, prefix_b, cute::Int<kPrefetchPV ? 3 : 0>{},
                std::bool_constant<kDirectCaPipeline && prefetch_next>{}, finish_normalizer);
+            if constexpr (tail16) {
+                // PV(A)'s WG barrier already published the tail probabilities.
+                const auto load_value = pv_loader(next_tile_a);
+                const uint32_t p_base = matrix_base(cute::raw_pointer_cast(tail_panel.data())) + wg * 32 * 8;
+                const uint4 p0 = read_matrix(p_base), p1 = read_matrix(p_base + 128);
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const auto value = load_value(n);
+                    bf16_mma(acc[0][n], p0, value);
+                    bf16_mma(acc[1][n], p1, value);
+                }
+            }
         };
         auto process_pair = [&](int first, int bank, auto produce_next, auto first_pair,
                                 auto last_tile, auto correct_probability) {
@@ -2913,6 +3056,12 @@ __device__ __forceinline__ void run_query_impl(
         } else if constexpr (T::kUseTopkLengths) {
             if (active_tiles == 2) {
                 process_pair(0, 0, std::false_type{}, std::true_type{}, active_tiles, Refine{});
+            } else if constexpr (kSwaTail16) {
+                // Both cases have more than two keys, so neither needs the two-key residual.
+                if (extra_length > 16)
+                    process_ca(active_tiles, std::false_type{});
+                else
+                    process_pair(0, 0, std::false_type{}, std::true_type{}, cute::Int<3>{}, std::false_type{});
             } else if constexpr (T::kHeadSplitFixedWidth) {
                 // The original schedule has a constant terminal tile when the
                 // caps leave all four CA pairs live.
@@ -3087,11 +3236,28 @@ __device__ __forceinline__ void run_query_impl(
         } else {
             output_lane = lane;
         }
+        if constexpr (kDraftLoop) {
+            if (query + 1 < previous->end) {
+                const int copy_lane = lane & 15;
+                if (copy_lane < 4) {
+                    const int slot = (copy_lane / 2) * kTile + tid / 16 + (copy_lane & 1) * (kTile / 2);
+                    previous->next_index = __ldg(p.indices_ptr + int64_t(query + 1) * p.indices_batch_stride + slot);
+                }
+                // Retire the last PV readers before writing Q into the
+                // recycled bank. The next row waits on this copy group
+                // at exactly the same point as a locally staged query.
+                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
+                stage_query<T, true, false>(p, query + 1, q, draft_rope(query + 1),
+                    tid, q_head, q_dim, nullptr, nullptr, false);
+                previous->staged = true;
+            }
+        }
         auto* output_peaks = T::kPerTokenScale ? group_peaks
             : reinterpret_cast<float*>(wksp_buf + kExchangeOffset);
         constexpr bool kStoreScaleBytes = false;
         T::template store_fused_output<T, kStoreScaleBytes, T::kDirectBlockPairs, T::kBranchlessBlock32>(
-            p, query, cached_rope, acc, output_normalizers, output_peaks, pv_warp, output_lane, wg);
+            p, query, cached_rope, acc, output_normalizers, output_peaks, pv_warp, output_lane, wg,
+            kPureSwa && T::kPerTokenScale && previous != nullptr);
         if constexpr (kDeferLse) {
             // Keep the final PV and peak barriers independent of the LSE
             // global stores. The same score lanes still own each head.
@@ -3400,7 +3566,43 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
     if constexpr (T::kArch == (ACOMPUTE_VERSION == 10000 ? 80 : 89)) {
 #if ACOMPUTE_VERSION >= 10500
         if constexpr (flashmla::dsa::hs64::kHs64HeadSplit<T>) {
-            if constexpr (Order == Hs64QueryOrder::WaveStrided8W) {
+            constexpr bool kWindowRange = !T::kPackedHasExtra && Order == Hs64QueryOrder::UpperTwoWaveRanges;
+            constexpr bool kDraftRange = T::kHeadSplitSwa256 && Order == Hs64QueryOrder::Linear;
+            if constexpr ((kWindowRange || kDraftRange) && T::kPerTokenScale && !T::kPackedOffsets) {
+                // Assign contiguous ranges so adjacent queries can share decoded KV.
+                extern __shared__ char wksp_buf[];
+                constexpr int kCores = kFusedHs64PackedSmCount<T::kArch>;
+                const int block = blockIdx.z;
+                const int rows = params.b / kCores;
+                const int remainder = params.b % kCores;
+                int begin = block * rows + min(block, remainder);
+                flashmla::dsa::hs64::head_split::SwaRowState previous;
+                previous.end = begin + rows + (block < remainder);
+                if constexpr (kDraftRange) {
+                    if (params.b <= 3 * kCores) {
+                        const int requests = params.b / 3;
+                        const int stripe = block < requests ? 0 : (block < 2 * requests ? 1 : 2);
+                        const int first = 3 * (block - stripe * requests);
+                        const int span = params.b < 2 * kCores ? 2 : 3;
+                        const int role = span == 2 && stripe ? 3 - stripe : stripe;
+                        begin = first + role;
+                        previous.end = begin + (role == 0 ? span : 1);
+                        // Spare CTAs own individual rows only when a wide row
+                        // in the group would prevent reuse of the two KV banks.
+                        if (role < span && params.topk_len_ptr && params.extra_topk > 16) {
+                            const int offset = min(int(threadIdx.x & 31), span - 1);
+                            previous.group_length = __ldg(params.topk_len_ptr + first + offset);
+                            if (role != 0 && __all_sync(0xffffffffu, previous.group_length <= 144)) return;
+                        }
+                    }
+                }
+                #pragma unroll 1
+                for (int row = begin; row < previous.end; ++row) {
+                    flashmla::dsa::hs64::head_split::run_query_impl<T, false, AlignedQueryInputs, false, kWindowRange>(
+                        params, row, wksp_buf, nullptr, nullptr, &previous);
+                }
+                return;
+            } else if constexpr (Order == Hs64QueryOrder::WaveStrided8W) {
                 extern __shared__ char wksp_buf[];
                 constexpr int kCores = kFusedHs64PackedSmCount<T::kArch>;
                 const int kWaves = max(1, int(gridDim.z) / kCores);
@@ -4515,9 +4717,10 @@ static bool launch_pure_swa_output(const Params& p) {
         constexpr int kCores = kFusedHs64PackedSmCount<89>;
         if (narrow) {
             using T = FusedHs64HeadSplitWiTraits<Packed, true, false, Bf16Output, false>;
+            const int groups = PerTokenScale ? kCores : 2 * kCores;
             if (aligned && params.b >= 2 * kCores) {
                 launch_fused_hs64_wi<T, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
-                    T, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, 2 * kCores, p.stream);
+                    T, Hs64QueryOrder::UpperTwoWaveRanges, true>, true>(params, groups, p.stream);
             } else if (aligned) {
                 launch_fused_hs64_wi<T, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                     T, Hs64QueryOrder::FullStripe, true>, true>(params, params.b, p.stream);
@@ -4548,11 +4751,19 @@ static bool launch_pure_swa_output(const Params& p) {
     if (narrow) {
         using T = FusedHs64SplitSwa256Traits<
             FusedHs64HeadSplitWiTraits<Packed, true, false, Bf16Output, false, false, false, false, true, false>>;
-        if (aligned) {
+        constexpr int kCores = kFusedHs64PackedSmCount<89>;
+        // Pair queries only if a pair and a singleton per request fit
+        // in one wave. Above two waves use contiguous ranges for KV reuse.
+        const bool draft = params.b % 3 == 0 && (p.topk_length || p.topk <= 144);
+        const bool pairs = params.b > kCores && 2 * (params.b / 3) <= kCores;
+        const bool ranges = params.b >= 8 * kCores || (draft && (pairs || params.b > 2 * kCores));
+        if (PerTokenScale ? !ranges : aligned) {
             launch_fused_hs64_wi<T, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                 T, Hs64QueryOrder::FullStripe, true>, true>(params, params.b, p.stream);
         } else {
-            launch_fused_hs64_wi<T>(params, params.b, p.stream);
+            const int blocks = !PerTokenScale ? params.b : params.b > 3 * kCores ? kCores
+                : p.topk > 144 ? params.b : (pairs ? 2 : 1) * (params.b / 3);
+            launch_fused_hs64_wi<T>(params, blocks, p.stream);
         }
     } else {
         using T = FusedHs64SplitSwa256Traits<

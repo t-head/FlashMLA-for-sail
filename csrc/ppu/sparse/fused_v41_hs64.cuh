@@ -553,7 +553,8 @@ struct FusedHs64Traits : Base {
     template<typename T, bool StoreScaleBytes = false, bool DirectPairs = false, bool BranchlessTranspose = false>
     static __forceinline__ __device__ void store_fused_output(
         const FusedParams& p, int query, const float* rope, float (&acc)[2][4][8],
-        const float (&normalizers)[4], float* peaks, int pv_warp, int lane, int wg) {
+        const float (&normalizers)[4], float* peaks, int pv_warp, int lane, int wg,
+        bool publish_cta = false) {
         static_assert(T::kBlockM == 64 && T::kHeadDim == 512 && T::kArch == 89);
         using flashmla::dsa::hs64::hs64_scoped_barrier_sync;
         using flashmla::dsa::hs64::Hs64BarrierScope;
@@ -741,7 +742,12 @@ struct FusedHs64Traits : Base {
                 if (hs64_warp_uniform(rotate)) normalize_groups(std::true_type{});
                 else normalize_groups(std::false_type{});
             }
-            hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
+            // A persistent SWA CTA can retire its shared operands here. Only
+            // the peak buffer remains live until the next query's first barrier.
+            if (publish_cta)
+                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, 512);
+            else
+                hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
 
             float amax = group_peaks[wg * 32 + lane];
             #pragma unroll
