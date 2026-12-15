@@ -59,6 +59,17 @@ python -m pip install setuptools setuptools-scm
 python setup.py install
 ```
 
+The build targets both PPU architectures by default. If the wheel will only
+run on one architecture, set `PYTORCH_SAIL_ARCH` when building it:
+
+```bash
+PYTORCH_SAIL_ARCH=ppu_15 python setup.py bdist_wheel
+```
+
+Supported values are `ppu_10`, `ppu_15`, and `ppu_10;ppu_15`. Single-architecture
+wheels include `arch.ppu10` or `arch.ppu15` in their version so they can be
+distinguished from dual-architecture wheels.
+
 ## Sparse quantized attention on PPU0015
 
 `flash_mla_with_kvcache` selects native computation for a `float8_e4m3fn`

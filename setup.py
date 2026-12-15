@@ -86,9 +86,22 @@ if not os.path.exists(dir_actlize):
     except Exception as e:
         raise EnvironmentError("setup dependencies FAILED: " + repr(e))
 
-cc_flag = []
-cc_flag.append("-arch=ppu_10")
-cc_flag.append("-arch=ppu_15")
+def get_target_arches():
+    supported = ("ppu_10", "ppu_15")
+    value = os.environ.get("PYTORCH_SAIL_ARCH", "").strip()
+    if not value:
+        return supported
+    requested = {arch.strip() for arch in value.split(";")}
+    if not requested.issubset(supported):
+        raise ValueError(
+            f"Invalid PYTORCH_SAIL_ARCH={value!r}; use ppu_10, ppu_15, "
+            "or ppu_10;ppu_15"
+        )
+    return tuple(arch for arch in supported if arch in requested)
+
+
+target_arches = get_target_arches()
+cc_flag = [f"-arch={arch}" for arch in target_arches]
 
 cxx_args = ["-O3", "-std=c++17", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
@@ -195,6 +208,9 @@ def get_package_version(ppu_sdk_version):
 
     ppu_version = '.'.join(map(str, ppu_sdk_version))
     local_version = f'{RELEASE_VERSION}.ppu{ppu_version}'
+    if len(target_arches) == 1:
+        # A single-architecture wheel must not share the dual-architecture name.
+        local_version += f'.arch.{target_arches[0].replace("_", "")}'
     if scm.distance in (None, 0):
         return f'{FLASHMLA_VERSION}+{local_version}'
     return f'{FLASHMLA_VERSION}.dev{scm.distance}+{local_version}.{scm.node[:9]}'
