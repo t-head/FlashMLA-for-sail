@@ -18,8 +18,8 @@
 //   - smallq_kernel: single-wave H16 (256t) / H32 (512t) / H64 (512t) for s_q <= num_sm, topk <= 128.
 //   - smallq_1b_kernel: single-bank H64 (512t, preloaded Q + 5-deep QK + 8-slot V/pa-primed PV)
 //     for s_q <= num_sm and (s_kv <= 64 || topk <= 64), with compact cold dup-index fallback.
-//   - wipc_swa_ctg_kernel: compact contiguous 2-block WIPC (512t, 27.4 KiB < 32 KiB) for
-//     num_sm < s_q <= 175, topk <= 128, overlapping it==0 WG1 KV1 preload with WG0 Q+KV0.
+//   - wipc_swa_ctg_kernel: two-panel SWA with next-query Q prefetch for
+//     mid-size grids and long variable-length 128-token windows.
 //   - wipc_singleq_kernel: single-wave WIPC (512t, 28.2 KiB < 32 KiB) for s_q <= num_sm, topk > 128,
 //     overlapping WG1 KV1 preload and WG0 KV2 preload behind startup & QK0.
 //
@@ -4223,12 +4223,11 @@ inline void launch_fused_prefill_smallq(const FusedParams& p, int device, int nu
 
 #if ACOMPUTE_VERSION >= 10500
 
-// Compact contiguous 2-block WIPC fast path for mid-Q SWA (num_sm < s_q <= 175,
-// topk <= 128, H_Q == 64, HEAD_DIM == 512, !ENABLE_NORM, FP8 channel4096, !KV_I64).
-// Uses contiguous per-CTA query ranges for high SWA L1/L2 locality, overlaps it==0 WG1
-// KV1 preload into b1 with WG0 Q(b2)+KV0(b0) (eliminating startup barrier 12), and stays
-// ~27.4 KiB (<32 KiB L1 I-cache, 0 stack spills).
-__forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
+// On long SWA inputs, keep bank 2 for Q and alternate banks 0/1
+// for KV. After WG0 has copied Q into registers, it can fetch the next Q
+// while both workgroups finish the current row. Stripe rows across the grid
+// to distribute short and long causal windows over all CUs.
+__forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params, bool prefetch_q) {
     constexpr int HEAD_DIM = 512;
     constexpr bool FUSED = true;
     constexpr bool ENABLE_NORM = false;
@@ -4257,14 +4256,15 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
     const int total_iters = __ppu_read_firstlane(q_div + (bid < q_rem ? 1 : 0));
     if (total_iters <= 0) return;
 
-    const int rem_t0_cu = __ppu_read_firstlane(bid * q_div + min(bid, q_rem));
     const float scale_log2 = params.scale_softmax_log2;
     const uint32_t k_dst_lane = flashmla::dsa::hs64::hs64_pair_k_dst<0, 0>(0u, tid_wg);
 
-    const int b0_init   = rem_t0_cu;
+    // Short grids keep adjacent queries on one CTA to improve KV locality.
+    const int q_step = prefetch_q ? ncta : 1;
+    const int b0_init = prefetch_q ? bid : __ppu_read_firstlane(bid * q_div + min(bid, q_rem));
     const int sk0_init  = load_seqlen_k(params, b0_init);
     const int nb0_init  = __ppu_read_firstlane((sk0_init + 63) >> 6);
-    const bool fast_kv1 = (nb0_init > 1);
+    const bool fast_kv1 = !prefetch_q && nb0_init > 1;
 
     // Only WG0 reads smem.sSink (after intra-WG bar 6), so startup barrier 12 is unnecessary.
     if (params.attn_sink_ptr != nullptr && tidx < 64) {
@@ -4295,15 +4295,16 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
             }
         };
 
+        bool q_primed = false;
         int carried_sk  = sk0_init;
         int carried_pos = __ppu_read_firstlane(__ldg(params.token_positions + b0_init));
 
         #pragma unroll 1
         #pragma clang loop licm(disable)
         for (int it = 0; it < total_iters; ++it) {
-            const int batch_idx = __ppu_read_firstlane(rem_t0_cu + it);
+            const int batch_idx = __ppu_read_firstlane(b0_init + it * q_step);
             const bool has_next = __ppu_read_firstlane(it + 1 < total_iters);
-            const int next_b    = has_next ? __ppu_read_firstlane(batch_idx + 1) : 0;
+            const int next_b    = has_next ? __ppu_read_firstlane(batch_idx + q_step) : 0;
 
             const int seqlen_k    = carried_sk;
             const int cur_tok_pos = carried_pos;
@@ -4319,41 +4320,65 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
             const int* idx_row = params.indices_ptr + int64_t(batch_idx) * params.stride_indices_s_q;
             const int q_ring = __ppu_read_firstlane(q_ring_iter & 3);
             const int b0 = __ppu_read_firstlane(base_stage);
-            const int b1 = adv_stage(b0, 1);
-            const int b2 = adv_stage(b0, 2);
+            const int b1 = prefetch_q ? b0 ^ 1 : adv_stage(b0, 1);
             const uint32_t b0_off = __ppu_read_firstlane(b0 * kBankStride);
             const uint32_t b1_off = __ppu_read_firstlane(b1 * kBankStride);
-            const uint32_t b2_off = __ppu_read_firstlane(b2 * kBankStride);
 
             const bool use_wg1_kv1 = (it == 0 && fast_kv1);
-            const uint32_t q_off   = use_wg1_kv1 ? b2_off : b1_off;
+            const uint32_t q_off = prefetch_q ? 2 * kBankStride
+                : (use_wg1_kv1 ? __ppu_read_firstlane(adv_stage(b0, 2) * kBankStride) : b1_off);
+            auto issue_q = [&](int row, int pos, int ring) {
+                issue_load_q_part_fast<512, true, H_Q_STATIC, true>(
+                    params, row, 0, pos, ring, q_off, smem, tid_wg);
+                FLASH_MLA_PIPE_COMMIT();
+                issue_load_q_part_fast<512, true, H_Q_STATIC, false>(
+                    params, row, 0, pos, ring, q_off, smem, tid_wg);
+                FLASH_MLA_PIPE_COMMIT();
+            };
 
             int pre_idx0[2] = {-1, -1}, pre_idx1[2] = {-1, -1};
             prefetch_idx_row(idx_row, 0, seqlen_k, tid_wg, pre_idx0);
-            if (!use_wg1_kv1) acquire_bank(b1);
-            issue_load_q_part_fast<512, true, H_Q_STATIC, true>(
-                params, batch_idx, 0, cur_tok_pos, q_ring, q_off, smem, tid_wg);
-            FLASH_MLA_PIPE_COMMIT();
-            acquire_bank(b0);
-            issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, 0u, b0_off,
-                smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
-            issue_load_q_part_fast<512, true, H_Q_STATIC, false>(
-                params, batch_idx, 0, cur_tok_pos, q_ring, q_off, smem, tid_wg);
-            FLASH_MLA_PIPE_COMMIT();
-
+            if (prefetch_q) {
+                if (!q_primed) issue_q(batch_idx, cur_tok_pos, q_ring);
+                acquire_bank(b0);
+                issue_kv_from_idx<HEAD_DIM, KV_I64, 1>(params, k_dst_lane, 0u, b0_off,
+                    smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
+            } else {
+                if (!use_wg1_kv1) acquire_bank(b1);
+                issue_load_q_part_fast<512, true, H_Q_STATIC, true>(
+                    params, batch_idx, 0, cur_tok_pos, q_ring, q_off, smem, tid_wg);
+                FLASH_MLA_PIPE_COMMIT();
+                acquire_bank(b0);
+                issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, 0u, b0_off,
+                    smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
+                issue_load_q_part_fast<512, true, H_Q_STATIC, false>(
+                    params, batch_idx, 0, cur_tok_pos, q_ring, q_off, smem, tid_wg);
+                FLASH_MLA_PIPE_COMMIT();
+            }
             if (has_next) {
                 carried_sk  = load_seqlen_k(params, next_b);
                 carried_pos = __ppu_read_firstlane(__ldg(params.token_positions + next_b));
             }
             if (!use_wg1_kv1 && num_blocks > 1) prefetch_idx_row(idx_row, 1, seqlen_k, tid_wg, pre_idx1);
 
+            // Q's RoPE group precedes the rest of Q and the first KV panel,
+            // even when it was issued by the preceding iteration.
             FLASH_MLA_PIPE_WAIT_PRIOR(2);
             wg0_finish_q_to_regs<ENABLE_NORM>(q_off, q_ring, smem, rQ, tid_wg);
 
             if (!use_wg1_kv1 && num_blocks > 1) {
-                issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, 0u, b1_off,
-                    smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
+                if (prefetch_q) {
+                    acquire_bank(b1);
+                    issue_kv_from_idx<HEAD_DIM, KV_I64, 1>(params, k_dst_lane, 0u, b1_off,
+                        smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
+                } else {
+                    issue_kv_from_idx<HEAD_DIM, KV_I64>(params, k_dst_lane, 0u, b1_off,
+                        smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
+                }
             }
+
+            q_primed = prefetch_q && has_next && carried_sk > 0;
+            if (q_primed) issue_q(next_b, carried_pos, (q_ring_iter + 1) & 3);
 
             float rM[2] = {-INFINITY, -INFINITY};
             float rM_true[2] = {-INFINITY, -INFINITY};
@@ -4369,25 +4394,30 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
                     if (use_wg1_kv1) {
                         __ppu_barrier_sync(4, 512, kConsBarFc);
                     } else {
-                        FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                        // Leave both groups of the next Q in flight.
+                        if (q_primed) FLASH_MLA_PIPE_WAIT_PRIOR(2);
+                        else FLASH_MLA_PIPE_WAIT_PRIOR(0);
                         __ppu_barrier_sync(6, 256, kTsmBarFc);
                     }
                 }
                 cute::clear(rP);
                 wg0_qk_full_regQ<HEAD_DIM>(rQ, s_off, rP, tid_wg);
-                if (t >= 1) __ppu_barrier_sync(13, 512, kTsmBarFc);
+                if (t >= 1) {
+                    if (prefetch_q) __ppu_barrier_arrive(13, 512, kTsmBarFc);
+                    else __ppu_barrier_sync(13, 512, kTsmBarFc);
+                }
 
                 const uint64_t bad_mask = smem.sHasInvalid[s];
                 wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM>(
                     rP, smem.sValid[s], bad_mask, smem, s, scale_log2, tid_wg,
                     rM, rM_true, rL, exact_mode, scale_log2, scale_log2);
-                stage = adv_stage(s, 1);
+                stage = prefetch_q ? s ^ 1 : adv_stage(s, 1);
             }
-            const int last_s = adv_stage(stage, 2);
+            const int last_s = prefetch_q ? stage ^ 1 : adv_stage(stage, 2);
             wg0_finalize_stats_direct<H_Q_STATIC>(params, batch_idx, 0, q_ring, smem, tid_wg, rM, rM_true, rL);
             __ppu_barrier_arrive(last_s, 512, kTsmBarFc);
             bank_in_use |= (1u << last_s);
-            if (num_blocks >= 2) bank_in_use |= (1u << adv_stage(stage, 1));
+            if (num_blocks >= 2) bank_in_use |= 1u << (prefetch_q ? stage : adv_stage(stage, 1));
             base_stage = stage;
             q_ring_iter = __ppu_read_firstlane(q_ring_iter + 1);
         }
@@ -4405,7 +4435,7 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
         #pragma unroll 1
         #pragma clang loop licm(disable)
         for (int it = 0; it < total_iters; ++it) {
-            const int batch_idx  = __ppu_read_firstlane(rem_t0_cu + it);
+            const int batch_idx  = __ppu_read_firstlane(b0_init + it * q_step);
             const int seqlen_k   = (it == 0) ? sk0_init : load_seqlen_k(params, batch_idx);
             const int num_blocks = __ppu_read_firstlane((seqlen_k + 63) >> 6);
             if (__builtin_expect(num_blocks == 0, 0)) {
@@ -4425,7 +4455,7 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
                 else                 __ppu_barrier_sync(13, 512, kConsBarFc);
                 wg1_pv_full_512<false, false>(p_off, s_off, smem.sScale[s], 0u, rO_lo, rO_hi, tid_wg);
                 if (num_blocks > 1) __ppu_barrier_arrive(3 + s, 512, kTsmBarFc);
-                b_last = s; stage = adv_stage(s, 1);
+                b_last = s; stage = prefetch_q ? s ^ 1 : adv_stage(s, 1);
             }
             if (num_blocks > 1) {
                 const int s = __ppu_read_firstlane(stage);
@@ -4434,7 +4464,7 @@ __forceinline__ __device__ void wipc_swa_ctg_body(const WipcParams& params) {
                 __ppu_barrier_sync(s, 512, kConsBarFc);
                 const uint32_t need_sc = smem.sNeedScale[s];
                 wg1_pv_full_512<true, false>(p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg);
-                b_last = s; stage = adv_stage(s, 1);
+                b_last = s; stage = prefetch_q ? s ^ 1 : adv_stage(s, 1);
             }
             __ppu_barrier_arrive(__ppu_read_firstlane(3 + b_last), 512, kTsmBarFc);
             wg1_epilogue_reg_direct_ch4k<true, H_Q_STATIC>(
@@ -4625,7 +4655,9 @@ fused_norm_rope_attn_rope_cast_prefill_wipc_swa_ctg_kernel(
     __grid_constant__ const WipcParams params) {
     static_assert(H_Q_STATIC == 64);
 #if ACOMPUTE_VERSION >= 10500
-    wipc_swa_ctg_body(params);
+    // Pass constants so each schedule keeps its own copy and barrier order.
+    if (params.s_q <= 175) return wipc_swa_ctg_body(params, false);
+    wipc_swa_ctg_body(params, true);
 #endif
 }
 
@@ -4699,7 +4731,8 @@ inline void launch_fused_prefill_wipc(const FusedParams& p) {
                     return;
                 }
                 if constexpr (!EnableNorm && OutFmt == OutputFormat::FP8 && PerTokenScale) {
-                    if (p.s_q <= 175 && !kv_i64) {
+                    const bool long_swa = p.topk == 128 && p.topk_length && p.s_q >= 512 && num_sm == 39;
+                    if (!kv_i64 && (p.s_q <= 175 || long_swa)) {
                         using Plan = WipcSmemPlan<512, true, false, true, 64>;
                         launch_wipc_kernel<&fused_norm_rope_attn_rope_cast_prefill_wipc_swa_ctg_kernel<Heads>>(
                             std::min(p.s_q, num_sm), 512, sizeof(Plan), device, p.stream, make_wipc_fused_params(p));
