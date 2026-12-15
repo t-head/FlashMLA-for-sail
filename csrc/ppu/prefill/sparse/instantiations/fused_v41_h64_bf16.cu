@@ -44,18 +44,15 @@ struct FusedHs64Fixed256PrefillTraits : FusedHs64PersistentPrefillTraits<false, 
     static constexpr int kFixedPrefillBlocks = 4;
 };
 
-template<int FixedBlocks, bool Swa = false>
+template<int FixedBlocks>
 struct FusedV32PersistentPrefillTraits
     : FusedHs64PrefillTraits<false, true, true, true, 576> {
-    static_assert(!Swa || FixedBlocks == 2);
     static constexpr bool kPersistentPrefillQueries = true;
     static constexpr bool kSkipNextKPrefetch = true;
     static constexpr bool kCachePrefillRope = true;
     static constexpr bool kDeferPrefillSink = true;
     static constexpr int kQBarrierThreads = 512;
     static constexpr int kFixedPrefillBlocks = FixedBlocks;
-    static constexpr bool kSkipEmptyOddPrefill = Swa;
-    static constexpr int kSwaQueryStride = Swa ? 39 : 0;
 };
 
 struct FusedV32AlignedFixed256PrefillTraits : FusedV32PersistentPrefillTraits<4> {
@@ -94,7 +91,7 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel(
         fixed.o_batch_stride = fixed.o_row_stride = 0;
         if constexpr (T::kHeadDim == 576 && T::kFixedPrefillBlocks == 2) {
             fixed.topk = 128;
-            if constexpr (!T::kSkipEmptyOddPrefill) fixed.topk_len_ptr = nullptr;
+            fixed.topk_len_ptr = nullptr;
         } else if constexpr (T::kFixedPrefillBlocks == 4) {
             fixed.topk = 256;
             fixed.topk_len_ptr = nullptr;
@@ -362,15 +359,6 @@ static void launch_fused_prefill_hs64_v32(const FusedHs64Params<true>& params, c
     const bool use_resident_grid = get_num_sm(get_current_device()) == 39;
     const bool narrow_offsets = flashmla::dsa::sparse_decode_hs64_kv_offsets_fit_u32(params);
 
-    if (use_resident_grid && p.s_q >= 512 && p.topk == 128 && p.topk_length &&
-        std::isfinite(params.scale_softmax_log2) && MAX_INIT_VAL * params.scale_softmax_log2 < MAX_INIT_VAL_SM) {
-        using T = FusedV32PersistentPrefillTraits<2, true>;
-        if (narrow_offsets)
-            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<T, uint32_t>>(params, p.stream);
-        else
-            launch_fused_prefill_hs64_resident<T>(params, p.stream);
-        return;
-    }
     const bool medium_q = p.topk == 640 && p.s_q > 39 && p.s_q < 512;
     const bool long_q = p.s_q >= 512 && p.topk >= 128 && p.topk <= 1024;
     const bool aligned_q = (reinterpret_cast<uintptr_t>(p.q) & 15) == 0 && p.stride_q_s_q % 8 == 0;
@@ -378,11 +366,8 @@ static void launch_fused_prefill_hs64_v32(const FusedHs64Params<true>& params, c
         if (p.topk == 128)
             launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<2>, uint32_t>>(
                 params, p.stream);
-        else if (p.topk == 256 && p.attn_sink)
-            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32AlignedFixed256PrefillTraits, uint32_t>>(
-                params, p.stream);
         else if (p.topk == 256)
-            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<4>, uint32_t>>(
+            launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32AlignedFixed256PrefillTraits, uint32_t>>(
                 params, p.stream);
         else
             launch_fused_prefill_hs64_resident<Hs64KvOffsetTraits<FusedV32PersistentPrefillTraits<0>, uint32_t>>(

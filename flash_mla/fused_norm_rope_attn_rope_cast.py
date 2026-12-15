@@ -34,8 +34,9 @@ def prefill(
     FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
-    D576 H64 and H128 support arbitrary nonnegative topk on WIPC, which
-    requires aligned Q, KV, and RoPE tensors and a finite positive sm_scale.
+    For D576, H64 and H128 support any nonnegative topk when sm_scale is
+    finite and positive. Both require a contiguous FP32 cos_sin_cache.
+    H64 accepts any element offset. H128 requires 16-byte alignment.
     The D576 H64 fallback requires positive topk divisible by 128.
 
     Args (Norm):
