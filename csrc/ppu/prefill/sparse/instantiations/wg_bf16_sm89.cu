@@ -6,14 +6,29 @@ template void run_flash_sparse_prefill_fwd_wg<cutlass::bfloat16_t, 89, 512>(Spar
 
 namespace flashmla::sparse_prefill::wipc {
 
+void launch_h64_wipc(int grid, int device, hggcStream_t stream, const WipcParams& wp, bool kv_i64) {
+    using Plan = WipcSmemPlan<512, true, false, true, 64>;
+    if (kv_i64) {
+        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, 64, true>>(
+            grid, 512, sizeof(Plan), device, stream, wp);
+    } else {
+        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, 64, false>>(
+            grid, 512, sizeof(Plan), device, stream, wp);
+    }
+}
+
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {
     using Plan = WipcSmemPlan<HEAD_DIM, false, false, false, H_Q_STATIC>;
     const int device = get_current_device();
     const int num_h_tiles = (H_Q_STATIC > 0) ? (H_Q_STATIC / 64) : (params.h_q / 64);
     const int grid_q = int(std::min<int64_t>(int64_t(params.s_q) * num_h_tiles, get_num_sm(device)));
-    launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<HEAD_DIM, H_Q_STATIC, KV_I64>>(
-        grid_q, 512, sizeof(Plan), device, params.stream, make_wipc_sparse_params(params));
+    if constexpr (HEAD_DIM == 512 && H_Q_STATIC == 64) {
+        launch_h64_wipc(grid_q, device, params.stream, make_wipc_sparse_params(params), KV_I64);
+    } else {
+        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<HEAD_DIM, H_Q_STATIC, KV_I64>>(
+            grid_q, 512, sizeof(Plan), device, params.stream, make_wipc_sparse_params(params));
+    }
 }
 
 template<int HEAD_DIM>
