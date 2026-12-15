@@ -137,7 +137,7 @@ def decode(
     extra_k_cache: Optional[torch.Tensor] = None,
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
-    use_fp8_compute: bool = False,
+    use_fp8_compute: Optional[bool] = None,
     q_scale: float = 1.0,
     kv_scale: float = 1.0,
     sparse_rows: Optional[NativeFP8SparseRows] = None,
@@ -174,7 +174,13 @@ def decode(
     Args (Core Attn):
         q: [s_q, h_q, d_qk], torch.bfloat16. Produced by the Q projection using weights prepared
             with permute_q_b_proj. The head dimension is 576 for V3.2 and 512 for V4/V4.1.
-            Native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
+            V3.2 also accepts post-RoPE E4M3 Q stored as torch.float8_e4m3fn
+            or torch.uint8 bytes. Use the same [s_q, h_q, 576] head-major layout
+            as flash_mla_sparse_quantized_decode_fwd. Each token is contiguous
+            and may have aligned trailing padding. Store rotated_q / q_scale.
+            Pass token_positions and cos_sin_cache as usual. The kernel skips
+            Q permutation, RoPE and requantization for this input.
+            D512 native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
             indexed by token, dimension // 16, head, dimension % 16. Its
             producer must apply BF16 rounding before and after Q RoPE and
             quantize with scalar scale 1. This form requires more than 16
@@ -207,19 +213,27 @@ def decode(
             The extra cache has its own page size and page stride.
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
-        use_fp8_compute: opt in to native E4M3 QK/PV on PPU0015. This path
-            accepts raw E4M3 caches with 512 elements per row in both pools;
-            each pool is padded to 64 entries, up to 2176 combined entries.
-            Q is converted on chip after RoPE. Output retains the Mega WV-group
-            permutation. The default uses per-32 UE8M0 output scales; native
-            compute also accepts num_per_channels=4096 with all three output
-            format flags False, returning row-major FP32 [s_q,n_wv_group,1]
-            scales for direct channelwise WO-A consumption.
-        q_scale, kv_scale: scalar dequantization scales for native FP8 compute,
-            default 1.0. Both KV pools share kv_scale. Q is divided by q_scale
-            before E4M3 conversion; RMSNorm remains a per-head score multiplier.
-            Tensor/block scales are unsupported. BF16 compute uses the packed
-            cache scales and requires these arguments to retain their defaults.
+        use_fp8_compute: opt in to native E4M3 QK/PV on PPU0015. Each index
+            list is padded to 64 entries, up to 2176 combined entries.
+            By default, only 3D D576 E4M3 or uint8 Q selects native FP8.
+            Pass True to enable native FP8 for BF16 Q. False requires BF16 Q.
+            D512 accepts raw 512-byte E4M3 rows in both pools and supports
+            per-32 packed UE8M0 output or FP32 scales per token and WV group.
+            V3.2 D576 accepts 8 or 64 heads, permuted BF16 Q or E4M3/uint8 Q, and one
+            paged cache of legacy 656-byte rows stored as E4M3 or uint8.
+            V3.2 requires disabled Q RMSNorm, num_per_channels=4096 with all
+            three output format flags False, 16-byte-aligned Q rows and
+            nonoverlapping KV pages with 16-byte-aligned bases and strides.
+            V3.2 returns row-major FP32 scales per token and WV group. Both
+            paths retain the Mega WV-group permutation.
+        q_scale, kv_scale: scalar E4M3 scales for native FP8 compute, default
+            1.0. BF16 Q is divided by q_scale after RoPE before converting to
+            E4M3. V3.2 applies the stored KV block scales before dividing by
+            kv_scale and converting to E4M3. D512 shares kv_scale across its
+            raw E4M3 pools and applies optional RMSNorm as a per-head score
+            multiplier. Scores restore both scales, and the PV result
+            restores kv_scale. BF16 compute requires both arguments to be 1.0.
+        sparse_rows: optional H64 D512 native FP8 channelwise row snapshot.
 
     Returns:
         - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
@@ -228,6 +242,12 @@ def decode(
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.
         - lse: [s_q, h_q], torch.float32.
     """
+    if use_fp8_compute is None:
+        use_fp8_compute = (
+            q.dim() == 3
+            and q.size(2) == 576
+            and q.dtype in (torch.float8_e4m3fn, torch.uint8)
+        )
     if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
         raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
     scale_args = (q_scale, kv_scale) if use_fp8_compute else ()

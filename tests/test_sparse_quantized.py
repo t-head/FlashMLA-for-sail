@@ -1729,6 +1729,65 @@ def test_d576_flat_decode_full_grid_graph(width):
     equal_score_lse(result, ids, lengths, rows)
 
 
+@pytest.mark.parametrize('bf16', [False, True])
+@pytest.mark.parametrize('with_lengths', [False, True])
+@pytest.mark.parametrize('width', [256, 320, 384, 448, 704])
+def test_d576_partial_tail_key_decode_graph(bf16, with_lengths, width):
+    """Widths 256-448 and the 704-key partial tail must respect each row's end."""
+    torch.manual_seed(25400 + 2 * int(bf16) + int(with_lengths))
+    tokens, rows = tokens_for(), 512
+    q, kv = random_fp8((tokens, 64, 576)), random_fp8((rows, 1, 576))
+    if bf16:
+        q = q.to(torch.bfloat16)
+    ids = torch.empty(tokens, 1, width, device='cuda', dtype=torch.int32)
+    lengths = torch.empty(tokens, device='cuda', dtype=torch.int32)
+    full = torch.full((tokens,), width, device='cuda', dtype=torch.int32)
+    used = lengths if with_lengths else full
+    sink = sink_values()
+    out = torch.empty(tokens, 64, 512, device='cuda', dtype=torch.bfloat16)
+
+    def call():
+        return quantized_attention('decode', q, kv, ids,
+                                   topk_length=lengths if with_lengths else None,
+                                   attn_sink=sink, out=out)
+
+    def validate(result):
+        assert result[0].data_ptr() == out.data_ptr()
+        check(result, reference(q, kv, ids, lengths=used, sink=sink))
+
+    refresh(ids, lengths, rows)
+    ids[..., -64:].random_(rows)
+    lengths[-1] = width
+    validate(call())
+    graph, result = capture(call)
+
+    # Walk the final token across the last full tile, a full list and an empty
+    # row; zero scores turn the LSE into each row's exact valid-key count.
+    for phase, last_length in enumerate((width, width - 64, 0)):
+        q.copy_(random_fp8(q.shape).to(q.dtype))
+        refresh(ids, lengths, rows, phase + 3)
+        ids[..., -64:].random_(rows)
+        lengths[0], lengths[1], lengths[2] = width - 64, width, 0
+        lengths[-1] = last_length
+        graph.replay()
+        validate(result)
+        q.zero_()
+        graph.replay()
+        equal_score_lse(result, ids, used, rows)
+
+    # The trailing rows keep full length but mask their tail block.
+    q.copy_(random_fp8(q.shape).to(q.dtype))
+    refresh(ids, lengths, rows, 1)
+    lengths.fill_(width)
+    ids[-1, 0, -64:] = -1
+    ids[-2, 0, -64:] = rows
+    graph.replay()
+    validate(result)
+    q.zero_()
+    graph.replay()
+    equal_score_lse(result, ids, used, rows)
+
+
 @pytest.mark.parametrize('qpr', [1, 4])
 def test_d576_paged_full_grid_lse_graph(qpr):
     torch.manual_seed(25200 + qpr)

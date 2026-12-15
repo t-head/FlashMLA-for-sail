@@ -18,6 +18,11 @@ void run_native_d512_h16_shared(const flashmla::sparse_native_fp8::AttentionPara
 
 bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params);
 
+namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+// Shared V3.2 D576 native Mega loop (defined in fused_v41_native_fp8.cu).
+bool try_v32_shared_decode(const flashmla::sparse_native_fp8::AttentionParams &params);
+}
+
 void run_native_d512_dual_compact(const flashmla::sparse_native_fp8::AttentionParams &params);
 
 template <bool WriteMax, bool WriteLse>
@@ -110,6 +115,61 @@ static void launch_ws_and_merge(const flashmla::sparse_native_fp8::AttentionPara
 }
 
 void run_native_fp8_attention_decode(const flashmla::sparse_native_fp8::AttentionParams &params) {
+    // D576 decode reuses the N128 resident-Q wide scan; BF16 Q converts to E4M3
+    // on chip, and a 64-wide tail (K % 128 == 64) scans a padded N128 tile but
+    // keeps the real index-row width, so the trailing half block never reads
+    // illegal indices. Gate on the full-head single-query shape when the KV
+    // pool fits the gather cache budget, or use a large pool with full-width
+    // lists or a 64-wide tail. E4M3 Q pays the window amortization bound on
+    // the fused path; preconverted 576B KV has no slot-reuse requirement here.
+    const bool partial_wide = params.width % 128 == 64;
+    const bool within_cache = int64_t(params.kvrows) * 576 <=
+        int64_t(params.cache_bytes) *
+            flashmla::sparse_native_fp8::GatherLocalityCacheFootprints;
+    const bool large_pool_wide_scan = !within_cache && !params.qbf &&
+        params.lengths == nullptr &&
+        params.kvrows > 131072 && params.kvrows <= 262144;
+    const bool wide_scan_shape =
+        (((params.qbf || partial_wide || params.width < 512) && within_cache) ||
+         large_pool_wide_scan) &&
+        params.dim == 576 && params.heads == 64 &&
+        params.compute_units == 39 && params.splits == 1 && params.qpr == 1 &&
+        params.maxima == nullptr && params.extra == nullptr && params.extra_width == 0 &&
+        params.extra_rows == 0 && params.qst == params.heads * params.dim &&
+        params.qsh == params.dim && params.q && params.kv && params.idx &&
+        params.out && params.lse && params.kvrows > 0 &&
+        (reinterpret_cast<uintptr_t>(params.q) & 31u) == 0 &&
+        (reinterpret_cast<uintptr_t>(params.kv) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(params.out) & 7u) == 0 &&
+        params.queries > params.compute_units && params.width >= 256 &&
+        params.width <= 2048 && params.width % 64 == 0 && params.cache_bytes > 0;
+    if (wide_scan_shape) {
+        const auto *device = flashmla::sparse_native_fp8::device_properties();
+        if (device && device->max_threads >= 256 && device->registers >= 131072 &&
+            device->shared_bytes >= 130560) {
+            if (!partial_wide && params.qbf)
+                flashmla_fp8_std::launch_wide_scan<false, true>(params);
+            else if (!partial_wide)
+                // E4M3 Q keeps the native Q layout instead of the
+                // BF16-conversion template.
+                flashmla_fp8_std::launch_wide_scan<false, false>(params);
+            else if (params.qbf)
+                flashmla_fp8_std::launch_wide_scan<false, true, true>(params);
+            else
+                flashmla_fp8_std::launch_wide_scan<false, false, true>(params);
+            return;
+        }
+    }
+
+    // TopK 128 is only two tiles, so tail-wave cost is amortized on large grids.
+    // Keep the warp-specialized route for short H64 lists below 16 wavefronts.
+    constexpr int MinShortWaves = 16;
+    const bool short_grid = params.width == 128 &&
+        int64_t(params.queries) < int64_t(MinShortWaves) * params.compute_units;
+    if (!short_grid &&
+        flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::try_v32_shared_decode(params))
+        return;
+
     auto standard = params;
     standard.trusted_full_topk = false;
 
