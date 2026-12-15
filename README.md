@@ -164,27 +164,6 @@ and TopK up to 256, each lane makes this choice independently to keep the
 short loop compact. Both paths requantize to E4M3 once. Complete queries
 pack the output directly from PV registers.
 
-To compare V3.2 fused BF16 and FP8 compute on the same 656-byte cache, run
-the following command. It times alternating CUDA Graph replays, checks
-both paths against sampled CPU FP64 results, and checks replay against
-eager execution after changing the inputs. Add `--ragged` to vary lengths
-or `--no-sink` to omit the attention sink.
-
-The benchmark counts `2 * heads * valid_keys * (576 + 512)` useful FLOPs
-over the timed batch. TFU uses M890P2 reference peaks of 415.3 TFLOPS for
-BF16 and 830.6 TFLOPS for FP8. The reported gap is FP8 TFU minus BF16 TFU
-in percentage points. Matching BF16 TFU requires a 2x speedup.
-
-```bash
-python benchmark/bench_v32_mega_fp8.py --heads 64 8 --tokens 16 128 1024 \
-  --topk 640 2048 --out artifacts/mega-v32.json
-```
-
-`--scale-mode` selects the KV block scales. `pow2` is the default and rounds
-each block's clamped `amax/448` up to a power of two, `exact` uses that
-clamped ratio, and `mixed` alternates power-of-two and exact scales per
-block.
-
 This is approximate arithmetic. Q and probability quantization can change
 outputs, as can the KV requantization in V3.2.
 The output scales are part of the existing Mega projection ABI and
@@ -322,14 +301,6 @@ scales, fused decode reads each 128-channel NoPE block in eight 16-byte
 chunks before writing it back. H64 with at least 512 queries and TopK at
 most 256 keeps its four-way unroll. Smaller head tiles and V4.1 keep their
 original per-lane normalization.
-
-```bash
-python benchmark/bench_v32_native_fp8_decode.py --q-bf16 --heads 64 \
-  --tokens 128 2048 --topk 128 640 704 2048 \
-  --out artifacts/native-v32.json
-```
-
-Omit `--q-bf16` to benchmark E4M3 Q.
 
 ### Variable draft lengths
 
