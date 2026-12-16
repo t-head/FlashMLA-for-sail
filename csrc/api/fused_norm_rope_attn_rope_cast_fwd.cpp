@@ -448,6 +448,24 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
             }
             use_complete_queries = true;
         }
+        if (p.cache_bytes == 584 && sm_count == 39 && !fixed_lengths && p.s_q <= 65535) {
+            // The two V4.1 head-split kernels keep one query per CTA. Long
+            // rows need more concurrent queries to beat a split reduction.
+            // A compact compressed pool compared with the index width hints
+            // at short rows sharing a wave with a few much longer ones. Let
+            // SplitKV distribute those rows without synchronizing on lengths.
+            const bool compact_hca = p.extra_page_block_size == 2 && p.extra_topk_length &&
+                int64_t(p.extra_num_blocks) * p.extra_page_block_size * 2 <
+                    int64_t(std::min(p.num_blocks, p.s_q)) * p.extra_topk;
+            const int min_queries = p.extra_topk > 512 ? (compact_hca ? 2 : 1) * sm_count / 3
+                : p.extra_topk > 0 ? 4 : 1;
+            const bool paired = (p.topk == 128 || p.topk == 256) && p.s_q >= min_queries &&
+                p.sm_scale > 0.f && p.sm_scale <= 1.f &&
+                (!p.extra_kv || (p.extra_topk > 0 && p.extra_topk <= 1024 && p.extra_topk % 64 == 0 &&
+                 int64_t(p.extra_num_blocks) * p.extra_page_block_size <= std::numeric_limits<int>::max()));
+            if (paired && fused::core_attn::try_fused_decode_hs64_head_split_wi(p, false)) return;
+            use_complete_queries = p.s_q >= (p.extra_topk > 0 ? 4 : 2) * sm_count;
+        }
         if (use_complete_queries) {
             launch_fused_decode_complete_queries<64, false, false>(p, p.s_q);
         } else {

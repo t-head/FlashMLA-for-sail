@@ -262,6 +262,40 @@ sparse_attn_decode_interface(
                    kv.dtype() == torch::kUInt8);
     bool is_v41_fp8 = false;
     bool is_extra_fp4 = false;
+    constexpr int64_t v40_cores = 39;
+    const int64_t v40_queries = q.size(0) * q.size(1);
+    const bool partial_wave = v40_queries * 2 >= v40_cores && v40_queries * 2 < 3 * v40_cores;
+
+    // A small pool compared with the index width hints at a few long HCA
+    // rows among many short ones. Capacity affects only the cost model.
+    // Partition boundaries and masks still use the device-side lengths.
+    enum class HcaSchedule { Default, SplitHeads, SplitKeys };
+    const auto hca_schedule = [&] {
+        if (enable_batch_invariant || !is_fp8 || kv.size(3) != 584 || kv.size(2) != 1 ||
+            q.size(2) != 128 || !extra_kv || extra_kv->size(1) != 2 || !extra_topk_length ||
+            !extra_indices || v40_queries < 8 || v40_queries >= 4 * v40_cores)
+            return HcaSchedule::Default;
+        const int64_t width = extra_indices->size(-1);
+        const int64_t capacity = extra_kv->size(0) * extra_kv->size(1);
+        const int64_t slots = std::min(kv.size(0), q.size(0)) * width;
+        if (width < 512 || width > 4096 || capacity * 4 >= slots)
+            return HcaSchedule::Default;
+
+        // M64 supplies two independent head tiles. For a single short
+        // query per request the M128 tile wins once a full wave fits.
+        const bool short_main = q.size(1) == 1 && kv.size(1) <= 128;
+        const bool split_heads = width <= 512 ? !short_main || v40_queries < v40_cores
+            : width <= 1024 ? capacity * 8 < slots : short_main;
+        if (v40_queries * 2 < 3 * v40_cores && split_heads)
+            return HcaSchedule::SplitHeads;
+
+        // For longer rows shorten the last M128 task by allowing more
+        // key splits. Preserve the default cost for existing M64 stripes.
+        const int64_t wave_limit = width > 2048 ? 4 : kv.size(1) <= 128 ? 3 : 2;
+        if (width > 1024 && !(width >= 2048 && partial_wave) && v40_queries < wave_limit * v40_cores)
+            return HcaSchedule::SplitKeys;
+        return HcaSchedule::Default;
+    }();
 
     // ========== Phase 1: Lazy metadata ==========
     if (!tile_scheduler_metadata.has_value()) {
@@ -334,7 +368,9 @@ sparse_attn_decode_interface(
         meta_params.num_splits_ptr = num_splits_t.data_ptr<int>();
         meta_params.batch_size = batch_size;
         meta_params.block_size_n = block_size_n;
-        meta_params.fixed_overhead_num_blocks = fixed_overhead_num_blocks;
+        const bool split_long_rows = hca_schedule == HcaSchedule::SplitKeys &&
+            dprops->major == 8 && dprops->minor == 9 && logical_sm_count == v40_cores;
+        meta_params.fixed_overhead_num_blocks = split_long_rows ? 1 : fixed_overhead_num_blocks;
         meta_params.num_sm_parts = num_sm_parts;
         meta_params.topk = indices.size(-1);
         meta_params.extra_topk = extra_indices.has_value() ? (int)extra_indices->size(-1) : 0;
@@ -644,9 +680,84 @@ sparse_attn_decode_interface(
     }
     const bool legacy_int8_hs64 = is_fp8 && !is_v41_fp8 && !v41_float_kv && !enable_batch_invariant &&
         use_sm80_legacy_int8_hs64(params);
-    const int64_t v40_queries = int64_t(params.b) * params.q_orig;
+    const auto paired_pool = [&](const at::Tensor &pool) {
+        return pool.device() == q.device() && pool.size(0) > 0 && pool.size(1) > 0 &&
+            pool.size(0) <= std::numeric_limits<int>::max() / pool.size(1) &&
+            pool.stride(0) >= pool.size(1) * 584 && pool.stride(0) % 16 == 0 &&
+            (reinterpret_cast<uintptr_t>(pool.data_ptr()) & 15) == 0;
+    };
+    const int64_t v40_keys = int64_t(topk) + std::max(0, params.extra_topk);
+    const bool v40_m890 = !enable_batch_invariant && is_fp8 && kv.size(3) == 584 &&
+        cc_major == 8 && cc_minor == 9 && (ngroups == 64 || ngroups == 128) &&
+        params.b <= 65535 && at::cuda::getCurrentDeviceProperties()->multiProcessorCount == v40_cores;
+    const bool v40_wg = v40_m890 && params.num_sm_parts > 0 && params.num_sm_parts <= 65535 &&
+        topk > 0 && v40_keys <= std::numeric_limits<int>::max() - 128 &&
+        params.q_row_stride <= std::numeric_limits<int>::max() &&
+        flashmla::dsa::v41::sparse_decode_wg_v41_q_alignment_supported(
+            params.q_ptr, params.q_batch_stride, params.q_row_stride * ngroups, params.q_row_stride, head_size) &&
+        paired_pool(kv) && indices.device() == q.device() && out.device() == q.device() &&
+        dense_vector(topk_length, batch_size) && dense_vector(extra_topk_length, batch_size) &&
+        dense_vector(attn_sink, ngroups) &&
+        ((!extra_kv && !extra_indices && !extra_topk_length) ||
+         (extra_kv && extra_indices && params.extra_page_block_size > 0 && paired_pool(*extra_kv) &&
+          extra_indices->device() == q.device() && extra_indices->dim() == 3 &&
+          extra_indices->size(0) == batch_size && extra_indices->size(1) == seqlen_q_ori &&
+          extra_indices->stride(-1) == 1 && extra_indices->scalar_type() == torch::kInt32));
+    // A short row split across many CUs is cheaper with the smaller M64 tile.
+    // With long, compressed rows a split M128 task can leave most cores idle
+    // for the second wave, while M64 supplies two independent head tiles.
+    const bool v40_short_grid = params.extra_topk < 1024 && v40_queries * 2 < v40_cores;
+    const bool use_v40_paired = v40_wg && ngroups == 128 &&
+        num_splits->numel() == int64_t(params.b) + 1 &&
+        int64_t(params.b) + params.num_sm_parts - 1 <= 65535 &&
+        flashmla::dsa::sparse_decode_m128_index_tiles_supported(params) &&
+        // The paired softmax needs its scaled mask (-1e33) below the initial maximum (-1e30).
+        params.scale_softmax_log2 > 1e-3f && params.scale_softmax <= 1.f &&
+        v40_queries >= (3072 + v40_keys - 1) / v40_keys &&
+        (params.extra_page_block_size != 2 ||
+         (hca_schedule != HcaSchedule::SplitHeads && !v40_short_grid && v40_queries >= 6 &&
+          !(params.extra_topk >= 2048 && partial_wave))) &&
+        flashmla::dsa::v41::sparse_decode_wg_v41_supported(
+            true, ngroups, page_block_size, params.extra_page_block_size);
+    const auto flat_indices = [&](const at::Tensor &t) {
+        return batch_size == 1 || seqlen_q_ori == 1 ||
+            t.stride(0) == int64_t(seqlen_q_ori) * t.stride(1);
+    };
+    // H64 issues one CTA per query. Prefer SplitKV for a sparse last wave
+    // or small compressed pages where splitting the keys balances the load.
+    const int64_t wave_slots = (v40_queries + v40_cores - 1) / v40_cores * v40_cores;
+    const bool dense_waves = v40_queries <= v40_cores
+        ? 2 * v40_queries >= v40_cores : 6 * v40_queries >= 5 * wave_slots;
+    // The second main pair shares the compressed pipeline for 256-wide
+    // CSA. Keep wide HCA on SplitKV and avoid stranding long rows on a
+    // single CTA when the grid is small.
+    // A single extra tile provides little work to amortize a nearly
+    // empty last wave. Leave such grids to the existing split scheduler.
+    const bool head_split_hca = params.extra_page_block_size == 2 && topk == 128 &&
+        params.q_orig > 1 && (params.extra_topk <= 256 || v40_queries >= 4 * v40_cores) &&
+        (params.extra_topk > 64 || 10 * v40_queries >= 9 * wave_slots);
+    const bool use_v40_head_split = v40_wg && ngroups == 64 &&
+        (topk == 128 || (topk == 256 && extra_indices)) &&
+        v40_queries > 0 && v40_queries <= 65535 &&
+        (params.topk_len_ptr || params.extra_topk_len_ptr) &&
+        q.is_contiguous() && params.scale_softmax > 0.f && params.scale_softmax <= 1.f &&
+        flat_indices(indices) && (!extra_indices || (dense_waves &&
+            (params.extra_page_block_size > 2 || head_split_hca) &&
+            params.extra_topk > 0 && params.extra_topk <= 1024 && params.extra_topk % 64 == 0 &&
+            flat_indices(*extra_indices)));
+    // CSA fills the paired grid with half a wave of queries. Keep more
+    // partitions for the uneven extra lengths of small-page HCA.
+    // The generic loader reads whole index tiles and uses 32-bit Q offsets.
+    const bool v40_large_grid = v40_m890 && params.topk_len_ptr &&
+        v40_queries >= (params.extra_topk > 0 ? 6 : 4) * v40_cores;
+    const bool v40_direct_extra = params.extra_page_block_size > 2 && v40_queries * 2 >= v40_cores;
+    const bool v40_direct = use_v40_head_split ||
+        (use_v40_paired && (params.extra_topk <= 0 || v40_direct_extra || v40_large_grid)) ||
+        (v40_large_grid && (ngroups == 128 || params.extra_page_block_size <= 2) &&
+         q.is_contiguous() && q.numel() <= std::numeric_limits<int>::max() &&
+         flashmla::dsa::sparse_decode_m128_index_tiles_supported(params));
     // Complete-query LSE offsets are still computed in int.
-    const bool use_v40_hs64 = !enable_batch_invariant && is_fp8 && !is_v41_fp8 &&
+    const bool use_v40_hs64 = !v40_direct && !enable_batch_invariant && is_fp8 && !is_v41_fp8 &&
         cc_major == 8 && cc_minor == 9 && q_dtype == torch::kBFloat16 &&
         (params.q_orig == 4 || params.q_orig == 5) &&
         at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 39 &&
@@ -721,7 +832,11 @@ sparse_attn_decode_interface(
     //std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
     //    params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
     //    head_size, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
-    if (!enable_batch_invariant && !packed_decode && !h8_direct_parts) {
+    if (v40_direct) {
+        // Keep the caller's cached split schedule intact for later layers.
+        params.tile_scheduler_metadata_ptr = nullptr;
+        params.num_sm_parts = params.b;
+    } else if (!enable_batch_invariant && !packed_decode && !h8_direct_parts) {
         softmax_lse_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q}, opts.dtype(at::kFloat));
         out_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
         params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
@@ -748,6 +863,13 @@ sparse_attn_decode_interface(
             flashmla::dsa::hs64::run_v41_packed_page_decode(params, stream, cc_major == 8 && cc_minor == 0);
     } else if (legacy_int8_hs64) {
         flashmla::dsa::hs64::run_legacy_int8_decode(params, stream);
+    } else if (use_v40_head_split) {
+        flashmla::dsa::hs64::run_v40_head_split(params, stream);
+    } else if (use_v40_paired) {
+        // Unlike SplitKV, the paired task addresses queries and heads separately.
+        params.q_head_stride = params.q_row_stride;
+        params.q_row_stride *= ngroups;
+        run_flash_sparse_decode_wg_kernel<cutlass::bfloat16_t, 89, true, 128>(params, stream);
     } else if (use_v40_hs64) {
         flashmla::dsa::hs64::run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(params, stream);
     } else if (is_fp8) {

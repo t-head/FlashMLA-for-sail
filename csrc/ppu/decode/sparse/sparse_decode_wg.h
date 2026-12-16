@@ -1,12 +1,17 @@
 #pragma once
 
 #include "params.h"
+#include <cutlass/numeric_types.h>
 #include <cstdint>
 #include <limits>
 
 template<typename InputT, int Arch, bool IsFP8 = true, int BlockM = 128,
          bool IsV41FP8 = false, bool IsExtraFP4 = false>
 void run_flash_sparse_decode_wg_kernel(Flash_fwd_params &params, hggcStream_t stream);
+
+template<>
+void run_flash_sparse_decode_wg_kernel<cutlass::bfloat16_t,89,true,128>(
+    Flash_fwd_params &params, hggcStream_t stream);
 
 namespace flashmla {
 namespace dsa {
@@ -21,6 +26,8 @@ void run_flash_sparse_decode_wg_kernel_hs64(
 
 void run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(
     Flash_fwd_params &params, hggcStream_t stream);
+
+void run_v40_head_split(const Flash_fwd_params &params, hggcStream_t stream);
 
 } // namespace hs64
 
