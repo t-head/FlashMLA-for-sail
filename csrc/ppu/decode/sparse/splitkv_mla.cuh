@@ -498,6 +498,21 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
         __syncthreads();
 
+#if ACOMPUTE_VERSION == 10000
+        // Short rows are sensitive to cancellation after rounding P to BF16.
+        // A single KV tile leaves the second buffer free for the rounding error.
+        constexpr bool kShortPV = kFusedSplitKV && IsV41FP8 && FloatKV &&
+            !IsExtraFP4 && !kFusedSplitKVNorm && kBlockM == 64 && kBlockN == 64 && IS_FIRST_BLOCK && IS_LAST_BLOCK;
+        bool refine_pv = false;
+        // Guard fused-only fields independently of the generic lambda's block type.
+        if constexpr (kFusedSplitKV) {
+            refine_pv = kShortPV && Params::per_token_scale &&
+                        params.output_format == decltype(params.output_format)::FP8 &&
+                        params.real_heads == 64 && params.extra_topk <= 0 && ori_klen >= 2 && ori_klen <= 4;
+        }
+        auto sP_low = make_tensor(sK_double.data(), sP.layout());
+#endif
+
         auto qk_softmax_fused = [&]() {
             auto tSsk_curr = make_tensor(tSsK.data() + buf_idx * size(sK), layout(tSsK));
             if constexpr (Kernel_traits::Is_Q_in_regs) {
@@ -536,6 +551,15 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
             Tensor rS = flash::convert_type<Element>(acc_s);
             Tensor tSaS = smem_thr_copy_S.retile_S(rS);     // ((Atom,AtomNum), MMA_N, MMA_N)
             cute::copy(smem_tiled_copy_S, tSaS, tSsS);
+#if ACOMPUTE_VERSION == 10000
+            if (refine_pv) {
+                #pragma unroll
+                for (int i = 0; i < size(acc_s); ++i) acc_s(i) -= float(rS(i));
+                Tensor low = flash::convert_type<Element>(acc_s);
+                auto dst = smem_thr_copy_S.partition_D(sP_low);
+                cute::copy(smem_tiled_copy_S, smem_thr_copy_S.retile_S(low), dst);
+            }
+#endif
         };
 
         if (warp_idx < kNWarps0) {
@@ -553,6 +577,18 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         auto tOsVt_curr = make_tensor(tOsVt.data() + buf_idx * size(sK), layout(tOsVt));
         flash::gemm(acc_o, tOrP, tOrVt, tOsP, tOsVt_curr, tiled_mma_o, smem_tiled_copy_P, smem_tiled_copy_V,
                 smem_thr_copy_P, smem_thr_copy_V);
+#if ACOMPUTE_VERSION == 10000
+        if constexpr (kShortPV) {
+            if (refine_pv) {
+                // SM80 maps keys 0..3 to rows 0, 4, 8, 12 of the first K fragment.
+                // Reuse its V registers and the existing FP32 accumulator.
+                auto src = smem_thr_copy_P.partition_S(sP_low);
+                auto dst = smem_thr_copy_P.retile_D(tOrP);
+                cute::copy(smem_tiled_copy_P, src(_, _, _0{}), dst(_, _, _0{}));
+                cute::gemm(tiled_mma_o, tOrP(_, _, _0{}), tOrVt(_, _, _0{}), acc_o);
+            }
+        }
+#endif
 
         if constexpr (!IS_LAST_BLOCK) {
             smem_valid_indices(nxt_buf_idx, col_in_indices) = valid;
