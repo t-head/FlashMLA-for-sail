@@ -3676,11 +3676,23 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
                 previous.end = begin + rows + (block < remainder);
                 if constexpr (kDraftRange) {
                     if (params.b <= 3 * kCores) {
-                        const int requests = params.b / 3;
-                        const int stripe = block < requests ? 0 : (block < 2 * requests ? 1 : 2);
-                        const int first = 3 * (block - stripe * requests);
-                        const int span = params.b < 2 * kCores ? 2 : 3;
-                        const int role = span == 2 && stripe ? 3 - stripe : stripe;
+                        int first, span, role;
+                        if (params.b % 3 == 0) {
+                            const int requests = params.b / 3;
+                            const int stripe = block < requests ? 0 : (block < 2 * requests ? 1 : 2);
+                            first = 3 * (block - stripe * requests);
+                            span = params.b < 2 * kCores ? 2 : 3;
+                            role = span == 2 && stripe ? 3 - stripe : stripe;
+                        } else {
+                            // 2 * kCores < b <= 3 * kCores (b % 3 != 0): 39 contiguous balanced groups
+                            // of 2 or 3 rows so q_len=4/5 batches reuse KV without crossing the 39-CU wave.
+                            const int rem = params.b - 2 * kCores;
+                            const int stripe = block < kCores ? 0 : (block < 2 * kCores ? 1 : 2);
+                            const int group = block - stripe * kCores;
+                            first = group * 2 + min(group, rem);
+                            span = 2 + (group < rem);
+                            role = stripe;
+                        }
                         begin = first + role;
                         previous.end = begin + (role == 0 ? span : 1);
                         // Spare CTAs own individual rows only when a wide row
@@ -4851,17 +4863,24 @@ static bool launch_pure_swa_output(const Params& p) {
         using T = FusedHs64SplitSwa256Traits<
             FusedHs64HeadSplitWiTraits<Packed, true, false, Bf16Output, false, false, false, false, true, false>>;
         constexpr int kCores = kFusedHs64PackedSmCount<89>;
-        // Pair queries only if a pair and a singleton per request fit
-        // in one wave. Above two waves use contiguous ranges for KV reuse.
-        const bool draft = params.b % 3 == 0 && (p.topk_length || p.topk <= 144);
+        // Pair gw=3 queries only if a pair and a singleton per request fit
+        // in one wave. Above two waves use contiguous ranges for KV reuse across
+        // all group widths (q_len=3/4/5 and general multi-token decode).
+        const bool can_reuse = p.topk_length || p.topk <= 144;
+        const bool draft = params.b % 3 == 0 && can_reuse;
         const bool pairs = params.b > kCores && 2 * (params.b / 3) <= kCores;
-        const bool ranges = params.b >= 8 * kCores || (draft && (pairs || params.b > 2 * kCores));
+        const bool ranges = params.b >= 8 * kCores
+            || (can_reuse && params.b > 2 * kCores)
+            || (draft && pairs);
         if (PerTokenScale ? !ranges : aligned) {
             launch_fused_hs64_wi<T, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                 T, Hs64QueryOrder::FullStripe, true>, true>(params, params.b, p.stream);
         } else {
-            const int blocks = !PerTokenScale ? params.b : params.b > 3 * kCores ? kCores
-                : p.topk > 144 ? params.b : (pairs ? 2 : 1) * (params.b / 3);
+            const int blocks = !PerTokenScale ? params.b
+                : params.b > 3 * kCores ? kCores
+                : p.topk > 144 ? params.b
+                : params.b % 3 == 0 ? (pairs ? 2 : 1) * (params.b / 3)
+                : kCores;
             launch_fused_hs64_wi<T>(params, blocks, p.stream);
         }
     } else {
