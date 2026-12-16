@@ -4492,10 +4492,6 @@ static bool try_launch_direct_first_ca_b(
                         T::kPerTokenScale,
                         FusedHs64RegisterCaIndexTraits<FusedHs64PeakValueLeadTraits<DirectExact, 6, true>>,
                         DirectCand>;
-                    using DirectTailBase = std::conditional_t<
-                        T::kPerTokenScale,
-                        FusedHs64FusedNormTraits<DirectExact>,
-                        FusedHs64DirectBlockPairTraits<DirectExact>>;
                     using DirectNeighbor2 = FusedHs64NeighborCtaTraits<DirectCand, 2>;
                     using DirectNeighbor3 = FusedHs64NeighborCtaTraits<DirectCand, 3>;
                     if (params.b <= kSmallSplitMaxRows &&
@@ -4503,7 +4499,6 @@ static bool try_launch_direct_first_ca_b(
                     } else if (params.b < kCores) {
                         launch_fused_hs64_wi<DirectLinear, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                             DirectLinear, Hs64QueryOrder::Linear, true>, true>(params, params.b, p.stream);
-                    } else if (try_launch_fused_hs64_tail_wave_split<DirectTailBase>(params, p.stream, 8, 3)) {
                     } else if (cache_bytes <= kFp4OneWaveMaxCacheBytes || params.b < 24 * kCores) {
                         launch_fused_hs64_wi<DirectNeighbor3, &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<
                             DirectNeighbor3, Hs64QueryOrder::BalancedQueryRanges, true>, true>(params, kCores, p.stream);
