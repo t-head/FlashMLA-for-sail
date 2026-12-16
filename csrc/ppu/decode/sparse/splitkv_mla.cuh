@@ -504,8 +504,10 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         constexpr bool kShortPV = kFusedSplitKV && IsV41FP8 && FloatKV &&
             !IsExtraFP4 && !kFusedSplitKVNorm && kBlockM == 64 && kBlockN == 64 && IS_FIRST_BLOCK && IS_LAST_BLOCK;
         bool refine_pv = false;
-        if constexpr (kShortPV) {
-            refine_pv = Params::per_token_scale && params.output_format == decltype(params.output_format)::FP8 &&
+        // Guard fused-only fields independently of the generic lambda's block type.
+        if constexpr (kFusedSplitKV) {
+            refine_pv = kShortPV && Params::per_token_scale &&
+                        params.output_format == decltype(params.output_format)::FP8 &&
                         params.real_heads == 64 && params.extra_topk <= 0 && ori_klen >= 2 && ori_klen <= 4;
         }
         auto sP_low = make_tensor(sK_double.data(), sP.layout());
