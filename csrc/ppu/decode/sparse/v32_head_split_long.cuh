@@ -944,7 +944,7 @@ __device__ __forceinline__ void store_h128_plain_output(
                 auto val = FLASH_MLA_FLOAT22BF162_RN({v[off * 4 + 0] * inv, v[off * 4 + 1] * inv});
                 q[n] = *reinterpret_cast<const uint32_t*>(&val);
             }
-            flashmla::dsa::hs64::SharedHs64Decode<false>::transpose4_lane(q, lane);
+            paired::transpose4_lane(q, lane);
             const int pair_off = pv_base + lane_q * 8 + off * 32;
             *reinterpret_cast<uint4*>(dst + pair_off) = make_uint4(q[0], q[1], q[2], q[3]);
         }

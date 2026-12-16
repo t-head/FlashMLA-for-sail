@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cmath>
+#include <type_traits>
 #include <cutlass/float8.h>
 
 #include "kerutils/common/api_compat.h"
@@ -15,6 +16,8 @@
 #include "prefill/sparse/sparse_prefill_wg.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+
+struct V40CheckedRow;
 
 struct TileParams {
     int s_q, s_kv, h_q, h_kv, d_qk, d_v, topk;
@@ -980,7 +983,10 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
     __syncthreads();
     const float li = plan.sL_reduction_wksp[head];
     const float mi = plan.smem_sM[head];
-    const bool valid = li > 0.0f && mi > ::flashmla::sparse_prefill::MAX_INIT_VAL_SM;
+    // V4 masks with -infinity. Its denominator distinguishes empty rows
+    // even when a finite maximum falls below the prefill sentinel.
+    const bool valid = li > 0.0f && (std::is_same_v<T, V40CheckedRow> ||
+                                    mi > ::flashmla::sparse_prefill::MAX_INIT_VAL_SM);
     float multiplier = 0.0f;
     if(valid && head < p.real_heads) {
         const float sink = fused.attn_sink ? __ldg(fused.attn_sink + head) * float(M_LOG2E) : -INFINITY;

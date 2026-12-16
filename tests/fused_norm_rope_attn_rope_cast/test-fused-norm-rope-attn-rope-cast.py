@@ -347,9 +347,10 @@ def check_native_decode_guards(call, q, kv, indices):
             call(extra_k_cache=kv, extra_indices_in_kvcache=indices)
         return
 
-    admission = "requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
-    with pytest.raises(RuntimeError, match=admission):
-        call(q=q.new_empty((q.size(0), 128, q.size(-1))), n_wv_group=16)
+    admission = "requires SM89, .*Q norm disabled, and FP8 channel4096 output"
+    with pytest.raises(RuntimeError, match="Unsupported V4 H128 fused Decode layout"):
+        call(q=q.new_empty((q.size(0), 128, q.size(-1))), n_wv_group=16, attn_sink=None,
+             indices_in_kvcache=indices[:, :1])
     with pytest.raises(RuntimeError, match=admission):
         call(enable_q_norm=True)
     with pytest.raises(RuntimeError, match=admission):

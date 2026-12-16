@@ -1158,7 +1158,7 @@ struct FusedHs64Traits : Base {
                 && flashmla::dsa::hs64::kWorklist<Base> != flashmla::dsa::hs64::Hs64Worklist::Batch)
             || (T::kFusedDirectQueries && !Norm && !Base::kIsPrefill
                 && Base::kHeadDim == 512
-                && ((Base::kV41FP8 && Base::kExtraFP4) || Base::kV40FP8)
+                && Base::kV41FP8 && Base::kExtraFP4
                 && !Base::kHasExtraKTile && !Base::kParkQ5Fragment));
         const auto& fused = static_cast<const FusedParams&>(params);
         const OutputFormat selected_format = T::kFixedOutputFormat ? T::kOutputFormat : fused.output_format;
@@ -1681,7 +1681,7 @@ struct FusedHs64Traits : Base {
                         auto* scales = reinterpret_cast<uint8_t*>(plan.smem_sP.data()) +
                             2 * T::kBlockM * sizeof(float) + T::kBlockN * 16;
                         hs64_stage_v41_fp8_even<T>(
-                            params, payload, scales, idx_in_warpgroup, false, pointers, valid, tokens);
+                            payload, scales, idx_in_warpgroup, pointers, valid);
                     }
                 }
                 quantize_half(stage, first_tile + 4, std::false_type{});

@@ -228,6 +228,8 @@ def decode(
             Both support 8 or 64 query heads. V3.2 also supports 128 heads with BF16 Q,
             656-byte rows and use_fp8_compute=False. V3.2 accepts 0 for num_per_channels
             for H64 with post-RoPE E4M3 Q, 576-byte E4M3 rows and no sink.
+            V4 also supports 128 heads with at most 65535 query rows, power-of-two page sizes,
+            index widths divisible by 64, sm_scale * log2(e) > 1e-3 and sm_scale <= 1.
             V4.1 uses 528-byte rows by default or 512-byte rows for native FP8 compute.
             The page size is read from this tensor's second dimension, independently of topk.
             On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.

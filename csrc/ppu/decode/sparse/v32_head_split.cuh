@@ -511,7 +511,7 @@ __global__ void __launch_bounds__(256) v32_h64_head_split_combine(__grid_constan
                 const auto a = acc[n];
                 q[n] = i == 0 ? pack_pair(a.x, a.y) : pack_pair(a.z, a.w);
             }
-            SharedHs64Decode<false>::transpose4_lane(q, lane);
+            paired::transpose4_lane(q, lane);
             *reinterpret_cast<uint4*>(dst + i * 64) = make_uint4(q[0], q[1], q[2], q[3]);
         }
     } else if (!FusedH128 && !p.out_fp8) {

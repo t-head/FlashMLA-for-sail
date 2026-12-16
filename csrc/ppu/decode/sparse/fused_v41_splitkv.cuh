@@ -11,7 +11,7 @@
 
 #include "sparse/fused_v41.h"
 #include "sparse/fused_v41_output.cuh"
-#include "ppuxx/decode/combine/fused_v41.h"
+#include "decode/sparse/fused_v41_params.cuh"
 #include "decode/sparse/splitkv_mla.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
@@ -1397,7 +1397,11 @@ fused_decode_h64_fixed_split(
             if (query + 1 == params.b) params.num_splits_ptr[params.b] = slot + PartsPerQuery;
         }
         // Each CTA writes its own partial slot without reading a prefix from another CTA.
-        flash::compute_attn_fp8_sparse_splitkv<KT, false, false, false, true, true>(
+        // The two-way V4 split always has 64 aligned heads. Use its async Q
+        // and wide dequant path independently of the sizes of the KV pools.
+        using Compute = std::conditional_t<HasExtra && PartsPerQuery == 2 &&
+            std::is_same_v<KT, splitkv::Traits<64, true>>, splitkv::NativeH64V4AsyncQ, KT>;
+        flash::compute_attn_fp8_sparse_splitkv<Compute, false, false, false, true, true>(
             params, query, 0, 0, slot, part * tiles_per_part, (part + 1) * tiles_per_part,
             false, main_topk, main_topk / KT::kBlockN, extra_topk);
     }
@@ -1449,59 +1453,10 @@ void launch_fused_decode_splitkv(
     }
 
     FusedSplitKVParams<EnableNorm, PerTokenScale, Sm89Bf16Output> p{};
-    p.b = params.s_q;
-    p.q_orig = 1;
-    p.seqlen_q = Heads;
-    p.d = HeadDim;
-    p.d_v = 512;
-    p.h = 1;
-    p.h_q = Heads;
-    p.h_h_k_ratio = 1;
-    p.ngroups = Heads;
-    p.scale_softmax = params.sm_scale;
-    p.scale_softmax_log2 = params.sm_scale_log2;
-    p.q_ptr = const_cast<void*>(params.q);
-    p.k_ptr = const_cast<void*>(params.kv);
-    p.indices_ptr = const_cast<int*>(params.indices);
-    p.topk_len_ptr = const_cast<int*>(params.topk_length);
-    p.attn_sink_ptr = const_cast<float*>(params.attn_sink);
-    p.q_batch_stride = params.stride_q_s_q;
-    p.q_row_stride = HeadDim;
-    p.k_batch_stride = params.stride_kv_s_kv;
-    p.k_row_stride = IsV41 ? 528 : (HeadDim == 576 ? 656 : 584);
-    p.indices_batch_stride = params.stride_indices_s_q;
-    p.page_block_size = params.page_block_size;
-    p.num_blocks = params.num_blocks;
-    p.topk = params.topk;
-    if (has_extra) {
-        p.extra_k_ptr = const_cast<void*>(params.extra_kv);
-        p.extra_indices_ptr = const_cast<int*>(params.extra_indices);
-        p.extra_topk_len_ptr = const_cast<int*>(params.extra_topk_length);
-        p.extra_k_batch_stride = params.stride_extra_kv_block;
-        p.extra_k_row_stride = IsV41 ? (ExtraFP4 ? 288 : 528) : 584;
-        p.extra_indices_batch_stride = params.stride_extra_indices_s_q;
-        p.extra_num_blocks = params.extra_num_blocks;
-        p.extra_page_block_size = params.extra_page_block_size;
-        p.extra_topk = params.extra_topk;
-    } else {
-        p.extra_topk = -1;
-    }
-    p.tile_scheduler_metadata_ptr = split.tile_scheduler_metadata;
-    p.num_sm_parts = split.num_sm_parts;
-    p.num_splits_ptr = split.num_splits;
-    p.softmax_lseaccum_ptr = split.lse_accum;
-    p.oaccum_ptr = split.o_accum;
-    p.lse_to_log2 = float(M_LOG2E);
-    p.rms_norm_eps = params.rms_norm_eps;
-    p.token_positions = params.token_positions;
-    p.cos_sin_cache = params.cos_sin_cache;
-    p.out_fp8 = params.out_fp8;
-    p.output_format = params.output_format;
-    p.out_sf = params.out_sf;
+    init_fused_decode<Heads, HeadDim>(p, params, IsV41 ? 528 : (HeadDim == 576 ? 656 : 584),
+        IsV41 ? (ExtraFP4 ? 288 : 528) : 584, has_extra, &split);
+    init_fused_quantization(p, params);
     p.lse_out = params.lse;
-    p.stride_out_sf_group = params.stride_out_sf_group;
-    p.stride_out_sf_word = params.stride_out_sf_word;
-    p.stride_out_sf_token = params.stride_out_sf_token;
     p.stride_q_token = params.stride_q_s_q;
     p.real_heads = Heads;
 
@@ -1607,21 +1562,6 @@ void launch_fused_decode_splitkv(
                 kernel = params.s_q == 1
                     ? &fused_decode_h64_fixed_split<KT, HeadDim == 512, 10>
                     : &fused_decode_h64_fixed_split<KT, HeadDim == 512, 2>;
-                if constexpr (HeadDim == 512) {
-                    if (params.arch == 89 && params.s_q == 16 && split.num_sm_parts == 32 && has_extra
-                        && !params.attn_sink && !params.topk_length && !params.extra_topk_length
-                        && params.page_block_size == 128 && params.extra_page_block_size == 64
-                        && params.num_blocks == 32 && params.extra_num_blocks == 512
-                        && params.topk == 128 && params.extra_topk == 512
-                        && params.stride_kv_s_kv == 74880 && params.stride_extra_kv_block == 37440
-                        && params.output_format == OutputFormat::FP8 && params.stride_q_s_q % 8 == 0
-                        && reinterpret_cast<uintptr_t>(params.q) % 16 == 0
-                        && reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
-                        && reinterpret_cast<uintptr_t>(params.extra_kv) % 16 == 0
-                        && reinterpret_cast<uintptr_t>(params.out_fp8) % 16 == 0) {
-                        kernel = &fused_decode_h64_fixed_split<splitkv::NativeH64V4AsyncQ, true, 2>;
-                    }
-                }
             } else if (canonical_k640) {
                 kernel = &fused_norm_rope_attn_rope_cast_decode_splitkv_kernel<KT, HeadDim>;
             } else if (canonical_sink_k640) {
@@ -1649,27 +1589,7 @@ void launch_fused_decode_splitkv(
     if constexpr (!IsV41 || Heads == 8 || Heads == 64) {
         if (!split.tile_scheduler_metadata && !split.num_splits) return;
     }
-    combine::Params c{};
-    c.s_q = params.s_q;
-    c.h_q = Heads;
-    c.num_sm_parts = split.num_sm_parts;
-    c.arch = params.arch;
-    c.per_token_scale = PerTokenScale;
-    c.apply_output_rope = HeadDim == 512;
-    c.output_format = params.output_format;
-    c.num_splits = split.num_splits;
-    c.lse_accum = split.lse_accum;
-    c.o_accum = split.o_accum;
-    c.attn_sink = params.attn_sink;
-    c.token_positions = params.token_positions;
-    c.cos_sin_cache = params.cos_sin_cache;
-    c.out_fp8 = params.out_fp8;
-    c.out_sf = params.out_sf;
-    c.lse = params.lse;
-    c.stride_out_sf_group = params.stride_out_sf_group;
-    c.stride_out_sf_word = params.stride_out_sf_word;
-    c.stride_out_sf_token = params.stride_out_sf_token;
-    c.stream = params.stream;
+    auto c = make_fused_combine<Heads, PerTokenScale, HeadDim>(params, split);
     if constexpr (IsV41) {
         if (!split.tile_scheduler_metadata && Heads != 8) {
             const int leading_rows = params.s_q / split.num_sm_parts * split.num_sm_parts;

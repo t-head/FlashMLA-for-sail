@@ -69,6 +69,446 @@ def _cuda_case(dtype):
         torch.set_float32_matmul_precision(old_precision)
 
 
+@pytest.mark.parametrize("heads,sq,extra_page,width", [
+    (64, 1, 0, 128), (64, 3, 64, 128), (64, 5, 2, 128), (128, 4, 64, 128),
+    (64, 1, 0, 256), (64, 1, 64, 256), (128, 1, 0, 128),
+    (64, 4, 2, 97),  # Only HS64 can safely read a partial native index tile.
+])
+@torch.inference_mode()
+def test_v4_fp8_decode_query_lengths(heads, sq, extra_page, width):
+    """Exercise native V4 complete queries with live indices past each length."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    from quant import FP8KVCacheLayout, quantize_k_cache
+
+    with _cuda_case(torch.bfloat16):
+        b = 160
+        q = torch.zeros(b, sq, heads, 512)
+        sink = torch.full((heads,), math.log(2), dtype=torch.float32)
+        layout = FP8KVCacheLayout.MODEL1_FP8Sparse
+        main = quantize_k_cache(torch.ones(1, max(128, width), 1, 512), layout)
+        ids = torch.arange(width, dtype=torch.int32).expand(b, sq, -1).contiguous()
+        lens = torch.tensor([0, 1, 63, 64, 65, 80, width - 1, width] * (b // 8), dtype=torch.int32)
+        extra = extra_ids = extra_lens = None
+        if extra_page:
+            k = 1024 if width == 256 else 512
+            extra = quantize_k_cache(-torch.ones(k // extra_page, extra_page, 1, 512), layout)
+            extra_ids = torch.arange(k, dtype=torch.int32).expand(b, sq, -1).contiguous()
+            extra_lens = torch.tensor([0, 64, 65, 1, 0, 129, k - 1, k] * (b // 8), dtype=torch.int32)
+
+        # With Q=0 each live key has weight one and the sink has weight two.
+        ex = extra_lens.float() if extra_page else 0
+        count = lens.float() + ex
+        expected = (lens.float() - ex) / (count + 2)
+        expected_lse = count.log().masked_fill(count == 0, torch.inf)
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, main, None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            # Empty rows must stay masked even below the paired kernel's scale limit.
+            softmax_scale=1e-4 if heads == 128 and not extra_page else 512**-0.5,
+            is_fp8_kvcache=True, indices=ids, topk_length=lens, attn_sink=sink,
+            extra_k_cache=extra, extra_indices_in_kvcache=extra_ids, extra_topk_length=extra_lens,
+        )
+        torch.testing.assert_close(out.float(), expected[:, None, None, None].expand_as(out), atol=1e-3, rtol=8e-3)
+        torch.testing.assert_close(lse, expected_lse[:, None, None].expand_as(lse), atol=1e-5, rtol=1e-5)
+        if heads == 64:
+            rope = torch.zeros(1, 64, dtype=torch.float32)
+            rope[:, :32] = 1
+            data, scales, lse = flash_mla.fused_norm_rope_attn_rope_cast.decode(
+                False, 0.0, torch.zeros(b * sq, dtype=torch.int32), False, 64, rope,
+                heads // 8, 4096, False, False, False,
+                q.flatten(0, 1), main, ids.flatten(0, 1), 512**-0.5,
+                topk_length=lens.repeat_interleave(sq), attn_sink=sink, extra_k_cache=extra,
+                extra_indices_in_kvcache=extra_ids.flatten(0, 1) if extra_page else None,
+                extra_topk_length=extra_lens.repeat_interleave(sq) if extra_page else None,
+            )
+            decoded = data.float() * scales
+            torch.testing.assert_close(decoded, expected.repeat_interleave(sq)[:, None, None].expand_as(decoded),
+                                       atol=1e-3, rtol=8e-3)
+            torch.testing.assert_close(lse, expected_lse.repeat_interleave(sq)[:, None].expand_as(lse),
+                                       atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("heads,b,extra_topk", [
+    (128, 1, 1024), (128, 78, 1024),  # Split and complete requests.
+    (64, 52, 512), (64, 52, 1024),    # Fused short and long compressed pools.
+    (128, 104, 1024), (64, 104, 1024),  # 312 queries with multiple KV bank rotations.
+    (64, 105, 512),  # Odd grid, shared M64 K32 BF16 and fused FP8 paths.
+])
+@torch.inference_mode()
+def test_v4_fp8_decode_csa_payload(heads, b, extra_topk):
+    """Check distinct heads, query offsets and the unquantized BF16 RoPE lanes."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        sq = 3
+        p = _lib.RawTestParamForDecode(
+            b=b, h_q=heads, s_q=sq, h_kv=1, d_qk=512, is_varlen=False,
+            s_kv=128, topk=128, block_size=128, extra_s_k=extra_topk,
+            extra_topk=extra_topk, extra_block_size=64, contiguous_inputs=True,
+            num_runs=0, seed=417,
+        ).to_test_param()
+        t = _lib.generate_testcase_for_decode(p)
+        main, extra = t.kv_scope, t.extra_kv_scope
+        # Set lengths after quantization to leave finite data beyond each tail.
+        odd = torch.arange(b, dtype=torch.int32) % 2
+        main.topk_length = 128 - 63 * odd
+        extra.topk_length = extra_topk - odd
+        extra.indices_in_kvcache[:, 1, 31] = -1
+        if b * sq >= 312:
+            # Straddle both N32 and N64 pair boundaries. Leave query 0
+            # dense and truncate the last request just into the final pair.
+            extra.indices_in_kvcache[:, 2, 63::128] = -1
+            extra.indices_in_kvcache[:, 2, 128::128] = -1
+            extra.topk_length[-1] = extra_topk - 127
+            if heads == 128:
+                # Exercise both halves of the last K64 and the next tile with valid trailing keys.
+                main.topk_length[2:7] = 128
+                extra.topk_length[2:7] = torch.tensor([1, 33, 63, 64, 65], dtype=torch.int32)
+        check_empty = heads == 64 and b * sq >= 312
+        if check_empty:
+            # Keep real data past each tail and cover both sides of a K32 boundary.
+            extra.topk_length[2:6] = torch.tensor([0, 31, 32, 33], dtype=torch.int32)
+            # One empty query between two live queries with the same lengths.
+            main.indices_in_kvcache[1, 1].fill_(-1)
+            extra.indices_in_kvcache[1, 1].fill_(-1)
+        t.attn_sink = torch.linspace(-2, 9, heads, dtype=torch.float32)
+
+        # Keep the FP32 reference small while exercising the full launch grid.
+        sample_rows = [0, b - 1] if b > 1 else [0]
+        if check_empty:
+            sample_rows.extend([2, 3, 4, 5])
+        elif b * sq >= 312 and heads == 128:
+            sample_rows.extend(range(2, 7))
+        rows = torch.tensor(sample_rows)
+        ref_p = replace(p, decode=replace(p.decode, b=len(rows)))
+        ref_t = replace(t, p=ref_p, q=t.q[rows], kv_scope=main.apply_perm(rows),
+                        extra_kv_scope=extra.apply_perm(rows))
+        ref_out, ref_lse = _ref.ref_sparse_attn_decode(ref_p, ref_t)
+        out, lse = _lib.run_flash_mla_decode(p, t, *flash_mla.get_mla_metadata())
+        if check_empty:
+            assert out[1, 1].count_nonzero() == 0
+            assert torch.isposinf(lse[1, :, 1]).all()
+        assert kk.check_is_allclose("out", out[rows], ref_out, 1e-3, 2.01 / 128, 5e-6)
+        assert kk.check_is_allclose("lse", lse[rows], ref_lse, 1e-6, 8.01 / 65536)
+
+        # A quarter turn is exact in BF16. Undo it on the input so the same
+        # attention reference applies and inverse-rotate the expected output.
+        def inverse(x):
+            y = x.clone()
+            y[..., -64::2], y[..., -63::2] = x[..., -63::2], -x[..., -64::2]
+            return y
+
+        rope = torch.zeros(1, 64, dtype=torch.float32)
+        rope[:, 32:] = 1
+        q = inverse(t.q).view(b * sq, heads, 32, 16).transpose(1, 2).reshape(b * sq, heads, 512)
+        data, sf, lse = flash_mla.fused_norm_rope_attn_rope_cast.decode(
+            False, 0., torch.zeros(b * sq, dtype=torch.int32), False, 64, rope,
+            heads // 8, 4096, False, False, False, q, main.get_kvcache_for_flash_mla(),
+            main.indices_in_kvcache.flatten(0, 1), t.sm_scale, attn_sink=t.attn_sink,
+            topk_length=main.topk_length.repeat_interleave(sq),
+            extra_k_cache=extra.get_kvcache_for_flash_mla(),
+            extra_indices_in_kvcache=extra.indices_in_kvcache.flatten(0, 1),
+            extra_topk_length=extra.topk_length.repeat_interleave(sq),
+        )
+        out = (data.float() * sf).view(b, sq, heads // 8, 16, 8, 32)
+        if check_empty:
+            assert out[1, 1].count_nonzero() == 0
+            assert torch.isposinf(lse[sq + 1]).all()
+            torch.testing.assert_close(sf[sq + 1], torch.full_like(sf[sq + 1], 1e-4 / 448))
+        out = out[rows].transpose(3, 4).reshape_as(ref_out)
+        assert kk.check_is_allclose("out", out, inverse(ref_out).float(), 1.1e-3, 1.01 / 8, 1e-3)
+        assert kk.check_is_allclose("lse", lse.view(b, sq, heads)[rows].transpose(1, 2),
+                                    ref_lse, 1e-5, 4.01 / 65536)
+
+
+@pytest.mark.parametrize("fused,b,sq,page,extra_page,sink,topk,extra_topk", [
+    # Flat and batch-padded MTP requests, with and without a compressed pool.
+    (False, 78, 4, 128, None, False, 128, None), (False, 78, 4, 128, 64, False, 128, 512),
+    (False, 78, 5, 128, None, True, 128, None), (False, 78, 5, 64, 128, True, 128, 512),
+    # Partial K64 reads in both physical index rows.
+    (False, 78, 5, 128, 64, False, 95, 17),
+    # Fused SWA, sparse, sparse with sink, and the 16-query split profile.
+    (True, 8, 16, 128, None, False, 128, None), (True, 8, 8, 128, 64, False, 128, 512),
+    (True, 8, 16, 64, 128, True, 128, 512), (True, 8, 2, 128, 64, False, 128, 512),
+    (True, 78, 4, 128, 64, False, 128, 512),  # full K32 grid
+])
+@torch.inference_mode()
+def test_v4_fp8_decode_hs64_fixed(fused, b, sq, page, extra_page, sink, topk, extra_topk):
+    """Keep both length pointers null, including for an entirely masked query."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        n = b * sq
+        p = _lib.RawTestParamForDecode(
+            b=b, h_q=64, s_q=sq, h_kv=1, d_qk=512, is_varlen=False,
+            s_kv=128, topk=topk, block_size=page, enable_attn_sink=sink,
+            extra_s_k=(4096 if n == 16 else 512) if extra_page else None,
+            extra_topk=extra_topk, extra_block_size=extra_page,
+            contiguous_inputs=True, num_runs=0, seed=417,
+        ).to_test_param()
+        t = _lib.generate_testcase_for_decode(p)
+        main, extra = t.kv_scope, t.extra_kv_scope
+        assert main.topk_length is None and (extra is None or extra.topk_length is None)
+        if sink:
+            t.attn_sink = torch.linspace(-2, 9, 64, dtype=torch.float32)
+        for pool in (main, extra):
+            if pool is not None:
+                pool.indices_in_kvcache[1, 1].fill_(-1)
+                pool.indices_in_kvcache[-1, 0, 31::64] = -1
+        if not fused and sq == 5:
+            # A gap between batches precludes flattening the query strides.
+            def padded(x):
+                return torch.cat([x, x[:, :1]], dim=1)[:, :sq]
+
+            t.q = padded(t.q)
+            main.indices_in_kvcache = padded(main.indices_in_kvcache)
+            if extra is not None:
+                extra.indices_in_kvcache = padded(extra.indices_in_kvcache)
+
+        rows = torch.tensor([0, b - 1])
+        ref_p = replace(p, decode=replace(p.decode, b=len(rows)))
+        ref_t = replace(t, p=ref_p, q=t.q[rows], kv_scope=main.apply_perm(rows),
+                        extra_kv_scope=extra.apply_perm(rows) if extra else None)
+        ref_out, ref_lse = _ref.ref_sparse_attn_decode(ref_p, ref_t)
+        if fused:
+            if n == 16:
+                assert (main.blocked_k.size(0), extra.blocked_k.size(0)) == (32, 512)
+            rope = torch.zeros(1, 64, dtype=torch.float32)
+            rope[:, :32] = 1
+            q = t.q.view(n, 64, 32, 16).transpose(1, 2).reshape(n, 64, 512)
+            data, sf, lse = flash_mla.fused_norm_rope_attn_rope_cast.decode(
+                False, 0., torch.zeros(n, dtype=torch.int32), False, 64, rope,
+                8, 4096, False, False, False, q, main.get_kvcache_for_flash_mla(),
+                main.indices_in_kvcache.flatten(0, 1), t.sm_scale, attn_sink=t.attn_sink,
+                extra_k_cache=extra.get_kvcache_for_flash_mla() if extra else None,
+                extra_indices_in_kvcache=extra.indices_in_kvcache.flatten(0, 1) if extra else None,
+            )
+            out = (data.float() * sf).view(b, sq, 8, 16, 8, 32).transpose(3, 4).reshape_as(t.q)
+            lse = lse.view(b, sq, 64).transpose(1, 2)
+            assert kk.check_is_allclose("out", out[rows], ref_out.float(), 1.1e-3, 1.01 / 8, 1e-3)
+            assert kk.check_is_allclose("lse", lse[rows], ref_lse, 1e-5, 4.01 / 65536)
+        else:
+            out, lse = _lib.run_flash_mla_decode(p, t, *flash_mla.get_mla_metadata())
+            assert kk.check_is_allclose("out", out[rows], ref_out, 1e-3, 2.01 / 128, 5e-6)
+            assert kk.check_is_allclose("lse", lse[rows], ref_lse, 1e-6, 8.01 / 65536)
+        assert out[1, 1].count_nonzero() == 0
+        assert torch.isposinf(lse[1, :, 1]).all()
+
+
+@pytest.mark.parametrize("heads,b", [(64, 26), (128, 26), (64, 105)])
+@torch.inference_mode()
+def test_v4_fp8_decode_paired_packets(heads, b):
+    """One live token per row, alternating pools and both halves of a KV pair."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        sq = 3
+        q = torch.zeros(b, sq, heads, 512)
+        # Cover all finite E4M3 encodings, including subnormals, and scales
+        # large enough to overflow if combined with the unpacking bias.
+        codes = torch.arange(256, dtype=torch.uint8).repeat(2)[:448]
+        codes[(codes & 0x7f) == 0x7f] = 0
+        scales = torch.tensor([[127, 131, 135, 139, 125, 129, 137]], dtype=torch.uint8)
+        if b * sq >= 312:
+            # Folding the exponent bias is safe through 134. Put the first
+            # unsafe code in each of the seven scale bytes independently.
+            boundary = torch.full((9, 7), 134, dtype=torch.uint8)
+            boundary[1:8].fill_diagonal_(135)
+            boundary[8] = torch.tensor([0, 1, 127, 134, 135, 139, 246], dtype=torch.uint8)
+            scales = torch.cat([scales, boundary])
+        count = scales.size(0)
+        rope = torch.arange(64, dtype=torch.bfloat16) - 32
+
+        def pool(width):
+            # The K32 instance uses padded pages. Keep the short grids unpadded.
+            pitch = width * (585 if b * sq >= 312 else 584)
+            storage = torch.zeros(pitch, dtype=torch.uint8)
+            payload = storage[:width * 576].view(width, 576)
+            payload[-count:, :448] = codes
+            payload[-count:, 448:] = rope.view(torch.uint8)
+            scale_bytes = storage[width * 576:width * 584].view(width, 8)
+            scale_bytes[-count:, :7] = scales
+            scale_bytes[-count:, 7] = 255  # Padding is not an eighth scale.
+            return storage.as_strided((1, width, 1, 584), (pitch, 584, 584, 1)).view(torch.float8_e4m3fn)
+
+        ids = torch.full((b * sq, 1152), -1, dtype=torch.int32)
+        row = torch.arange(b * sq)
+        pos = (row % 36) * 32 + row % 32
+        sample = row % count
+        ids[row, pos] = (torch.where(pos < 128, 128, 64) - count + sample).int()
+        main, extra = ids.view(b, sq, -1).split([128, 1024], dim=-1)
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, pool(128), None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            is_fp8_kvcache=True, indices=main.contiguous(),
+            topk_length=torch.full((b,), 128, dtype=torch.int32),
+            extra_k_cache=pool(64), extra_indices_in_kvcache=extra.contiguous(),
+            extra_topk_length=torch.full((b,), 1024, dtype=torch.int32),
+        )
+        factors = torch.exp2(scales.float() - 127).repeat_interleave(64, dim=1)
+        values = (codes.view(torch.float8_e4m3fn).float() * factors).to(out.dtype)
+        expected = torch.cat([values, rope.expand(count, -1)], dim=1)[sample].view(b, sq, 1, 512)
+        torch.testing.assert_close(out, expected.expand_as(out), atol=0, rtol=0)
+        torch.testing.assert_close(lse, torch.zeros_like(lse), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("b,extra_topk,sq", [(39, 512, 1), (312, 512, 1), (312, 1024, 1), (78, 512, 4)])
+@torch.inference_mode()
+def test_v4_fp8_decode_hs64_rescale(b, extra_topk, sq):
+    """Near cancellation makes stale maxima and a missed O rescale visible."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        q = torch.zeros(b, sq, 64, 512)
+        q[..., 448] = 1
+        score = 1.1015625
+
+        def pool(width):
+            storage = torch.zeros(2, width * 585, dtype=torch.uint8)
+            rope = storage[0, :width * 576].view(width, 576)[:, 448:].view(torch.bfloat16)
+            rope[0, 1] = 3
+            rope[1, 0] = score
+            rope[1, 1] = -1
+            storage[:, width * 576:width * 584] = 127
+            return storage[:, :width * 584].view(2, width, 1, 584).view(torch.float8_e4m3fn)
+
+        # A single wave uses 512 threads and merges two K64 panels per update.
+        # Place the new maximum in a later update or after a masked prefix.
+        ids = torch.full((b, sq, 128 + extra_topk), -1, dtype=torch.int32)
+        ids[:, :, 0] = 0
+        positions = (128, 256, -1, -1) if b == 39 else (32, 64, 128, -1)
+        for row, pos in enumerate(positions):
+            ids[row::4, :, pos] = 1
+        ids[3::4, :, 0] = -1
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, pool(128), None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            softmax_scale=1.0, is_fp8_kvcache=True, indices=ids[:, :, :128].contiguous(),
+            topk_length=torch.full((b,), 128, dtype=torch.int32) if sq == 1 else None,
+            extra_k_cache=pool(64), extra_indices_in_kvcache=ids[:, :, 128:].contiguous(),
+            extra_topk_length=torch.full((b,), extra_topk, dtype=torch.int32) if sq == 1 else None,
+        )
+        weight = math.exp(score)
+        expected = torch.full_like(out[..., 449], (3 - weight) / (1 + weight), dtype=torch.float32)
+        expected[3::4] = -1
+        expected_lse = torch.full_like(lse, math.log1p(weight))
+        expected_lse[3::4] = score
+        torch.testing.assert_close(out[..., 449].float(), expected, atol=3e-5, rtol=0)
+        torch.testing.assert_close(lse, expected_lse, atol=2e-6, rtol=0)
+
+
+@pytest.mark.parametrize("heads,dense,query", [
+    (64, False, 1), (128, False, 1),
+    (64, True, 2**32), (128, True, 2**32),
+    # Finite maxima below -1e30 in the checked and dense paths.
+    (128, False, -(2.0**72)), (128, True, -(2.0**104)),
+])
+@torch.inference_mode()
+def test_v4_fp8_decode_rounded_peak(heads, dense, query):
+    """The maximum must contribute exp2(0) even if its scaled value rounds down."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        b = 312
+        q = torch.zeros(b, 1, heads, 512)
+        # Large KV scale exercises the checked path. Large Q keeps the
+        # dense 128+1024 row eligible for the fast path with unit KV scale.
+        q[..., 0] = query
+        value = 1.25 if dense else 1.25 * 2**32
+        scale = (1 + 2**-23) * math.log(2)
+
+        def pool(width):
+            # Two pages retain the padded pitch through view().
+            raw = torch.zeros(2, width * 585, dtype=torch.uint8)
+            raw[0, 0] = 0x3a  # E4M3 1.25
+            raw[0, width * 576:width * 584] = 127
+            raw[0, width * 576] = 127 if dense else 159
+            return raw[:, :width * 584].view(2, width, 1, 584).view(torch.float8_e4m3fn)
+
+        main = pool(128)
+        indices = torch.full((b, 128), 0 if dense else -1, dtype=torch.int32)
+        indices[:, 0] = 0
+        lengths = torch.full((b,), 128, dtype=torch.int32)
+        extra = pool(64) if dense else None
+        ids = torch.zeros(b, 1024, dtype=torch.int32) if dense else None
+        extra_lengths = torch.full_like(lengths, 1024) if dense else None
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, main, None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            softmax_scale=scale, is_fp8_kvcache=True, indices=indices[:, None], topk_length=lengths,
+            extra_k_cache=extra, extra_indices_in_kvcache=ids[:, None] if dense else None,
+            extra_topk_length=extra_lengths,
+        )
+        torch.testing.assert_close(out[..., 0].float(), torch.full_like(out[..., 0].float(), value), rtol=0, atol=0)
+        assert out[..., 1:].count_nonzero() == 0
+        rope = torch.zeros(1, 64, dtype=torch.float32)
+        rope[:, :32] = 1
+        packed_q = q.view(b, heads, 32, 16).transpose(1, 2).contiguous().view(b, heads, 512)
+        data, sf, fused_lse = flash_mla.fused_norm_rope_attn_rope_cast.decode(
+            False, 0., torch.zeros(b, dtype=torch.int32), False, 64, rope, heads // 8, 4096,
+            False, False, False, packed_q, main, indices, scale, topk_length=lengths,
+            extra_k_cache=extra, extra_indices_in_kvcache=ids, extra_topk_length=extra_lengths,
+        )
+        decoded = data.float() * sf
+        assert torch.isfinite(decoded).all() and decoded.count_nonzero() == b * heads
+        peak = decoded.amax(-1)
+        torch.testing.assert_close(peak, torch.full_like(peak, value), rtol=2e-5, atol=0)
+        expected = query * value * scale + (math.log(1152) if dense else 0)
+        for result in (lse, fused_lse):
+            torch.testing.assert_close(result, torch.full_like(result, expected), rtol=2e-6, atol=0)
+
+
+@torch.inference_mode()
+def test_v4_fp8_decode_h128_csa_rescale():
+    """Dense K64 pairs, including the split head tail and the large-scale fallback."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 V4 FP8 decode")
+    with _cuda_case(torch.bfloat16):
+        b = 315
+        q = torch.zeros(b, 1, 128, 512)
+        q[..., 448] = 1
+        score = 1.1015625
+
+        def pool(width):
+            storage = torch.zeros(2, width * 585, dtype=torch.uint8)
+            data = storage[0, :width * 576].view(width, 576)
+            rope = data[:, 448:].view(torch.bfloat16)
+            rope[0, 1] = 3
+            rope[1, 0] = score
+            rope[1, 1] = -1
+            rope[2, 0] = -128
+            rope[3, 0] = 128
+            data[3, 0] = 0x38  # E4M3 +1
+            storage[:, width * 576:width * 584] = 127
+            scales = storage[0, width * 576:width * 584].view(width, 8)
+            scales[:, 7] = 255  # Unused byte
+            scales[3, 0] = 135
+            return storage[:, :width * 584].view(2, width, 1, 584).view(torch.float8_e4m3fn)
+
+        # Suppress the background keys by score so the full row stays valid.
+        ids = torch.full((b, 1, 1152), 2, dtype=torch.int32)
+        ids[:, 0, 0] = 0
+        for row, pos in enumerate((32, 64, 128, 1151)):
+            ids[row::4, 0, pos] = 1
+        ids[1, 0, 150] = 3
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, pool(128), None, None, 512, flash_mla.get_mla_metadata()[0], None,
+            softmax_scale=1.0, is_fp8_kvcache=True, indices=ids[:, :, :128].contiguous(),
+            topk_length=torch.full((b,), 128, dtype=torch.int32),
+            extra_k_cache=pool(64), extra_indices_in_kvcache=ids[:, :, 128:].contiguous(),
+            extra_topk_length=torch.full((b,), 1024, dtype=torch.int32),
+        )
+        # Within one K64 the PV operand rounds to BF16. Later maxima
+        # rescale the prior FP32 accumulator before adding the next PV.
+        p = math.exp(-score)
+        rounded = float(torch.tensor(p, dtype=torch.bfloat16))
+        expected = torch.full_like(out[..., 449], (3 * p - 1) / (1 + p), dtype=torch.float32)
+        expected[::4] = (3 * rounded - 1) / (1 + p)
+        expected[1] = 0
+        expected_lse = torch.full_like(lse, math.log1p(math.exp(score)))
+        expected_lse[1] = 128
+        assert (out[1, ..., 0] == 256).all()
+        torch.testing.assert_close(out[..., 449].float(), expected, atol=3e-5, rtol=0)
+        torch.testing.assert_close(lse, expected_lse, atol=2e-6, rtol=0)
+
+
 @torch.inference_mode()
 def test_v41_fp8_decode_large_scales():
     """One live token per query, rotating through all ten 64-token tiles."""
