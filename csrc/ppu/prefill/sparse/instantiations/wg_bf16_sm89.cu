@@ -6,16 +6,30 @@ template void run_flash_sparse_prefill_fwd_wg<cutlass::bfloat16_t, 89, 512>(Spar
 
 namespace flashmla::sparse_prefill::wipc {
 
-void launch_h64_wipc(int grid, int device, hggcStream_t stream, const WipcParams& wp, bool kv_i64) {
-    using Plan = WipcSmemPlan<512, true, false, true, 64>;
+template<int Heads>
+void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParams& wp, bool kv_i64) {
+    using Plan = WipcSmemPlan<512, true, false, true, Heads>;
+    static_assert(sizeof(Plan) >= sizeof(WipcSmemPlan<512, false, false, false, Heads>));
+    static_assert(sizeof(Plan) >= sizeof(WipcSmemPlan<512, true, false, false, Heads>));
+    // D512 V4 uses unsigned byte offsets. Keep the existing dispatch for
+    // BF16 SWA, where the wide kernel is faster for the first two KV tiles.
+    constexpr uint64_t kMaxRowStart = (uint64_t{1} << 32) - 512 * sizeof(InputT);
+    const bool short_bf16 = wp.token_positions == nullptr && wp.topk <= 128;
+    if (kv_i64 && !short_bf16 && wp.s_kv > 1 && wp.stride_kv_bytes > 0 &&
+        uint64_t(wp.stride_kv_bytes) <= kMaxRowStart / uint64_t(wp.s_kv - 1)) {
+        kv_i64 = false;
+    }
     if (kv_i64) {
-        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, 64, true>>(
+        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, Heads, true>>(
             grid, 512, sizeof(Plan), device, stream, wp);
     } else {
-        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, 64, false>>(
+        launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, Heads, false>>(
             grid, 512, sizeof(Plan), device, stream, wp);
     }
 }
+
+template void launch_d512_wipc<64>(int, int, hggcStream_t, const WipcParams&, bool);
+template void launch_d512_wipc<128>(int, int, hggcStream_t, const WipcParams&, bool);
 
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {
@@ -23,8 +37,8 @@ void launch_wipc_sparse(const SparsePrefillParams& params) {
     const int device = get_current_device();
     const int num_h_tiles = (H_Q_STATIC > 0) ? (H_Q_STATIC / 64) : (params.h_q / 64);
     const int grid_q = int(std::min<int64_t>(int64_t(params.s_q) * num_h_tiles, get_num_sm(device)));
-    if constexpr (HEAD_DIM == 512 && H_Q_STATIC == 64) {
-        launch_h64_wipc(grid_q, device, params.stream, make_wipc_sparse_params(params), KV_I64);
+    if constexpr (HEAD_DIM == 512 && (H_Q_STATIC == 64 || H_Q_STATIC == 128)) {
+        launch_d512_wipc<H_Q_STATIC>(grid_q, device, params.stream, make_wipc_sparse_params(params), KV_I64);
     } else {
         launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<HEAD_DIM, H_Q_STATIC, KV_I64>>(
             grid_q, 512, sizeof(Plan), device, params.stream, make_wipc_sparse_params(params));
