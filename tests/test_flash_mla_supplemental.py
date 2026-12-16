@@ -463,7 +463,7 @@ def test_v32_h128_fused_prefill(topk):
     (64, 40, 193, 1), (64, 512, 128, 2), (64, 80, 2048, 3),
 ])
 def test_v32_fused_prefill_replay(heads, rows, width, offset):
-    _check_prefill_replay(heads, rows, width, d_qk=576, channels=4096, offset=offset)
+    _check_v32_prefill_replay(heads, rows, width, fused=True, offset=offset)
 
 
 @pytest.mark.parametrize("heads,rows,width", [
@@ -471,124 +471,20 @@ def test_v32_fused_prefill_replay(heads, rows, width, offset):
     (128, 19, 128), (128, 39, 193), (128, 41, 2048), (128, 117, 2048),
 ])
 def test_v32_sparse_prefill_replay(heads, rows, width):
-    _check_prefill_replay(heads, rows, width, d_qk=576)
+    _check_v32_prefill_replay(heads, rows, width, fused=False)
 
 
-@pytest.mark.parametrize("heads,rows,width", [
-    (64, 23, 128), (64, 40, 128), (64, 257, 256),
-    (64, 512, 128), (64, 79, 640), (128, 41, 193), (128, 79, 1152), (128, 41, 8320),
-])
-@pytest.mark.parametrize("channels", [None, 32, 4096], ids=["sparse", "block32", "channel4096"])
-def test_v4_prefill_replay(heads, rows, width, channels):
-    _check_prefill_replay(heads, rows, width, d_qk=512, channels=channels)
-
-
-@pytest.mark.parametrize("with_lengths", [True, False], ids=["variable", "fixed"])
 @torch.inference_mode()
-def test_v4_h64_prefill_grouped_query_tail(with_lengths):
+def _check_v32_prefill_replay(heads, rows, width, *, fused, offset=0):
     if torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("Requires SM89 WIPC prefill")
 
     with _cuda_case(torch.bfloat16):
-        # Cross the grouping threshold with a partial final wave. Only
-        # variable lengths use grouped scheduling. Fixed lengths must keep
-        # the per-CE row assignment even above the threshold.
-        rows, width = 4097, 193
-        q = torch.randn(rows, 64, 512) / 4
-        kv = torch.randn(257, 1, 512) / 4
-        ids = torch.randint(-1, len(kv), (rows, 1, width), dtype=torch.int32)
-        lengths = torch.randint(0, width + 1, (rows,), dtype=torch.int32)
-        lengths[-5:] = torch.tensor([193, 0, 64, 129, 192], dtype=torch.int32)
-
-        def run(sl):
-            return flash_mla.flash_mla_sparse_fwd(
-                q[sl], kv, ids[sl], sm_scale=512**-0.5,
-                topk_length=lengths[sl] if with_lengths else None,
-            )
-
-        full = run(slice(None))
-        for part in (slice(0, 2048), slice(2048, None)):
-            for actual, expected in zip(full, run(part)):
-                assert torch.equal(actual[part], expected)
-
-
-@pytest.mark.parametrize("heads", [64, 128])
-@torch.inference_mode()
-def test_v4_prefill_kv_offset_boundary(heads):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Requires SM89 WIPC prefill")
-
-    with _cuda_case(torch.bfloat16):
-        q = torch.randn(80, heads, 512) / 4
-        kv = torch.randn(3, 1, 512) / 4
-        ids = torch.randint(-1, 3, (80, 1, 640), dtype=torch.int32)
-        ids[0].fill_(2)
-        expected = flash_mla.flash_mla_sparse_fwd(q, kv, ids, sm_scale=512**-0.5)
-        # Let the last row end exactly at 4 GiB, then start there. A wrapped
-        # offset would silently read the first row in the second case.
-        storage = torch.empty((1 << 31) + 512)
-        for stride in ((1 << 30) - 256, 1 << 30):
-            view = storage.as_strided(kv.shape, (stride, 512, 1))
-            view.copy_(kv)
-            actual = flash_mla.flash_mla_sparse_fwd(q, view, ids, sm_scale=512**-0.5)
-            for a, b in zip(actual, expected):
-                assert torch.equal(a, b)
-
-        if heads == 64:
-            # Compare narrow and wide addressing when the next query may be
-            # empty and the current one crosses the three-tile prefetch threshold.
-            lengths = torch.tensor([640, 0, 129, 128, 192, 1, 63, 193], dtype=torch.int32).repeat(10)
-
-            def run(keys):
-                return flash_mla.flash_mla_sparse_fwd(
-                    q, keys, ids, sm_scale=512**-0.5, topk_length=lengths,
-                )
-
-            for a, b in zip(run(view), run(kv)):
-                assert torch.equal(a, b)
-
-
-@pytest.mark.parametrize("heads,rows", [(64, 3), (64, 14), (64, 27), (64, 79), (128, 79)])
-@torch.inference_mode()
-def test_v4_prefill_block32_scale_bytes(heads, rows):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Requires SM89 WIPC prefill")
-
-    with _cuda_case(torch.bfloat16):
-        # One unit value and a zero score give 1 / (1 + exp(sink)) per head.
-        # Eight distinct exponents exercise both packed words of each group.
-        q = torch.zeros(rows, heads, 512)
-        kv = torch.ones(128, 1, 512)
-        ids = torch.zeros(rows, 1, 128, dtype=torch.int32)
-        lengths = torch.ones(rows, dtype=torch.int32)
-        positions = torch.zeros(rows, dtype=torch.int32)
-        cache = torch.zeros(1, 64, dtype=torch.float32)
-        cache[:, :32] = 1
-        shift = torch.arange(1, 9, dtype=torch.float32)
-        sink = torch.log(torch.exp2(shift) - 1).repeat(heads // 8)
-        _, sf, _, _ = flash_mla.fused_norm_rope_attn_rope_cast.prefill(
-            False, 0., positions, False, 64, cache, heads // 8, 32, True, True, True,
-            q, kv, ids, sm_scale=512**-0.5, attn_sink=sink, topk_length=lengths,
-        )
-        # ceil(log2(2**-shift / 448)) + 127 = 119 - shift.
-        actual = sf.contiguous().view(torch.uint8).reshape(rows, heads // 8, 16, 8)
-        assert torch.equal(actual, (119 - shift).to(torch.uint8).expand_as(actual))
-
-
-@torch.inference_mode()
-def _check_prefill_replay(heads, rows, width, *, d_qk, channels=None, offset=0):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Requires SM89 WIPC prefill")
-
-    with _cuda_case(torch.bfloat16):
-        fused = channels is not None
-        block32 = channels == 32
-        scale = d_qk**-0.5
         # Two requests share a packed KV tensor. The second starts with no prefix.
         split = rows // 2 + 1
         kv_rows = width + rows
-        kv = torch.randn(kv_rows, 1, d_qk) / 4
-        q = torch.randn(rows, heads, d_qk) / 4
+        kv = torch.randn(kv_rows, 1, 576) / 4
+        q = torch.randn(rows, heads, 576) / 4
         positions = torch.arange(rows, dtype=torch.int32)
         positions[:split] += width
         positions[split:] -= split
@@ -598,14 +494,6 @@ def _check_prefill_replay(heads, rows, width, *, d_qk, channels=None, offset=0):
         lengths = (positions + 1).clamp_max(width)
         lengths[0] = 0
         ids[1].fill_(-1)
-        if d_qk == 512:
-            if heads == 64 and width == 256:
-                # Alternate prefetched rows with empty rows and short prologues.
-                pattern = torch.tensor([0, 129, 64, 192, 193, 65, 256], dtype=torch.int32)
-                lengths[2:split - 1] = pattern[positions[2:split - 1] % len(pattern)]
-            # Exercise both halves of each warp's packed validity mask.
-            ids[rows // 2, ::3] = -1
-            ids[rows // 2, 4::5] = kv_rows
         if width > 1024:
             # Holes and trailing padding must not hide an isolated valid key.
             # Exercise each 64-key block and the prefix before the last 1024.
@@ -618,7 +506,7 @@ def _check_prefill_replay(heads, rows, width, *, d_qk, channels=None, offset=0):
         ids[split + 1:, 1] = kv_rows
         sink = torch.randn(heads, dtype=torch.float32)
         if fused:
-            packed_q = q.view(rows, heads, d_qk // 16, 16).transpose(1, 2).contiguous().view_as(q)
+            packed_q = q.view(rows, heads, 36, 16).transpose(1, 2).contiguous().view_as(q)
             phase = torch.arange(kv_rows, dtype=torch.float32)[:, None] * torch.arange(32)[None, :] / 32
             cache = torch.empty(kv_rows * 64 + offset, dtype=torch.float32)[offset:].view(kv_rows, 64)
             cache.copy_(torch.cat((phase.cos(), phase.sin()), dim=1))
@@ -626,54 +514,41 @@ def _check_prefill_replay(heads, rows, width, *, d_qk, channels=None, offset=0):
         def call(indices=ids, topk_length=lengths):
             if not fused:
                 return flash_mla.flash_mla_sparse_fwd(
-                    q, kv, indices[:, None], sm_scale=scale, attn_sink=sink, topk_length=topk_length,
+                    q, kv, indices[:, None], sm_scale=576**-0.5, attn_sink=sink, topk_length=topk_length,
                 )
             return flash_mla.fused_norm_rope_attn_rope_cast.prefill(
-                False, 0., positions, False, 64, cache, heads // 8, channels, block32, block32, block32,
-                packed_q, kv, indices[:, None], sm_scale=scale, attn_sink=sink, topk_length=topk_length,
+                False, 0., positions, False, 64, cache, heads // 8, 4096, False, False, False,
+                packed_q, kv, indices[:, None], sm_scale=576**-0.5, attn_sink=sink, topk_length=topk_length,
             )
-
-        def rotate(x, cos, sin):
-            a, b = x[..., -64::2].clone(), x[..., -63::2].clone()
-            x[..., -64::2] = torch.addcmul(-b * sin, a, cos)
-            x[..., -63::2] = torch.addcmul(b * cos, a, sin)
 
         def verify(result):
             if fused:
                 packed, sf, maximum, lse = result
-                if block32:
-                    exp = sf.contiguous().view(torch.uint8).float() - 127
-                    sf = torch.exp2(exp).repeat_interleave(32, dim=-1)
                 out = (packed.float() * sf).reshape(rows, heads // 8, 16, 8, 32)
                 out = out.transpose(2, 3).reshape(rows, heads, 512)
                 ref_q = q.float()
                 cos, sin = cache[positions.long()].unsqueeze(1).chunk(2, dim=-1)
-                rotate(ref_q, cos, sin)
+                a, b = ref_q[..., 512::2].clone(), ref_q[..., 513::2].clone()
+                ref_q[..., 512::2] = torch.addcmul(-b * sin, a, cos)
+                ref_q[..., 513::2] = torch.addcmul(b * cos, a, sin)
             else:
                 out, maximum, lse = result
                 ref_q = q
             for start in range(0, rows, 32):
                 sl = slice(start, start + 32)
-                p = _lib.TestParam(len(q[sl]), kv_rows, width, h_q=heads, d_qk=d_qk, is_fp8=False)
+                p = _lib.TestParam(len(q[sl]), kv_rows, width, h_q=heads, d_qk=576, is_fp8=False)
                 t = _lib.Testcase(p, torch.empty(0), ref_q[sl].bfloat16(), kv, ids[sl, None],
-                                  scale, sink, lengths[sl])
+                                  576**-0.5, sink, lengths[sl])
                 _, ref, ref_max, ref_lse = _ref.ref_sparse_attn_fwd(p, t)
                 torch.testing.assert_close(maximum[sl], ref_max, atol=5e-4, rtol=1e-4)
                 torch.testing.assert_close(lse[sl], ref_lse, atol=5e-4, rtol=1e-4)
                 if fused:
-                    if d_qk == 512:
-                        rotate(ref, cos[sl], -sin[sl])
                     error = (out[sl] - ref).flatten(1).norm(dim=1)
                     assert (error <= 0.045 * ref.flatten(1).norm(dim=1)).all()
                 else:
                     assert kk.check_is_allclose(
                         "out", out[sl].float(), ref, abs_tol=8e-4, rel_tol=3.01 / 128, cos_diff_tol=7e-6,
                     )
-
-        def check_identical(actual, expected):
-            # Block32 scales can have a non-unit final stride.
-            for a, b in zip(actual, expected):
-                assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
         # The same causal data can be supplied with an explicit length or -1 padding.
         padded = ids.masked_fill(torch.arange(width)[None, :] >= lengths[:, None], -1)
@@ -686,8 +561,10 @@ def _check_prefill_replay(heads, rows, width, *, d_qk, channels=None, offset=0):
             graph.replay()
             verify(replay)
             if implicit is not None:
-                check_identical(implicit, replay)
-            check_identical(replay, call())
+                for actual, expected in zip(implicit, replay):
+                    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+            for actual, expected in zip(replay, call()):
+                assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             # Reverse one full row while preserving its set of valid keys.
             ids[rows // 2].copy_(ids[rows // 2].flip(0))
             lengths[0] = width

@@ -2003,6 +2003,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr int      kQueriesPerCu = kNarrowH64 ? 4 : 2;
     constexpr int      kKvCopyPolicy = kV4Pipeline ? 1 : 4;
     constexpr int      kStartupPolicy = kShort ? 1 : kKvCopyPolicy;
+    constexpr auto issue_startup_kv = issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>;
 
     extern __shared__ char smem_raw[];
     auto& smem = *reinterpret_cast<SmemPlan*>(smem_raw);
@@ -2278,7 +2279,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 }
                 if (need_kv0) {
                     acquire_bank(b0);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(params, k_dst_lane, k_dst_t8_lane, b0_off,
+                    issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b0_off,
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                 }
                 if constexpr (FUSED) {
@@ -2328,7 +2329,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     prefetch_idx_row(idx_row, 0, seqlen_k, tid_wg, pre_idx0);
                     if (num_blocks > 1) prefetch_idx_row(idx_row, 1, seqlen_k, tid_wg, pre_idx1);
                     acquire_bank(b0);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(params, k_dst_lane, k_dst_t8_lane, b0_off,
+                    issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b0_off,
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                     acquire_bank(b1);
                     issue_load_q_unfused<HEAD_DIM>(params, batch_idx, h_offset, b1_off, tid_wg);
@@ -2349,21 +2350,19 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             };
             auto issue_prologue_tile = [&](auto tile) {
                 if constexpr (decltype(tile)::value == 1) {
-                    issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(
-                        params, k_dst_lane, k_dst_t8_lane, b1_off, smem.sValid[b1],
-                        &smem.sHasInvalid[b1], tid_wg, pre_idx1);
+                    issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b1_off,
+                        smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
                 } else {
                     static_assert(decltype(tile)::value == 2);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(
-                        params, k_dst_lane, k_dst_t8_lane, b2_off, smem.sValid[b2],
-                        &smem.sHasInvalid[b2], tid_wg, pre_idx2);
+                    issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b2_off,
+                        smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
                 }
             };
 
             if constexpr (kPairStartup) {
                 tvm_wipc_kv_prologue(num_blocks, acquire_prologue_tile, issue_prologue_tile);
             } else if (num_blocks > 1) {
-                issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(params, k_dst_lane, k_dst_t8_lane, b1_off,
+                issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b1_off,
                     smem.sValid[b1], &smem.sHasInvalid[b1], tid_wg, pre_idx1);
             }
 
@@ -2421,7 +2420,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     if constexpr (!kPairStartup) {
                         if (t == 0 && num_blocks > 2) {
                             acquire_bank(b2);
-                            issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(params, k_dst_lane, k_dst_t8_lane, b2_off,
+                            issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b2_off,
                                 smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
                         }
                     }
@@ -2460,7 +2459,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     if (!kPeeled && t + 1 < num_blocks) __ppu_barrier_arrive(s, 512, kTsmBarFc);
                     if (!kPeeled && t == 0 && num_blocks > 2) {
                         acquire_bank(b2);
-                        issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>(params, k_dst_lane, k_dst_t8_lane, b2_off,
+                        issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b2_off,
                             smem.sValid[b2], &smem.sHasInvalid[b2], tid_wg, pre_idx2);
                     }
                     stage = adv_stage(s, 1);
