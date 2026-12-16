@@ -26,6 +26,7 @@ struct Params {
 };
 
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params);
+void run_fused_v32_prefill_combine(const Params& params, const float* part_max, float* max_logits);
 void run_fused_decode_h64_pair_combine(const Params& params);
 
 }

@@ -101,6 +101,43 @@ aggregate output relative L2 below 4%; adversarial cancellation/shift inputs
 can exceed this bound. This is an operator-level contract, not a claim about
 full-model quality or speculative acceptance rate.
 
+### V3.2 fused FP8 prefill and decode
+
+On PPU0015 (SM89), `flash_mla.fused_norm_rope_attn_rope_cast` supports
+E4M3 QK and PV with FP32 accumulation. Both calls take Q shaped
+`[tokens, heads, 576]`. For permuted BF16 Q, set `use_fp8_compute=True`
+to apply RoPE and quantize Q on chip. BF16 compute remains the default
+for BF16 Q. Post-RoPE E4M3 Q in natural head order selects FP8 automatically.
+E4M3 inputs accept `torch.float8_e4m3fn` or raw `torch.uint8` bytes.
+
+* `prefill` supports 8, 64 or 128 heads, flat BF16 or E4M3 KV shaped
+  `[rows, 1, 576]` and int32 `indices` shaped `[tokens, 1, topk]`.
+* `decode` supports 8 or 64 heads, paged KV shaped
+  `[pages, page_size, 1, row_bytes]` and int32 `indices_in_kvcache` shaped
+  `[tokens, topk]`. Pass legacy 656-byte rows directly or supply a
+  contiguous cache of 576-byte rows already quantized to E4M3.
+
+The scalar dequantization scales `q_scale` and `kv_scale` default to 1.
+Supply E4M3 operands as `E4M3(x / scale)`. The operator performs this
+conversion for BF16 inputs and for 656-byte KV rows after applying
+their stored block scales. Use 16-byte-aligned Q and KV rows and `topk` up to
+2176. Invalid indices and entries beyond `topk_length` are masked.
+
+Set `n_wv_group=heads // 8` and `num_per_channels=4096`. Disable
+`enable_q_norm`, `use_tma_aligned_col_major_sf`, `round_sf` and
+`use_packed_ue8m0`. Both calls return FP8 output in WV layout
+`[tokens, heads // 8, 4096]`, FP32 scales `[tokens, heads // 8, 1]`
+and natural-log LSE `[tokens, heads]`. Prefill also returns the maximum
+logit before LSE. Empty rows have zero output, maximum `-inf` and LSE
+`+inf`. Unfused flat decode returns BF16 output and base-2 LSE with
+`-inf` for empty rows.
+
+Run the fused and unfused tests together with
+
+```bash
+python -m pytest -q tests/test_sparse_quantized.py
+```
+
 ### Variable draft lengths
 
 MTP and DSpark attention support 2-8 draft tokens. When verification includes

@@ -4,11 +4,18 @@
 
 #include "ppu/sparse_native_fp8_attention.cuh"
 
-// Shared preprocessing for BF16 KV callers of the existing FP8 interface.
-// Quantization has unit scale, matching fused BF16 Q conversion. Per-tensor
-// dequantization scales remain in the attention launcher's exponent/epilogue.
+// Flat BF16 KV is converted once per pool. The direct API uses unit
+// conversion, while fused V3.2 divides BF16 inputs by the operand scale.
+__device__ __forceinline__ uint16_t pack_kv_pair(__ppu_bfloat162_raw pair, float inv_scale) {
+    using flashmla::sparse_native_fp8::pack_e4m3_pair;
+    if (inv_scale == 1.f) return pack_e4m3_pair(pair);
+    const auto* x = reinterpret_cast<const cutlass::bfloat16_t*>(&pair);
+    return pack_e4m3_pair(make_float2(float(x[0]) * inv_scale, float(x[1]) * inv_scale));
+}
+
 __global__ void sparse_prefill_quantize_kv(
-    const __ppu_bfloat16_raw *input, E4M3 *output, int rows, int dim, int64_t row_stride) {
+    const __ppu_bfloat16_raw *input, E4M3 *output, int rows, int dim, int64_t row_stride,
+    float inv_scale) {
     const int64_t pair = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t offset = pair * 2;
     if (offset >= (int64_t)rows * dim)
@@ -17,12 +24,12 @@ __global__ void sparse_prefill_quantize_kv(
     const auto value =
         *reinterpret_cast<const __ppu_bfloat162_raw *>(input + (int64_t)row * row_stride + column);
     *reinterpret_cast<__hg_fp8x2_storage_t *>(output + offset) =
-        flashmla::sparse_native_fp8::pack_e4m3_pair(value);
+        pack_kv_pair(value, inv_scale);
 }
 
 template <int Dim>
 __global__ void sparse_prefill_quantize_kv_vectorized(
-    const __ppu_bfloat16_raw *input, E4M3 *output, int rows, int64_t row_stride) {
+    const __ppu_bfloat16_raw *input, E4M3 *output, int rows, int64_t row_stride, float inv_scale) {
     constexpr int Elements = 16;
     const int64_t vector = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (vector >= (int64_t)rows * (Dim / Elements))
@@ -36,10 +43,8 @@ __global__ void sparse_prefill_quantize_kv_vectorized(
     auto *pairs = reinterpret_cast<__hg_fp8x2_storage_t *>(&packed);
     CUTE_UNROLL
     for (int j = 0; j < 4; ++j) {
-        pairs[j] = flashmla::sparse_native_fp8::pack_e4m3_pair(
-            reinterpret_cast<const __ppu_bfloat162_raw *>(&low)[j]);
-        pairs[j + 4] = flashmla::sparse_native_fp8::pack_e4m3_pair(
-            reinterpret_cast<const __ppu_bfloat162_raw *>(&high)[j]);
+        pairs[j] = pack_kv_pair(reinterpret_cast<const __ppu_bfloat162_raw *>(&low)[j], inv_scale);
+        pairs[j + 4] = pack_kv_pair(reinterpret_cast<const __ppu_bfloat162_raw *>(&high)[j], inv_scale);
     }
     reinterpret_cast<cute::uint128_t *>(output)[vector] = packed;
 }
@@ -69,7 +74,8 @@ __global__ void sparse_prefill_index_bounds(
 }
 
 void prepare_sparse_prefill_fp8_kv(
-    const void *input, void *output, int rows, int dim, int64_t row_stride, hggcStream_t stream) {
+    const void *input, void *output, int rows, int dim, int64_t row_stride, hggcStream_t stream,
+    float inv_scale) {
     if (rows == 0)
         return;
     if (reinterpret_cast<uintptr_t>(input) % 16 == 0 && row_stride % 8 == 0) {
@@ -77,18 +83,18 @@ void prepare_sparse_prefill_fp8_kv(
         if (dim == 512) {
             sparse_prefill_quantize_kv_vectorized<512>
                 <<<blocks, 256, 0, stream>>>(reinterpret_cast<const __ppu_bfloat16_raw *>(input),
-                    reinterpret_cast<E4M3 *>(output), rows, row_stride);
+                    reinterpret_cast<E4M3 *>(output), rows, row_stride, inv_scale);
         } else {
             sparse_prefill_quantize_kv_vectorized<576>
                 <<<blocks, 256, 0, stream>>>(reinterpret_cast<const __ppu_bfloat16_raw *>(input),
-                    reinterpret_cast<E4M3 *>(output), rows, row_stride);
+                    reinterpret_cast<E4M3 *>(output), rows, row_stride, inv_scale);
         }
         return;
     }
     const int blocks = ((int64_t)rows * dim / 2 + 255) / 256;
     sparse_prefill_quantize_kv<<<blocks, 256, 0, stream>>>(
         reinterpret_cast<const __ppu_bfloat16_raw *>(input), reinterpret_cast<E4M3 *>(output), rows,
-        dim, row_stride);
+        dim, row_stride, inv_scale);
 }
 
 void prepare_sparse_prefill_index_bounds(
@@ -895,6 +901,11 @@ bool try_sparse_fp8_short_decode(const flashmla::sparse_native_fp8::AttentionPar
     if (params.splits > 1)
         run_native_fp8_attention_merge(flashmla::sparse_native_fp8::MergeParams(params));
     return true;
+}
+
+void flashmla_fp8_std::launch_decode_wide_scan(
+    const flashmla::sparse_native_fp8::AttentionParams &params) {
+    launch_wide_scan<false>(params);
 }
 
 bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params) {

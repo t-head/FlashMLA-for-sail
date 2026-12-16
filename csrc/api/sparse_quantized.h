@@ -5,6 +5,7 @@
 #include <limits>
 #include <variant>
 #include <c10/cuda/CUDAException.h>
+#include "v32_tail_plan.h"
 
 namespace flashmla::quantized_attention {
 
@@ -401,7 +402,6 @@ inline void execute_verify(Request &request, int64_t queries_per_request, bool s
 }
 } // namespace flashmla::quantized_attention
 
-void prepare_sparse_prefill_fp8_kv(const void *, void *, int, int, int64_t, hggcStream_t);
 void prepare_sparse_prefill_index_bounds(const int *, int *, int, int, int, hggcStream_t);
 
 std::vector<at::Tensor> sparse_quantized_fwd(
@@ -474,7 +474,30 @@ std::vector<at::Tensor> sparse_quantized_decode_fwd(
     auto &profiler = ppu::fmha::ProfilingInterface::Instance();
     profiler.instrument(true, fmha_prof_params);
     auto profiling_guard = c10::make_scope_exit([&] { profiler.instrument(false, fmha_prof_params); });
-    execute_decode(request.params, request.output, request.lse);
+    const auto &p = request.params;
+    const int prefix = !p.qbf && p.dim == 576 && p.lengths == nullptr &&
+        p.extra == nullptr && p.lse_queries == 0
+        ? flashmla::v32_tail::v32_decode_tail_prefix(
+              p.compute_units, p.heads, p.kvrows, p.width, p.queries, false)
+        : 0;
+    if (prefix > 0) {
+        const auto run_part = [&](int begin, int count) {
+            auto out = request.output.narrow(0, begin, count);
+            auto lse = request.lse.narrow(0, begin, count);
+            AttentionParams part = p;
+            part.queries = count;
+            part.q = static_cast<const uint8_t*>(p.q) +
+                int64_t(begin) * p.qst * request.q.element_size();
+            part.idx = p.idx + int64_t(begin) * p.width;
+            part.out = out.data_ptr();
+            part.lse = lse.data_ptr<float>();
+            execute_decode(part, out, lse);
+        };
+        run_part(0, prefix);
+        run_part(prefix, p.queries - prefix);
+    } else {
+        execute_decode(request.params, request.output, request.lse);
+    }
     profiler.instrument(false, fmha_prof_params);
     profiling_guard.release();
     C10_CUDA_KERNEL_LAUNCH_CHECK();

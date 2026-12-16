@@ -129,6 +129,8 @@ struct MergeParams {
 
 } // namespace flashmla::sparse_native_fp8
 
+void prepare_sparse_prefill_fp8_kv(const void *input, void *output, int rows, int dim,
+    int64_t row_stride, hggcStream_t stream, float inv_scale = 1.f);
 void run_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionParams &params);
 void run_native_fp8_attention_decode(const flashmla::sparse_native_fp8::AttentionParams &params);
 bool try_sparse_fp8_short_decode(const flashmla::sparse_native_fp8::AttentionParams &params);
@@ -163,6 +165,9 @@ void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergePara
 #ifdef USE_PPU
 #include "ppu/ppu_include.hpp"
 #endif
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+#include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
+#endif
 
 namespace flashmla::sparse_native_fp8 {
 
@@ -187,6 +192,24 @@ inline const DeviceProperties *device_properties() {
             props.regsPerMultiprocessor, props.l2CacheSize, props.sharedMemPerBlockOptin};
     }
     return &cached;
+}
+
+// Host qualification for the SM89 E4M3-Q AIU staging path shared by the
+// fused prefill and unfused native attention entries.
+inline bool aiu_q_eligible(int width, int kvrows, int heads, int dim,
+                           const void *q, int64_t stride_q_s_q) {
+    const DeviceProperties *device = device_properties();
+    if (device == nullptr || device->compute_units != 39)
+        return false;
+    if (dim != 576 || heads != 64)
+        return false;
+    if (width <= 0 || (width & 127) != 0 || kvrows <= 0)
+        return false;
+    if (!(width <= 1024 || int64_t(kvrows) > 2LL * width))
+        return false;
+    if (q == nullptr || (reinterpret_cast<uintptr_t>(q) & 127u) != 0)
+        return false;
+    return (static_cast<uint64_t>(stride_q_s_q) & 127u) == 0;
 }
 
 // Round to nearest even and saturate finite overflow. The actlize pair
@@ -219,6 +242,57 @@ __device__ __forceinline__ cute::uint128_t load_bf16_as_fp8_16(const void *sourc
     for (int j = 0; j < 4; ++j) {
         pairs[j] = pack_e4m3_pair(reinterpret_cast<const __ppu_bfloat162_raw *>(&low)[j]);
         pairs[j + 4] = pack_e4m3_pair(reinterpret_cast<const __ppu_bfloat162_raw *>(&high)[j]);
+    }
+    return packed;
+}
+
+// The native converter inserts a pair in the low half and shifts the
+// preceding pair into the high half. Four BF16 values form one FP8 word.
+__device__ __forceinline__ cute::uint128_t load_projected_q16(const void* source) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    const auto* input = static_cast<const uint4*>(source);
+    const uint4 first = input[0], second = input[1];
+    cute::uint128_t packed;
+    auto* words = reinterpret_cast<uint32_t*>(&packed);
+    CUTE_UNROLL
+    for (int i = 0; i < 4; ++i) {
+        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(i < 2 ? &first : &second);
+        const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
+        const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
+        const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
+        words[i] = __ppu_f322e4m3_rtte(lower.x, lower.y, high, 0);
+    }
+    return packed;
+#else
+    return flashmla::sparse_native_fp8::load_bf16_as_fp8_16(source);
+#endif
+}
+
+// Shared by compact, resident-Q and warp-specialized V3.2 attention.
+__device__ __forceinline__ float2 rotate(float2 x, float c, float s) {
+    return {fmaf(x.x, c, -x.y * s), fmaf(x.x, s, x.y * c)};
+}
+
+__device__ __forceinline__ cute::uint128_t pack_v32_bf16_16(
+    const cutlass::bfloat16_t* src, float inv_scale, const float* rope = nullptr, int first_pair = 0) {
+    if (!rope && inv_scale == 1.f)
+        return load_projected_q16(src);
+
+    const auto* input = reinterpret_cast<const cute::uint128_t*>(src);
+    const auto lo = input[0], hi = input[1];
+    cute::uint128_t packed;
+    auto* pairs = reinterpret_cast<uint16_t*>(&packed);
+    CUTE_UNROLL
+    for (int j = 0; j < 16; j += 2) {
+        const auto* half = reinterpret_cast<const cutlass::bfloat16_t*>(j < 8 ? &lo : &hi);
+        float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
+        if (rope) {
+            const int pair = first_pair + j / 2;
+            x = rotate(x, rope[pair], rope[32 + pair]);
+            x = {float(cutlass::bfloat16_t(x.x)), float(cutlass::bfloat16_t(x.y))};
+        }
+        pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
+            make_float2(x.x * inv_scale, x.y * inv_scale));
     }
     return packed;
 }
@@ -369,8 +443,9 @@ __device__ __forceinline__ void reduce_score_max(
 }
 
 template <class Traits, int BM>
-__device__ __forceinline__ void update_running_max(
-    float *sPmax, float *sRunMax, float *sScale, int *sFlag, int tid, float qk_scale_log2) {
+__device__ __forceinline__ float update_running_max(
+    float *sPmax, float *sRunMax, float *sScale, int *sFlag, int tid, float qk_scale_log2,
+    bool exact_peak = false) {
     float m = fmaxf(sPmax[tid], sPmax[BM + tid]);
     if constexpr (Traits::QKWarpN == 4)
         m = fmaxf(m, fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]));
@@ -379,15 +454,33 @@ __device__ __forceinline__ void update_running_max(
     // Quantise the running max to whole exp2 steps: the correction factor
     // becomes an exact power of two and, more importantly, stays at 1 for
     // most tiles, so the 64-multiply acc_o rescale is skipped.
-    float mnew = fmaxf(mprev, ceilf(m));
+    // Fused H8 uses the true peak in both compact and WI schedules so
+    // rows with only one live key have an exactly representable P8 weight.
+    float mnew = fmaxf(mprev, exact_peak ? m : ceilf(m));
     sRunMax[tid] = mnew;
     float sc = (mprev == NEG_INF) ? 1.f : exp2f(mprev - mnew);
     sScale[tid] = sc;
     if (sc != 1.f)
         *sFlag = 1;
+    // Fused prefill publishes the actual peak, before the exp2 rounding above.
+    return m;
 }
 
-template <class Traits, int ScoreValues, class Scores, class StorePair>
+// Shared weight formula for the sparse softmax. The centered variant subtracts
+// the running max before scaling so large logits do not saturate; the default
+// keeps the legacy fused-multiply-add form used by prefill.
+template <bool CenterBeforeScaling>
+__device__ __forceinline__ float probability_weight(float score, float qk_scale_log2, float mx) {
+    if constexpr (CenterBeforeScaling) {
+        // Use the same rounded product as update_running_max.
+        // Center before applying the P8 scale to keep weights at or below 448.
+        return P_SCALE * exp2f(__fmul_rn(score, qk_scale_log2) - mx);
+    } else {
+        return exp2f(fmaf(score, qk_scale_log2, LOG2_P_SCALE - mx));
+    }
+}
+
+template <class Traits, int ScoreValues, bool CenterBeforeScaling = false, class Scores, class StorePair>
 __device__ __forceinline__ void quantize_probability(const Scores &acc_s, float (&sm)[2],
     float mx0, float mx1, float qk_scale_log2, StorePair store_pair) {
     // Shared exp2, FP8 packing and local denominator accumulation. Callers
@@ -396,9 +489,8 @@ __device__ __forceinline__ void quantize_probability(const Scores &acc_s, float 
     for (int e = 0; e < ScoreValues; e += 2) {
         int s = Traits::score_row_offset(e) ? 1 : 0;
         float mxs = s ? mx1 : mx0;
-        const float bias = LOG2_P_SCALE - mxs;
-        float v0 = exp2f(fmaf(acc_s(e), qk_scale_log2, bias));
-        float v1 = exp2f(fmaf(acc_s(e + 1), qk_scale_log2, bias));
+        const float v0 = probability_weight<CenterBeforeScaling>(acc_s(e), qk_scale_log2, mxs);
+        const float v1 = probability_weight<CenterBeforeScaling>(acc_s(e + 1), qk_scale_log2, mxs);
         sm[s] += v0 + v1; // sums already carry P_SCALE
         const __hg_fp8x2_storage_t packed =
             flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v0, v1));
@@ -626,10 +718,13 @@ __device__ __forceinline__ float reduce_score_max_four_rows(
     return local_max;
 }
 
-template <class Traits, int BM, int ScoreValues, class Scores, class QKSlice, class PMatrix>
+template <class Traits, int BM, int ScoreValues, bool CenterBeforeScaling = false,
+    bool MidpointVLoad = false, class Scores, class QKSlice, class PMatrix, class MidpointHook>
 __device__ __forceinline__ float quantize_probability_four_rows(const Scores &scores,
     const QKSlice &tqk, PMatrix &probability, float *sums, const float *running_max,
-    int lane, int wn, int row0, float qk_scale_log2) {
+    int lane, int wn, int row0, float qk_scale_log2, MidpointHook &&midpoint_vload) {
+    static_assert(!MidpointVLoad || ScoreValues == 32,
+        "midpoint V load expects two 64-column key fragments");
     float mx[4], sm[4] = {0.f, 0.f, 0.f, 0.f};
     uint16_t low_pair[4];
     CUTE_UNROLL
@@ -642,10 +737,13 @@ __device__ __forceinline__ float quantize_probability_four_rows(const Scores &sc
     const int base = int(probability.layout()(row0, first_col));
     CUTE_UNROLL
     for (int e = 0; e < ScoreValues; e += 2) {
+        if constexpr (MidpointVLoad) {
+            if (e == ScoreValues / 2)
+                midpoint_vload();
+        }
         const int s = Traits::score_row_group(e);
-        const float bias = LOG2_P_SCALE - mx[s];
-        const float v0 = exp2f(fmaf(scores(e), qk_scale_log2, bias));
-        const float v1 = exp2f(fmaf(scores(e + 1), qk_scale_log2, bias));
+        const float v0 = probability_weight<CenterBeforeScaling>(scores(e), qk_scale_log2, mx[s]);
+        const float v1 = probability_weight<CenterBeforeScaling>(scores(e + 1), qk_scale_log2, mx[s]);
         sm[s] += v0 + v1;
         const auto packed = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v0, v1));
         if ((e & 4) == 0) {
@@ -686,25 +784,38 @@ struct KeyTilePolicy<Tile> {
     static constexpr bool ResidentQ = Tile == WideScanTile::DeferredVUnpackResidentQ;
 };
 
+// Choose Q staging once per CTA. The resident scan and its tail share one
+// instance for projected BF16, aligned AIU and ordinary E4M3 loads.
+enum class WideQ { E4M3, Aiu, Bf16 };
+
 template <int BM, int DQK, bool TRUSTED_FULL_TOPK,
     int DenseThreads = 512,
-    int Prefix = 0, bool GuardRequests = false, int LogicalHeads = BM, auto KeyTile = 64, bool Dual = false, int GatherLanes = 8, bool SharedRequests = false, bool GuardGatherReuse = false, bool QBF16 = false>
+    int Prefix = 0, bool GuardRequests = false, int LogicalHeads = BM,
+    auto KeyTile = 64, bool Dual = false, int GatherLanes = 8,
+    bool SharedRequests = false, bool GuardGatherReuse = false,
+    bool QBF16 = false, class Input = const void *, class Policy = void>
 __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePolicy<KeyTile>::Width>::Threads,
-    2) void flash_fwd_sparse_fp8_std_kernel(const void *__restrict__ gQRaw,
+    2) void flash_fwd_sparse_fp8_std_kernel(Input gQRaw,
     const E4M3 *__restrict__ gKV, const int *__restrict__ gIdx, cutlass::bfloat16_t *__restrict__ gO,
     float qk_scale_log2, int n_tiles, int s_kv, float out_scale, int h_q, float *__restrict__ gMaxLogits, float *__restrict__ gLse,
     const float *__restrict__ gAttnSink, const int *__restrict__ gTopkLength,
     const int *request_errors, int lse_queries = 0, const E4M3 *extra_kv = nullptr,
     const int *extra_ids = nullptr, const int *extra_lengths = nullptr,
     int primary_width = 0, int primary_rows = 0, int request_queries = 1,
-    int gather_cache_rows = 0) {
+    int gather_cache_rows = 0, WideQ wide_q = WideQ::E4M3) {
     constexpr int BlockN = KeyTilePolicy<KeyTile>::Width;
     constexpr bool DeferredVUnpack = KeyTilePolicy<KeyTile>::DeferredV;
     constexpr bool ResidentQ = KeyTilePolicy<KeyTile>::ResidentQ;
     constexpr bool WideScan = BM == 64 && DQK == 576 && DenseThreads == 256 &&
-        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual && !QBF16 &&
+        BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual &&
         !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
+    constexpr bool Fused = !std::is_void_v<Policy>;
+    constexpr bool ResidentFp8 = WideScan && ResidentQ && DeferredVUnpack && !QBF16 &&
+        !TRUSTED_FULL_TOPK;
     static_assert(!DeferredVUnpack || WideScan);
+    static_assert(!Fused || (WideScan && ResidentQ),
+        "fused policy needs the wide resident-Q schedule");
+    [[maybe_unused]] const auto &fp = gQRaw;
     constexpr bool PrivateDenominator = WideScan && !DeferredVUnpack;
     constexpr bool UsePairedV = (BM == 64 && DQK == 576 && DenseThreads == 256 &&
         BlockN == 64 && Prefix == 12 && GatherLanes == 4 && !Dual && !QBF16) || WideScan;
@@ -768,15 +879,20 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         if (reused != (GatherLanes == 8))
             return;
     }
-    const long q_head_offset = ((long)q_token * h_q + head_group * BM) * DQK;
     using Query = std::conditional_t<QBF16, cutlass::bfloat16_t, E4M3>;
-    const Query *gQ = static_cast<const Query *>(gQRaw) + q_head_offset;
-    const int extra_width = Dual ? n_tiles * BN - primary_width : 0;
-    gIdx += (long)q_token * (Dual ? primary_width : n_tiles * BN);
+    [[maybe_unused]] const Query *gQ = nullptr;
+    [[maybe_unused]] const int extra_width = Dual ? n_tiles * BN - primary_width : 0;
+    // A 64-wide tail keeps the real index-row width instead of the padded scan.
+    const int index_width = ResidentFp8 ? primary_width : n_tiles * BN;
+    gIdx += (long)q_token * (Dual ? primary_width : index_width);
     if constexpr (Dual) extra_ids += (long)q_token * extra_width;
-    gO += ((long)q_token * h_q + head_group * BM) * DV;
-    if (gMaxLogits)
-        gMaxLogits += (long)q_token * h_q + head_group * BM;
+    if constexpr (!Fused) {
+        const long q_head_offset = ((long)q_token * h_q + head_group * BM) * DQK;
+        gQ = static_cast<const Query *>(gQRaw) + q_head_offset;
+        gO += ((long)q_token * h_q + head_group * BM) * DV;
+        if (gMaxLogits)
+            gMaxLogits += (long)q_token * h_q + head_group * BM;
+    }
 
     if (gAttnSink)
         gAttnSink += head_group * BM;
@@ -787,7 +903,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         secondary_length = extra_lengths ? max(0, min(extra_width, extra_lengths[q_token])) : extra_width;
         topk_length = secondary_length > 0 ? primary_width + secondary_length : main_length;
     } else {
-        topk_length = gTopkLength ? max(0, min(n_tiles * BN, gTopkLength[q_token])) : n_tiles * BN;
+        topk_length = gTopkLength ? max(0, min(index_width, gTopkLength[q_token])) : index_width;
     }
     // Match the BF16 kernel's dynamic work bound. Keep one all-invalid tile for
     // length zero so output/auxiliary behavior remains identical to the old path.
@@ -823,14 +939,31 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     Tensor rK = tqk.partition_fragment_B(sKt0);
     Tensor rP = tpv.partition_fragment_A(sPt);
 
-    // Stage Q once, retain a short fragment prefix, and stream the remainder
-    // through the QK loop to keep register use within two CTAs per CU.
-    {
-        Tensor gQt = make_tensor(make_gmem_ptr(gQ), Shape<Int<BM>, Int<DQK>>{}, GenRowMajor{});
+    auto stage_q = [&](const Query *src) {
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        if constexpr (ResidentFp8) {
+            static_assert(NTHR == 256);
+            const auto *qsrc = reinterpret_cast<const uint8_t *>(src);
+            const bool aiu_ok = wide_q == WideQ::Aiu &&
+                ((reinterpret_cast<uintptr_t>(qsrc) | reinterpret_cast<uintptr_t>(pQ)) & 127u) == 0;
+            if (aiu_ok) {
+                // Contiguous 64x576 E4M3 Q, each warp fills one 64x64 AtomS8 cube.
+                // Warp 0 also fills the ninth cube.
+                AiuDesc desc;
+                desc.init(qsrc, 64, 576, 576);
+                using QCopy = cute::PPU0015_AIU_LOAD<Int<64 * 64 * 8>, uint8_t, false, 64, 64>;
+                QCopy::copy(pQ + wp * 64 * 64, qsrc, desc, wp * 64, 0);
+                if (wp == 0)
+                    QCopy::copy(pQ + 8 * 64 * 64, qsrc, desc, 8 * 64, 0);
+                return;
+            }
+        }
+#endif
+        Tensor gQt = make_tensor(make_gmem_ptr(src), Shape<Int<BM>, Int<DQK>>{}, GenRowMajor{});
         for (int i = tid; i < BM * (DQK / 16); i += NTHR) {
             int r = i / (DQK / 16), g = i % (DQK / 16);
-            if constexpr (PairedPV) {
-                static_assert(LogicalHeads == BM && !Dual && !QBF16);
+            if constexpr (PairedPV && !QBF16) {
+                static_assert(LogicalHeads == BM && !Dual);
                 // Q and full-width indices share one committed startup group.
                 cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t *>(&gQt(r, g * 16)),
@@ -846,7 +979,33 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 *reinterpret_cast<cute::uint128_t *>(&sQt(r, g * 16)) = packed;
             }
         }
-
+    };
+    // Stage Q once, retain a short fragment prefix, and stream the remainder
+    // through the QK loop to keep register use within two CTAs per CU.
+    if constexpr (Fused) {
+        static_assert(!QBF16 && PairedPV);
+        if (fp.qbf) {
+            Policy::prepare_q(fp, q_token, head_group, sQt, tid);
+        } else {
+            // E4M3 Q reuses the paired cp.async staging loop
+            stage_q(static_cast<const Query *>(fp.q) +
+                int64_t(q_token) * fp.stride_q_s_q +
+                int64_t(head_group) * (BM * DQK));
+        }
+    } else if constexpr (ResidentFp8) {
+        if (wide_q == WideQ::Bf16) {
+            const auto *src = static_cast<const cutlass::bfloat16_t *>(gQRaw) +
+                ((long)q_token * h_q + head_group * BM) * DQK;
+            for (int i = tid; i < BM * (DQK / 16); i += NTHR) {
+                const int row = i / (DQK / 16), col = i % (DQK / 16) * 16;
+                *reinterpret_cast<cute::uint128_t *>(&sQt(row, col)) =
+                    flashmla::sparse_native_fp8::load_projected_q16(src + row * DQK + col);
+            }
+        } else {
+            stage_q(gQ);
+        }
+    } else {
+        stage_q(gQ);
     }
     if (tid < BM) {
         sRunMax[tid] = NEG_INF;
@@ -867,7 +1026,9 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             }
         };
         // Length masks and shifted int32 views keep their existing scalar path.
-        const bool vector_indices = !gTopkLength && (reinterpret_cast<uintptr_t>(gIdx) & 15u) == 0;
+        // The padded tail must be filled with -1 rather than read past the row.
+        const bool vector_indices = index_width == n_tiles * BN && !gTopkLength &&
+            (reinterpret_cast<uintptr_t>(gIdx) & 15u) == 0;
         if (vector_indices) {
             for (int i = tid * 4; i < active_tiles * BN; i += NTHR * 4)
                 cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
@@ -954,6 +1115,41 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             gather_offsets[r] = (int)(reinterpret_cast<const uint8_t *>(
                 &sKt0(grow + r * GATHER_ROWS, col0)) - reinterpret_cast<const uint8_t *>(pK));
         uint8_t *kdst = reinterpret_cast<uint8_t *>(pK + (WideScan ? 0 : (t & 1) * KTILE));
+        if constexpr (Fused) {
+            if (Policy::interleave_gather(fp)) {
+                static_assert(ResidentFp8 && GATHER_REPEATS == 2 && KSEGS == 9);
+                // Keep both row addresses live and alternate 64-byte segments.
+                // An array loop changes register allocation on PPU.
+                const int row0 = grow;
+                const int row1 = grow + GATHER_ROWS;
+                const int tok0 = sIdx[t * BN + row0];
+                const int tok1 = sIdx[t * BN + row1];
+                const bool ok0 = (unsigned)tok0 < (unsigned)s_kv;
+                const bool ok1 = (unsigned)tok1 < (unsigned)s_kv;
+                const uint8_t *src0 = reinterpret_cast<const uint8_t *>(gKV) +
+                    (long)(ok0 ? tok0 : 0) * DQK + col0;
+                const uint8_t *src1 = reinterpret_cast<const uint8_t *>(gKV) +
+                    (long)(ok1 ? tok1 : 0) * DQK + col0;
+                const int kdst0 = gather_offsets[0];
+                const int kdst1 = gather_offsets[1];
+                CUTE_UNROLL
+                for (int j = 0; j < KSEGS; ++j) {
+                    if (col0 + j * GATHER_WIDTH < DQK) {
+                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                            *reinterpret_cast<const cute::uint128_t *>(src0 + j * GATHER_WIDTH),
+                            *reinterpret_cast<cute::uint128_t *>(
+                                kdst + kdst0 + j * GATHER_WIDTH * BN),
+                            ok0);
+                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                            *reinterpret_cast<const cute::uint128_t *>(src1 + j * GATHER_WIDTH),
+                            *reinterpret_cast<cute::uint128_t *>(
+                                kdst + kdst1 + j * GATHER_WIDTH * BN),
+                            ok1);
+                    }
+                }
+                return;
+            }
+        }
         CUTE_UNROLL
         for (int r = 0; r < GATHER_REPEATS; ++r) {
             const int row = grow + r * GATHER_ROWS;
@@ -1023,7 +1219,13 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             PPU_LDM((uint32_t *)&rQ(0, 0, k), qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2, qk_lbo_a,
                 qk_sbo_a);
     }
-    constexpr int ResidentQDepth = 2;
+    // Stream Q through the three-slot window to free registers for early V loads.
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    constexpr bool MidpointVLoad = ResidentFp8;
+#else
+    constexpr bool MidpointVLoad = false;
+#endif
+    constexpr int ResidentQDepth = (Fused || MidpointVLoad) ? 0 : 2;
     if constexpr (ResidentQ) {
         CUTE_UNROLL
         for (int k = 0; k < ResidentQDepth; ++k) {
@@ -1035,6 +1237,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
     flashmla_fp8_std::prime_kv_pipeline(issue_K);
 
     float register_running_sum = 0.f;
+    float fused_peak = -INFINITY;
     float private_sum[2] = {0.f, 0.f};
     for (int t = 0; t < active_tiles; ++t) {
         float tile_partial[2] = {0.f, 0.f};
@@ -1085,7 +1288,9 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                             const int qaddr = QADDR(k) + m * 128;
                             PPU_LDM(qdst, qaddr, 1, 32);
                         };
-                        if constexpr (k == 7) {
+                        // Issue the two Q reads between the two K reads; other schedules
+                        // keep this interleaving only at k == 7.
+                        if constexpr (MidpointVLoad || k == 7) {
                             load_key(Int<0>{});
                             load_query(Int<0>{});
                             load_query(Int<1>{});
@@ -1211,6 +1416,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     const float first = fmaxf(owner_tile_max, sPmax[BM + tid]);
                     const float last = fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]);
                     const float raw = fmaxf(first, last) * qk_scale_log2;
+                    if constexpr (Fused) fused_peak = fmaxf(fused_peak, raw);
                     const float prev = sRunMax[row];
                     const float next = fmaxf(prev, ceilf(raw));
                     sRunMax[row] = next;
@@ -1226,10 +1432,25 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         // The max synchronization has already published this tile's rescale flag.
         // Fetch it before probability work so the later branch has no TSM load.
         const bool resident_rescale = ResidentQ && *static_cast<const volatile int *>(sFlag);
+        // On the midpoint V path, overlap the first K32 read of V with
+        // probability computation for the second half of the tile.
+        constexpr int VFragments = DV / (NTHR / 2);
+        constexpr int EarlyVCount = 2;
+        constexpr bool EarlyVRescale = WideScan && ResidentQ && DeferredVUnpack;
+        uint32_t raw_v[BN / 32][VFragments][4];
+        auto midpoint_vload = [&]() {
+            if constexpr (MidpointVLoad) {
+                CUTE_UNROLL
+                for (int n = 0; n < VFragments; n += 2)
+                    StdPairedVLoad::load<BN, true>(raw_v[0][n], raw_v[0][n + 1], pK,
+                        wp * 32 + (n / 2) * NTHR, 0);
+            }
+        };
         float owner_tile_sum = 0.f;
         if constexpr (ResidentQ) {
-            owner_tile_sum = flashmla_fp8_std::quantize_probability_four_rows<Traits, BM, ScoreValues>(
-                acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0, qk_scale_log2);
+            owner_tile_sum = flashmla_fp8_std::quantize_probability_four_rows<
+                Traits, BM, ScoreValues, Fused, MidpointVLoad>(acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0,
+                qk_scale_log2, midpoint_vload);
         } else if (tid < QK_THREADS) {
             float mx0, mx1;
             if constexpr (SingleTile) {
@@ -1256,6 +1477,18 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             } else {
                 flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues, PairedPV, UsePairedV>(
                     acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2);
+            }
+        }
+
+        // Issue any outstanding reads of the first two K32 slices before
+        // rescaling the output. Later slices keep their original schedule.
+        if constexpr (EarlyVRescale) {
+            CUTE_UNROLL
+            for (int k = MidpointVLoad ? 1 : 0; k < EarlyVCount; ++k) {
+                CUTE_UNROLL
+                for (int n = 0; n < VFragments; n += 2)
+                    StdPairedVLoad::load<BN, true>(raw_v[k][n], raw_v[k][n + 1], pK,
+                        wp * 32 + (n / 2) * NTHR, k);
             }
         }
 
@@ -1291,13 +1524,11 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         // transpose four-byte pieces from the swizzled KV stage into that shape.
         if constexpr (WideScan) {
             // Both schedules retain all transposed V reads before releasing the KV slot.
-            constexpr int VFragments = DV / (NTHR / 2);
             Tensor rV = tpv.partition_fragment_B(make_tensor(make_smem_ptr(pK),
                 Layout<Shape<Int<DV>, Int<BN>>, Stride<_1, Int<DV>>>{}));
-            uint32_t raw_v[BN / 32][VFragments][4];
             static_assert(size(rV) * sizeof(E4M3) == sizeof(raw_v));
             CUTE_UNROLL
-            for (int k = 0; k < BN / 32; ++k) {
+            for (int k = EarlyVRescale ? EarlyVCount : 0; k < BN / 32; ++k) {
                 CUTE_UNROLL
                 for (int n = 0; n < VFragments; n += 2) {
                     if constexpr (DeferredVUnpack)
@@ -1375,6 +1606,11 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             int row = tid;
             if constexpr (ResidentQ) row = Traits::row_from_partial_slot(tid);
             sRunSum[row] = register_running_sum;
+            if constexpr (Fused) {
+                if (fp.max_logits)
+                    fp.max_logits[(int64_t(q_token) * h_q + head_group * BM) + row] =
+                        register_running_sum > 0.f ? fused_peak * float(M_LN2) : -INFINITY;
+            }
             float sum = register_running_sum;
             if (gAttnSink && row < LogicalHeads) {
                 const float sink_log2 = gAttnSink[row] * 1.4426950408889634f;
@@ -1386,6 +1622,12 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
 #pragma unroll
         for (int j = 0; j < BM / 8; ++j)
             rs[j] = sScale[j * 8 + mi];
+        if constexpr (Fused) {
+            StdPairedVLoad::restore_output(acc_o);
+            Policy::store_out(fp, q_token, head_group, acc_o, rs,
+                reinterpret_cast<char *>(smem), wp, lane, sRunMax, sRunSum);
+            return;
+        }
     } else {
         // Publish the final running sum before any PV warp consumes it.
         if constexpr (PairedPV) {
@@ -1472,28 +1714,50 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
 
 // ---------------------------------------------------------------------------
 
-// One-stage N128 scan. The resident-Q schedule reuses the same Q/K and PV
-// tiles across KV pool sizes and grid widths. Keep the legacy schedule when
-// the device does not report cache properties.
+// Shared-memory bytes for the N128 wide scan; single source of truth for the
+// unfused launcher and fused prefill so their footprint cannot drift.
+constexpr int WideScanSharedBytes =
+    64 * 576 + 128 * 576 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
+static_assert(WideScanSharedBytes == 130560);
+
+template <bool Trusted, class Input = const void *, class Policy = void>
+inline auto resident_wide_scan_kernel() {
+    return flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
+        WideScanTile::DeferredVUnpackResidentQ, false, 4, false, false, false, Input, Policy>;
+}
+
+// Instantiate the native wide scans in the prefill translation unit only.
+void launch_decode_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params);
+
 template <bool Trusted>
 void launch_wide_scan(const flashmla::sparse_native_fp8::AttentionParams &params) {
-    constexpr int Shared = 64 * 576 + 128 * 576 + 64 * 128 + 2176 * 4 + 11 * 64 * 4 + 256;
-    static_assert(Shared == 130560);
+    constexpr int Shared = WideScanSharedBytes;
     const int64_t grid = int64_t(params.queries) * (params.heads / 64);
-    auto kernel = flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
-                                                 WideScanTile::DeferredVUnpackResidentQ, false, 4>;
-    if (params.cache_bytes <= 0) {
+    auto kernel = resident_wide_scan_kernel<Trusted>();
+    WideQ mode = WideQ::E4M3;
+    if constexpr (!Trusted) {
+        if (params.qbf)
+            mode = WideQ::Bf16;
+        else if (params.width % 128 == 0 && params.cache_bytes > 0 && !params.maxima &&
+                 params.lse && !params.lengths && params.qsh == 576 && params.qst == 64 * 576 &&
+                 flashmla::sparse_native_fp8::aiu_q_eligible(
+                     params.width, params.kvrows, params.heads, params.dim, params.q, params.qst))
+            mode = WideQ::Aiu;
+    }
+    if (params.cache_bytes <= 0 && !params.qbf && params.width % 128 == 0) {
         kernel = grid <= 64LL * params.compute_units
             ? flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64,
                                              WideScanTile::DeferredVUnpack, false, 4>
             : flash_fwd_sparse_fp8_std_kernel<64, 576, Trusted, 256, 0, false, 64, 128, false, 4>;
     }
+    const int n_tiles = (params.width + 127) / 128;
     hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
     kernel<<<dim3(grid), 256, Shared, params.stream>>>(
         params.q, static_cast<const E4M3 *>(params.kv), params.idx,
-        static_cast<cutlass::bfloat16_t *>(params.out), params.scale, params.width / 128,
+        static_cast<cutlass::bfloat16_t *>(params.out), params.scale, n_tiles,
         params.kvrows, params.os, params.heads, params.maxima, params.lse, params.sink,
-        params.lengths, nullptr, params.lse_queries, nullptr, nullptr, nullptr, 0, 0, 1, 0);
+        params.lengths, nullptr, params.lse_queries, nullptr, nullptr, nullptr,
+        params.width, 0, 1, 0, mode);
 }
 
 template <int D, int Threads, bool Trusted, int Prefix = 0, int GatherLanes = 8,
@@ -1512,7 +1776,7 @@ void launch(const flashmla::sparse_native_fp8::AttentionParams &params) {
         static_cast<cutlass::bfloat16_t *>(params.out), params.scale, (params.width / 64),
         params.kvrows, params.os, params.heads, params.maxima, params.lse, params.sink,
         params.lengths, nullptr, params.lse_queries, nullptr, nullptr, nullptr, 0, 0, 1,
-        gather_cache_rows);
+        gather_cache_rows, WideQ::E4M3);
 }
 template <int Threads, int Prefix = 0, int GatherLanes = 8, bool GuardGatherReuse = false>
 void dispatch(const flashmla::sparse_native_fp8::AttentionParams &params) {
@@ -1738,7 +2002,7 @@ struct Pipeline {
     static __device__ __forceinline__ void produce(State s, const F8 *kv, int length, int kvrows, float scale,
         const F8 *extra = nullptr, int primary_rows = 0, const unsigned *masks = nullptr,
         int mask_stride = 0, int logical_heads = 0, int head_offset = 0, int total_heads = 0,
-        int first_mask_query = 0) {
+        int first_mask_query = 0, bool fused_h8 = false) {
         constexpr int M = BM, G = (BM / 16) * 4 * 32, Threads = 2 * G;
         const int gt = role_lane<BM>(), lane = gt % 32, warp = COOP_UNIF(gt / 32);
         const int wm = warp % (M / 16), wn = warp / (M / 16), r0 = wm * 16 + lane / 4, r1 = r0 + 8;
@@ -1963,7 +2227,9 @@ struct Pipeline {
             const float tile1 = fmaxf(fmaxf(s.pmax[r1], s.pmax[M + r1]),
                                     fmaxf(s.pmax[2 * M + r1], s.pmax[3 * M + r1])) *
                                 scale;
-            const float next0 = fmaxf(running_max0, ceilf(tile0)),
+            // Fused H8 needs the true maximum for max_logits. Centering on
+            // it also makes a sole valid key's P8 weight exactly 448.
+            const float next0 = fmaxf(running_max0, fused_h8 ? tile0 : ceilf(tile0)),
                         next1 = fmaxf(running_max1, ceilf(tile1));
             const float alpha0 = running_max0 == Neg ? 1.f : exp2f(running_max0 - next0);
             const float alpha1 = running_max1 == Neg ? 1.f : exp2f(running_max1 - next1);
@@ -1984,8 +2250,14 @@ struct Pipeline {
             for (int e = 0; e < 8; e += 2) {
                 const int which = (e >> 1) & 1;
                 const float bias = LogP - (which ? running_max1 : running_max0);
-                const float a = exp2f(fmaf(scores(e), scale, bias)),
-                            b = exp2f(fmaf(scores(e + 1), scale, bias));
+                // Center before applying the P scale for fused inputs with
+                // large logits, matching the V3.2 compact kernel.
+                const float a = fused_h8 && !which
+                    ? flashmla_fp8_std::probability_weight<true>(scores(e), scale, running_max0)
+                    : exp2f(fmaf(scores(e), scale, bias));
+                const float b = fused_h8 && !which
+                    ? flashmla_fp8_std::probability_weight<true>(scores(e + 1), scale, running_max0)
+                    : exp2f(fmaf(scores(e + 1), scale, bias));
                 sums[which] += a + b;
                 auto *dst = &cp(e);
                 if constexpr (PairedV)
@@ -2035,7 +2307,8 @@ struct Pipeline {
     template <int D, int Stages, int BM, int Rows = 1, bool Late = false, int SinkHeads = 0,
         int GatherLanes = 0>
     static __device__ __forceinline__ void consume(State s, cutlass::bfloat16_t *out, const float *sink,
-        int length, float outscale, int active_heads = BM, const F8 *kv = nullptr, int kvrows = 0) {
+        int length, float outscale, int active_heads = BM, const F8 *kv = nullptr, int kvrows = 0,
+        uint8_t *wv = nullptr, float *wv_scale = nullptr) {
         constexpr int M = BM, G = (BM / 16) * 4 * 32, Threads = 2 * G;
         const int gt = role_lane<BM>(), lane = gt % 32, warp = COOP_UNIF(gt / 32),
                   mi = lane / 4;
@@ -2179,6 +2452,37 @@ struct Pipeline {
         }
         if constexpr (PairedV)
             PairedVLoad::restore_output(acc);
+        if constexpr (D == 576 && BM == 16 && PairedV && !Policy::FullHeadTile) {
+            if (wv) {
+                // One WV group per token. The four PV warps own all output
+                // channels and can reuse the retired KV storage for reduction.
+                float amax = 0.f;
+                CUTE_UNROLL
+                for (int e = 0; e < size(acc); ++e) {
+                    if (get<0>(xy(e)) >= 8) continue;
+                    acc(e) *= inv[0];
+                    amax = fmaxf(amax, fabsf(acc(e)));
+                }
+                auto *partial = reinterpret_cast<unsigned *>(s.k);
+                const unsigned local = __reduce_max_sync(0xffffffffu, __float_as_uint(amax));
+                if (lane == 0) partial[warp] = local;
+                __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
+                const float peak = __uint_as_float(__reduce_max_sync(0xffffffffu, partial[lane & 3]));
+                const float sf = fmaxf(peak, 1.e-4f) / 448.f;
+                if (gt == 0) *wv_scale = sf;
+                const float inv_sf = 1.f / sf;
+                CUTE_UNROLL
+                for (int e = 0; e < size(acc); e += 2) {
+                    const int row = get<0>(xy(e));
+                    if (row >= 8) continue;
+                    const int col = PairedVLoad::column(int(get<1>(xy(e))));
+                    const int offset = (col / 32) * 256 + row * 32 + col % 32;
+                    *reinterpret_cast<uint16_t *>(wv + offset) = pack_e4m3_pair(
+                        make_float2(acc(e) * inv_sf, acc(e + 1) * inv_sf));
+                }
+                return;
+            }
+        }
         CUTE_UNROLL
         for (int e = 0; e < size(acc); e += 2) {
             if constexpr (!Policy::FullHeadTile) {
