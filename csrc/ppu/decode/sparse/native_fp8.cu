@@ -73,6 +73,16 @@ __global__ void native_attention_merge_kernel(const cutlass::bfloat16_t *part, c
     }
 }
 
+void flashmla_trace_configure_ws(void *buf, int shift, int max_ctas) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    const T::Config c{static_cast<unsigned *>(buf), shift, max_ctas};
+    hggcMemcpyToSymbol(flashmla::sparse_native_fp8::ws::trace_detail::cfg, &c, sizeof(c));
+#else
+    (void)buf, (void)shift, (void)max_ctas;
+#endif
+}
+
 void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergeParams &params) {
     const int blocks = params.tokens * params.heads;
     if (blocks) {
@@ -459,7 +469,12 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
     constexpr int G = (BM / 16) * 4 * 32, Threads = 2 * G;
     const int head_groups = (heads + BM - 1) / BM;
     const int query_part = blockIdx.x / head_groups;
-    const int tid = threadIdx.x, query = query_part / splits, part = query_part % splits,
+    // Causal prefill gives later queries longer lists; issuing them first keeps
+    // the longest CTAs out of the final partial wave. Only the order changes.
+    const int ordered_query = query_part / splits;
+    const int query = FLASHMLA_REVERSE_QUERIES
+        ? int(gridDim.x) / (splits * head_groups) - 1 - ordered_query : ordered_query;
+    const int tid = threadIdx.x, part = query_part % splits,
               head = (blockIdx.x % head_groups) * BM, active = min(BM, heads - head);
     if constexpr (Gated) {
         if (!errors[query / qpr]) return;
@@ -487,12 +502,48 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         global_length = lengths ? max(0, min(original_width, lengths[query])) : original_width;
     width = (tile_end - tile_begin) * 64;
     const int length = COOP_UNIF(max(0, min(width, global_length - tile_begin * 64)));
+    // This CTA's trace region (nullptr when not sampled or tracing is compiled out).
+#if FLASHMLA_TRACE
+    unsigned *const tr = trace_detail::cta_base();
+    trace_detail::mark<0>(tr, 0); // warp entered the kernel
+    if (tid == 0) {
+        if (unsigned *h = tr) {
+            h[0] = blockIdx.x + 1;
+            h[1] = unsigned(query);
+            h[2] = unsigned(head);
+            h[3] = unsigned(length);
+            h[4] = __ppu_read_clock();
+            h[5] = unsigned(max(1, (length + 63) / 64));
+            h[6] = unsigned(Threads / 32);
+        }
+    }
+#else
+    unsigned *const tr = nullptr;
+#endif
     extern __shared__ char bytes[];
     using AttentionPipeline = flashmla::sparse_native_fp8::ws::Pipeline<DecodePolicy, PairedV, ConsumerPrefetch>;
     State s = AttentionPipeline::template shared_state<D, Stages, BM, true>(bytes);
     auto sq = make_tensor(make_smem_ptr(s.q), LQ<D, BM>{});
+    // Issue E4M3 Q rows and the index list as cp.async groups, so their global
+    // latencies overlap instead of serializing per loop iteration.
+    constexpr bool AsyncQ = (FLASHMLA_ASYNC_INPUTS & 1) != 0;
+    constexpr bool AsyncIds = (FLASHMLA_ASYNC_INPUTS & 2) != 0;
+    constexpr bool AsyncInputs = AsyncQ || AsyncIds;
+    // s.idx is only 8-byte aligned in the DecodePolicy layout, so indices use 8-byte copies.
+    const bool async_ids = AsyncIds && !Dual && (reinterpret_cast<uintptr_t>(ids) & 7u) == 0;
     for (int i = tid; i < BM * (D / 16); i += Threads) {
         const int r = i / (D / 16), c = i % (D / 16) * 16;
+        if constexpr (AsyncQ) {
+            if (!q_bf16) {
+                const bool live = r < active;
+                const auto *src = static_cast<const F8 *>(qraw) +
+                                  ((long)query * heads + head + (live ? r : 0)) * D + c;
+                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                    *reinterpret_cast<const uint128_t *>(src),
+                    *reinterpret_cast<uint128_t *>(&sq(r, c)), live);
+                continue;
+            }
+        }
         uint128_t packed{};
         if (r < active) {
             if (q_bf16) {
@@ -513,6 +564,20 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         s.max[tid] = Neg;
         s.sum[tid] = 0.f;
     }
+    if constexpr (AsyncInputs) {
+        // Widths are multiples of 64, so 8-byte copies cover each row exactly.
+        if (async_ids)
+            for (int i = tid * 2; i < width; i += Threads * 2)
+                // .cg copies are 16-byte only; 8-byte copies use the .ca form.
+                PPU_CP_ASYNC_CACHEALWAYS_ZFILL<uint64_t>::copy(
+                    *reinterpret_cast<const uint64_t *>(ids + i),
+                    *reinterpret_cast<uint64_t *>(s.idx + i), true);
+        cp_async_fence();
+        cp_async_wait<0>();
+        // The bitmap pass below reads indices copied by other threads.
+        if (async_ids)
+            __ppu_barrier_sync(0, Threads, 15u);
+    }
     for (int i = tid; i < width; i += Threads) {
         int id = -1;
         if constexpr (Dual) {
@@ -529,16 +594,17 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
                     id = x + primary_rows;
             }
         } else
-            id = i < length ? ids[i] : -1;
+            id = i < length ? (async_ids ? s.idx[i] : ids[i]) : -1;
         s.idx[i] = id;
         const unsigned valid = __ballot_sync(0xffffffff, (unsigned)id < (unsigned)kvrows);
         if ((tid & 31) == 0)
             s.idx[2048 + (i >> 5)] = int(valid);
     }
     __ppu_barrier_sync(0, Threads, 15u);
+    trace_detail::mark<1>(tr, 0); // Q and indices staged
     if (COOP_UNIF((role<BM>())) == 0) {
         AttentionPipeline::template produce<D, Stages, BM, true, Prefix, Dual, false, GatherLanes>(
-            s, kv, length, kvrows, scale, extra, primary_rows);
+            s, kv, length, kvrows, scale, extra, primary_rows, nullptr, 0, 0, 0, 0, 0, tr);
         __ppu_barrier_sync(0, Threads, 15u);
         const int gt = role_lane<BM>();
         if (gt < active) {
@@ -550,7 +616,7 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         }
     } else
         AttentionPipeline::template consume<D, Stages, BM, Rows, Late, 0, GatherLanes>(
-            s, out, sink, length, outscale, active, kv, kvrows);
+            s, out, sink, length, outscale, active, kv, kvrows, tr);
 }
 
 template <int D, int ST, int BM, int Rows = 1, bool Late = false, int Prefix = 0, bool Dual = false,
@@ -777,16 +843,44 @@ void launch_native_window(const flashmla::sparse_native_fp8::AttentionParams &pa
         launch_attention<512, 2, 16, 1, false, 0, false, true>(params);
 }
 
+// Pool-size multiple of L2 above which H96 WS consumer-gather switches from
+// 4-lane to 8-lane gather. Set to 0 to force 8-lane, or very large to force 4-lane.
+#ifndef FLASHMLA_H96_WS_WIDE_L2_MULT
+#define FLASHMLA_H96_WS_WIDE_L2_MULT 6
+#endif
+
 void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params) {
     using namespace flashmla_fp8_attention;
-    // Three full 32-row head tiles favor the narrow gather with a reusable KV
-    // pool; keep the wide streaming path for large decode batches.
     if (params.dim == 576 && params.heads == 96 && !params.qbf && !params.extra &&
         params.splits == 1 && params.width == flashmla::sparse_native_fp8::MaxTopk &&
-        params.queries >= 2 * params.compute_units && prefer_narrow_consumer_gather(params)) {
-        launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true>(params);
+        params.queries >= 2 * params.compute_units) {
+#if FLASHMLA_H96_CONSUMER_GATHER & 1
+        // Keep the three-stage early-gather consumer-prefetch schedule across all
+        // KV pool sizes, switching only GatherLanes (4 vs 8) for streaming pools.
+        const bool streaming_pool = params.cache_bytes <= 0 ||
+            int64_t(params.kvrows) * params.dim >
+                int64_t(FLASHMLA_H96_WS_WIDE_L2_MULT) * params.cache_bytes;
+        if (streaming_pool)
+            launch_attention<576, FLASHMLA_CG_STAGES, 32, 1, false, 14, false, false, 8, true, true>(params);
+        else
+            launch_attention<576, FLASHMLA_CG_STAGES, 32, 1, false, 14, false, false, 4, true, true>(params);
+        return;
+#else
+        if (prefer_narrow_consumer_gather(params)) {
+            launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true>(params);
+            return;
+        }
+#endif
+    }
+#if FLASHMLA_H96_CONSUMER_GATHER & 2
+    // BF16 Q takes the wide-gather paired-V route below; give it the same
+    // consumer-issued KV gathers.
+    if (params.dim == 576 && params.heads == 96 && params.qbf && !params.extra &&
+        params.splits == 1 && params.width == flashmla::sparse_native_fp8::MaxTopk) {
+        launch_attention<576, 2, 32, 1, false, 12, false, false, 8, true, true>(params);
         return;
     }
+#endif
     auto launch =
         params.dim == 512
             ? (params.heads <= 16 ? dispatch_attention<512, 16> : dispatch_attention<512, 32>)
