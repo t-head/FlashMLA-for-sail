@@ -46,9 +46,15 @@ void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, hggcStr
     run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
 }
 
-// FP8 path: BF16 + sm89 instantiation (IsFP8=true, default).
-// Uses BF16 in SMEM; FP8 is dequantised on the fly per warpgroup.
-template void run_flash_sparse_decode_wg_kernel<cutlass::bfloat16_t, 89, true, 128>(Flash_fwd_params &params, hggcStream_t stream);
+// Use the V4 FP8 M128 slot for the V4.1 paired pipeline.
+template<>
+void run_flash_sparse_decode_wg_kernel<cutlass::bfloat16_t,89,true,128>(
+        Flash_fwd_params &params,hggcStream_t stream) {
+    using namespace flashmla::dsa::v41;
+    launch_sparse_decode_wg_v41_main<SparseDecodeV40PairedTraits>(params,stream);
+    if(params.tile_scheduler_metadata_ptr)
+        run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params,stream);
+}
 
 // BF16 path: BF16 + sm89 instantiation (IsFP8=false).
 // KV cache is contiguous BF16; no dequant needed.

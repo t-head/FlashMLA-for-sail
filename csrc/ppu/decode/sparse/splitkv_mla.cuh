@@ -1101,20 +1101,26 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
     //extern __shared__ char shared_memory[];
     //auto &shared_storage = *reinterpret_cast<SharedStorage *>(shared_memory);
 
-    int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
-    int4 tile_scheduler_metadata = __ldg(reinterpret_cast<int4 *>(tile_scheduler_metadata_ptr));
+    // Native V4 can assign one partition to each request when the query
+    // grid already fills the device. Use each row's actual length below.
+    const bool direct = IsFP8 && !IsV41FP8 && kHeadDim == 512 && !params.tile_scheduler_metadata_ptr;
+    const int *tile_scheduler_metadata_ptr = direct ? nullptr :
+        params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
+    int4 tile_scheduler_metadata = direct ? make_int4(partition_idx, 0, partition_idx, 0) :
+        __ldg(reinterpret_cast<const int4 *>(tile_scheduler_metadata_ptr));
     int begin_idx = tile_scheduler_metadata.x;
     int begin_seqlen = tile_scheduler_metadata.y; // sched_begin_block_idx*kBlockN
     int end_idx = tile_scheduler_metadata.z;
     int end_seqlen = tile_scheduler_metadata.w;
     if (begin_idx >= params.b) return;
-    int begin_n_split_idx = __ldg(tile_scheduler_metadata_ptr + 4);
+    int begin_n_split_idx = direct ? 0 : __ldg(tile_scheduler_metadata_ptr + 4);
 
     #pragma unroll 1
     for (int batch_id = begin_idx; batch_id <= end_idx; ++batch_id) {
         if constexpr (kHeadDim == 512)  {
             const int n_split_idx = batch_id == begin_idx ? begin_n_split_idx : 0;
             int seqlen_k = params.topk_len_ptr ? params.topk_len_ptr[batch_id] : params.topk;
+            if (direct) seqlen_k = min(max(seqlen_k, 0), params.topk);
             int seqlen_kpad = std::max(seqlen_k, 1);
             // int seqlen_kpad = seqlen_k;
 
@@ -1123,10 +1129,11 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
             if (params.extra_topk > 0) {
                 seqlen_kpad = cute::round_up(seqlen_kpad, MetadataBlockN);
                 extra_seqlen_k = params.extra_topk_len_ptr ? params.extra_topk_len_ptr[batch_id] : params.extra_topk;
+                if (direct) extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
             }
             const int total_k = seqlen_kpad + extra_seqlen_k;
             int n_block_min = batch_id == begin_idx ? begin_seqlen / kBlockN : 0;
-            int n_block_max = batch_id == end_idx ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
+            int n_block_max = !direct && batch_id == end_idx ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
             bool NoSplit = n_block_min == 0 && n_block_max == cute::ceil_div(total_k, kBlockN);
             int ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
 

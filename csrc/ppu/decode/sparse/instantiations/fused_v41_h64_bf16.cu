@@ -213,13 +213,62 @@ constexpr int kMainScaleRowBytes = 2 * kMainScaleBytes;
 
 enum class Fp8CopyPart { All, Low, LowToScratch, High, HighToScratch, FirstCaLow, FutureBoth };
 
+// Native V4 rows are token IDs until the copy. Payloads are 576 bytes
+// apart, with a separate 8-byte scale row per token at the end of each page.
+// The QK/PV pipeline sees the same paired BF16 banks as for V4.1.
+template<bool Extra, Fp8CopyPart Part, typename Params>
+__device__ __forceinline__ void stage_v4(
+    const Params &p, const PairedKvBank &dst, uint8_t *scales, uint2 rows,
+    int tid, uint32_t lane_offset, bool main_tail) {
+    static_assert(Part == Fp8CopyPart::All || Part == Fp8CopyPart::Low || Part == Fp8CopyPart::High);
+    const bool extra = Extra && !main_tail;
+    const auto *base = static_cast<const uint8_t *>(extra ? p.extra_k_ptr : p.k_ptr);
+    const auto pitch = extra ? p.extra_k_batch_stride : p.k_batch_stride;
+    const uint32_t size = extra ? p.extra_page_block_size : p.page_block_size;
+    const int lane = tid & 15;
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint32_t index = pass ? rows.y : rows.x;
+        const bool valid = index != kInvalidRow;
+        const uint32_t row = valid ? index : 0;
+        const uint32_t page = (size & (size - 1)) == 0 ? row >> __builtin_ctz(size) : row / size;
+        const uint32_t slot = row - page * size;
+        const auto *page_base = base + uint64_t(page) * pitch;
+        const auto *data = page_base + uint64_t(slot) * 576;
+        const uint32_t low = lane_offset + pass * kTile * 64;
+        if constexpr (Part != Fp8CopyPart::High) {
+            copy_async<1>(kv_data(dst) + low, data + lane * 16, valid);
+            if (lane == 0) {
+                const int token = (tid >> 4) + pass * (kTile / 2);
+                copy_async<1, uint64_t>(scales + token * kMainScaleRowBytes,
+                    page_base + uint64_t(size) * 576 + uint64_t(slot) * 8, valid);
+            }
+        }
+        if constexpr (Part != Fp8CopyPart::Low) {
+            const uint32_t high = low + kTile * kHeadDim / 2;
+            // Only the BF16 RoPE lanes need a second 16-byte vector.
+            const auto *src = data + 256 + (lane + max(lane - 12, 0)) * 16;
+            copy_async<1>(kv_data(dst) + high, src, valid);
+            if (lane >= 12)
+                copy_async<1>(kv_data(dst) + (high ^ 8u), src + 16, valid);
+        }
+    }
+    FLASH_MLA_PIPE_COMMIT();
+}
+
 template<int RowUnit, bool Extra = false, bool WideCa = false, bool StreamCa = WideCa,
          Fp8CopyPart Part = Fp8CopyPart::All, bool TightPitch = false, bool ScalesPreloaded = false,
          int CaCopyPol = (StreamCa ? 3 : 1), typename Params>
 __device__ __forceinline__ void stage_main(
     const Params &p, const PairedKvBank &dst, uint8_t *scales,
     uint2 rows, int tid, uint32_t lane_offset, uint8_t* low_scratch = nullptr,
-    bool main_tail = false) {
+    bool main_tail = false, bool native_v4 = false) {
+    if constexpr (Part == Fp8CopyPart::All || Part == Fp8CopyPart::Low || Part == Fp8CopyPart::High) {
+        if (native_v4) {
+            stage_v4<Extra, Part>(p, dst, scales, rows, tid, lane_offset, main_tail);
+            return;
+        }
+    }
     const int lane = tid & 15;
     const uint8_t *rows_data[2];
     bool valid[2];
@@ -325,8 +374,9 @@ __device__ __forceinline__ TileScale<Plain> pack_ue8m0_bf16x2_scale(uint8_t raw)
 template<bool High, int Pass, typename T, bool CompactLow = false, bool PlanarScratch = false>
 __device__ __forceinline__ void expand_main(
     const PairedKvBank &dst, const uint8_t *scales, int tid, uint32_t lane_offset,
-    const uint8_t* low_scratch = nullptr) {
+    const uint8_t* low_scratch = nullptr, bool native_v4 = false) {
     const int lane = tid & 15;
+    if (native_v4 && High && lane >= 12) return;
     const int token = (tid / 16) + Pass * (kTile / 2);
     const uint32_t offset = lane_offset + Pass * kTile * 64
         + (High ? kTile * kHeadDim / 2 : 0);
@@ -334,6 +384,11 @@ __device__ __forceinline__ void expand_main(
     const auto* source = CompactLow ? low_scratch + ((High || PlanarScratch) ? tid + Pass * kThreads : 2 * tid + Pass) * 16
         : reinterpret_cast<const uint8_t*>(kv_data(dst) + offset);
     cutlass::arch::shared_load<16>(&packed, cute::cast_smem_ptr_to_uint(source));
+    if (native_v4) {
+        const uint8_t raw = scales[token * kMainScaleRowBytes + (High ? 4 : 0) + lane / 4];
+        store_fp8_packed_with_scale(dst, offset, packed, pack_ue8m0_bf16x2_scale<true>(raw));
+        return;
+    }
     const uint8_t scale = scales[token * kMainScaleRowBytes + (High ? 8 : 0) + lane / 2];
     // stage_main zero-fills both sources for invalid rows. The score mask
     // still handles those rows and the unpacked FP8 zeros produce BF16 zeros.
@@ -790,6 +845,64 @@ struct SwaRowState {
     int tiles = -1;  // Number of expanded N16 tiles in B, -1 invalidates both banks.
 };
 
+// Plain V4 and V4.1 share the transposed BF16 output layout.
+struct PlainOutput {
+    // Each group of four lanes owns one head and a 4x4 array of BF16
+    // pairs. Swap one column bit with one lane bit at each step so every
+    // lane can write four consecutive pairs in a single 16-byte store.
+    static __device__ __forceinline__ void transpose4_lane(uint32_t v[4], int lane) {
+        #pragma unroll
+        for (int p = 0; p < 4; p += 2) {
+            uint32_t send = (lane & 1) ? v[p] : v[p + 1];
+            uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 1);
+            if (lane & 1) v[p] = recv; else v[p + 1] = recv;
+        }
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            uint32_t send = (lane & 2) ? v[p] : v[p + 2];
+            uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 2);
+            if (lane & 2) v[p] = recv; else v[p + 2] = recv;
+        }
+    }
+
+    static __device__ __forceinline__ void store_plain_output(
+        const Flash_fwd_params& p, int query, float (&acc)[2][4][8],
+        const float (&normalizers)[4], int pv_warp, int lane, int wg) {
+        auto *row = static_cast<cutlass::bfloat16_t*>(p.o_ptr)
+                  + int64_t(query) * p.o_batch_stride;
+
+        const int pv_base = (pv_warp >> 1) * 64 + (pv_warp & 1) * 4;
+        const int lane_q = lane & 3;
+        const int head_lane = lane >> 2;
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int head = wg * 32 + g * 8 + head_lane;
+            auto *dst = reinterpret_cast<__ppu_bfloat162*>(
+                row + int64_t(head) * p.o_row_stride);
+            const float inv = normalizers[g];
+
+            #pragma unroll
+            for (int off = 0; off < 2; ++off) {
+                uint32_t q[4];
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const float *v = &acc[g / 2][n][2 * (g & 1)];
+                    auto val = FLASH_MLA_FLOAT22BF162_RN(
+                        {v[off * 4 + 0] * inv, v[off * 4 + 1] * inv});
+                    q[n] = *reinterpret_cast<const uint32_t*>(&val);
+                }
+
+                transpose4_lane(q, lane);
+
+                const int pair_off = pv_base + lane_q * 8 + off * 32;
+                *reinterpret_cast<uint4*>(dst + pair_off) =
+                    make_uint4(q[0], q[1], q[2], q[3]);
+            }
+        }
+    }
+};
+
 // All three stores consume the same paired-warp PV layout.
 template<typename Base, bool Bf16, bool Channel = false>
 struct PairedOutput : Base {
@@ -831,13 +944,21 @@ __device__ __forceinline__ void run_query_impl(
     constexpr bool kWarpRowCopy = !kPipeExpand && (kWideRowCopy ||
         (DeeperQkPipeline && (!PreloadCaScales || SmallCaSingleTail)));
     constexpr bool kUseScopedPublication = DeeperQkPipeline || kWideRowCopy;
-    constexpr bool kPublishInPvTail = kWideRowCopy || T::kHeadSplitCaTailPublish;
     constexpr bool kCacheCa = DeeperQkPipeline && !PreloadCaScales && SmallCaSingleTail;
     constexpr bool kVariableTopk = T::kHeadSplitVariableTopk;
     constexpr bool kDirectFirstCaB = T::kHeadSplitDirectFirstCaB;
     constexpr bool kStrictOnline = StrictOnline;
     static_assert(!kStrictOnline || T::kHeadSplitStrictOnline);
     constexpr bool kDirectCaPipeline = kStrictOnline && T::kHeadSplitDirectCaPipeline;
+    // Share the V4.1 length-aware FP8 instantiations. The specialized
+    // lookahead kernels assume V4.1's contiguous payload/scale layout.
+    constexpr bool kNativeCapable = !AlignedQueryInputs && T::kUseTopkLengths && !kExtraFP4 && !kWideCa &&
+        !kFp8CaLookahead && !kDirectCaPipeline && !T::kPackedOffsets &&
+        !kVariableTopk && T::kPerTokenScale;
+    constexpr bool kPublishInPvTail = kWideRowCopy || T::kHeadSplitCaTailPublish ||
+        (kNativeCapable && !kPureSwa);
+    const bool native_v4 = kNativeCapable && p.k_row_stride == 584;
+    const bool native_main_tail = native_v4 && p.topk == 256;
     constexpr float kActiveHeadroom = float(T::kHeadSplitExactHeadroom);
     constexpr bool kLinearDirectKv = kDirectCaPipeline && AlignedQueryInputs && !kWideCa;
     constexpr bool kChannelTail = TailWaveOnly && T::kPerTokenScale;
@@ -881,10 +1002,13 @@ __device__ __forceinline__ void run_query_impl(
         !kRegBHigh && !PreloadCaScales && !kDirectCaPipeline && !SplitKv && !kVariableTopk));
     constexpr int kMainTiles = kMain256 ? 4 : 2;
     constexpr int kTiles = kMainTiles + 8;
-    constexpr int kMaskWords = kTiles * kTile / 32;
+    // The V4 path can stream more pairs through the same three banks.
+    // Only the compact per-row directory and validity masks grow.
+    constexpr int kDirectoryTiles = kNativeCapable && !kPureSwa ? 20 : kTiles;
+    constexpr int kMaskWords = kDirectoryTiles * kTile / 32;
     constexpr size_t kMaskOffset = kReductionOffset + (5 * kRows + 64) * sizeof(float);
     constexpr size_t kRowAddressOffset = kMaskOffset + kMaskWords * sizeof(uint32_t);
-    constexpr size_t kRowAddressBytes = kTiles * kTile * sizeof(uint32_t);
+    constexpr size_t kRowAddressBytes = kDirectoryTiles * kTile * sizeof(uint32_t);
     constexpr size_t kDirectCaOffset = kRowAddressOffset + 2 * kTile * sizeof(uint32_t);
     constexpr size_t kDirectCaBytes = (kTiles - 2) * kTile * sizeof(uint64_t);
     static_assert(!kDirectCaPipeline || kDirectCaOffset % 16 == 0);
@@ -941,7 +1065,8 @@ __device__ __forceinline__ void run_query_impl(
     const int *ca_indices = nullptr;
     bool stage_ca_indices = false;
     if constexpr (!kVariableTopk && !kPureSwa) {
-        ca_indices = p.extra_indices_ptr + int64_t(query) * p.extra_indices_batch_stride;
+        if (p.extra_topk > 0)
+            ca_indices = p.extra_indices_ptr + int64_t(query) * p.extra_indices_batch_stride;
         if constexpr (!kRegisterCaIndex) {
             stage_ca_indices = kLinearDirectKv || (p.extra_topk == kThreads &&
                 (AlignedQueryInputs || (reinterpret_cast<uintptr_t>(ca_indices) & 15) == 0));
@@ -949,8 +1074,9 @@ __device__ __forceinline__ void run_query_impl(
     }
     static_assert(!T::kSupportsPlain || (AlignedQueryInputs && !kRegisterCaIndex && !kVariableTopk && !kPureSwa));
     // Plain queries are already rotated. Only the fused API supplies positions.
-    const bool plain = T::kSupportsPlain && !T::kPerTokenScale &&
-                       (!kMain256 || !p.token_positions);
+    const bool native_plain = native_v4 && !p.token_positions;
+    const bool plain = native_plain || (T::kSupportsPlain && !T::kPerTokenScale &&
+                       (!kMain256 || !p.token_positions));
     if (plain) {
         // Q is already rotated and head-major. Each lane copies eight BF16
         // values per cube directly into the same swizzled Q tiles.
@@ -961,7 +1087,7 @@ __device__ __forceinline__ void run_query_impl(
         #pragma unroll
         for (int cube = 0; cube < 8; ++cube)
             copy_async<7>(dst + cube * kRows * 64, input + cube * 64);
-        if (tid < kThreads / 4)
+        if ((T::kSupportsPlain || stage_ca_indices) && tid < kThreads / 4)
             copy_async<1>(ca_index_stage + 4 * tid, ca_indices + 4 * tid);
         FLASH_MLA_PIPE_COMMIT();
     } else if (!kDraftLoop || !previous->staged) {
@@ -970,8 +1096,8 @@ __device__ __forceinline__ void run_query_impl(
         stage_query<T, AlignedQueryInputs || kSwaTail16, AlignedQueryInputs && !kSwaTail16>(
             p, query, q, cached_rope, tid, q_head, q_dim, ca_index_stage, ca_indices, stage_ca_indices);
     }
-    // Plain MTP uses one length per request. The 256 plain path requires q_orig == 1.
-    const int length_row = T::kSupportsPlain && !kMain256 ? query / p.q_orig : query;
+    // Plain MTP uses one length per request. V4.1's 256 plain path requires q_orig == 1.
+    const int length_row = (native_plain || (T::kSupportsPlain && !kMain256)) ? query / p.q_orig : query;
     auto effective_length = [&](int width, const int* lengths) {
         if constexpr (T::kUseTopkLengths) {
             if (lengths) return min(max(__ldg(lengths + length_row), 0), width);
@@ -1019,6 +1145,10 @@ __device__ __forceinline__ void run_query_impl(
         if constexpr (kPureSwa) return 2;
         if constexpr (T::kUseTopkLengths) {
             constexpr int kPairTokens = 2 * kTile;
+            if (native_v4) {
+                const int tail = native_main_tail && (main_length > 128 || extra_length > 0) ? 2 : 0;
+                return 2 + tail + 2 * ((extra_length + kPairTokens - 1) / kPairTokens);
+            }
             const int length = min(max(extra_length, 0), (kTiles - kMainTiles) * kTile);
             return kMainTiles + 2 * ((length + kPairTokens - 1) / kPairTokens);
         }
@@ -1059,7 +1189,8 @@ __device__ __forceinline__ void run_query_impl(
                 if ((!T::kUseTopkLengths && !kVariableTopk) || slot < main_length) {
                     const int index = kDraftLoop && previous->staged ? previous->next_index
                         : __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot);
-                    resolved_row = row_for_index<false, kSwaRowUnit, true, false, kLinearDirectKv>(p, index);
+                    resolved_row = native_v4 ? row_for_index<false, kSwaRowUnit, false, true>(p, index)
+                        : row_for_index<false, kSwaRowUnit, true, false, kLinearDirectKv>(p, index);
                 }
                 kv_rows[slot] = resolved_row;
             }
@@ -1083,14 +1214,14 @@ __device__ __forceinline__ void run_query_impl(
                 } else {
                     // Publish Q, RoPE and the indices with the SWA copy groups still in flight.
                     stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset, nullptr, false, native_v4);
                     stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                        p, main_a, main_scales_a, rows_a, tid, swa_lane_offset, nullptr, false, native_v4);
                     if (!skip_swa_b) {
                         stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::Low>(
-                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset, nullptr, false, native_v4);
                         stage_main<kSwaRowUnit, false, false, false, Fp8CopyPart::High>(
-                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                            p, main_b, main_scales_b, rows_b, tid, swa_lane_offset, nullptr, false, native_v4);
                         FLASH_MLA_PIPE_WAIT_PRIOR(4);
                     } else {
                         FLASH_MLA_PIPE_WAIT_PRIOR(2);
@@ -1098,9 +1229,9 @@ __device__ __forceinline__ void run_query_impl(
                 }
                 __ppu_barrier_sync(0, kThreads, 1u);
             } else {
-                stage_main<kSwaRowUnit>(p, main_a, main_scales_a, rows_a, tid, swa_lane_offset);
+                stage_main<kSwaRowUnit>(p, main_a, main_scales_a, rows_a, tid, swa_lane_offset, nullptr, false, native_v4);
                 if (!skip_swa_b) {
-                    stage_main<kSwaRowUnit>(p, main_b, main_scales_b, rows_b, tid, swa_lane_offset);
+                    stage_main<kSwaRowUnit>(p, main_b, main_scales_b, rows_b, tid, swa_lane_offset, nullptr, false, native_v4);
                     FLASH_MLA_PIPE_WAIT_PRIOR(2);
                 } else {
                     FLASH_MLA_PIPE_WAIT_PRIOR(1);
@@ -1208,7 +1339,8 @@ __device__ __forceinline__ void run_query_impl(
             if (!T::kUseTopkLengths || tid < extra_length) {
                 const int ca_index = kRegisterCaIndex ? registered_ca_index :
                     (stage_ca_indices ? ca_index_stage[tid] : __ldg(ca_indices + tid));
-                extra_row = row_for_index<true, kCaRowUnit, kExtraFP4, kWideCa, kLinearDirectKv>(p, ca_index);
+                extra_row = native_v4 ? row_for_index<true, kCaRowUnit, false, true>(p, ca_index)
+                    : row_for_index<true, kCaRowUnit, kExtraFP4, kWideCa, kLinearDirectKv>(p, ca_index);
             }
             if constexpr (kWideCa && T::kHeadSplitWideBucketGiB > 0 && (kFp8CaLookahead || kDirectCaPipeline)) {
                 constexpr int kMaxBucketQueries = 56 * 39;
@@ -1224,7 +1356,19 @@ __device__ __forceinline__ void run_query_impl(
                         reinterpret_cast<uint32_t*>(ca_index_stage), tid, warp, lane);
                 }
             }
-            if (!kSwaTail16 || extra_length > 0) publish_paired_row(kMainTiles * kTile + tid, extra_row);
+            const int ca_start = native_main_tail ? 4 * kTile : kMainTiles * kTile;
+            if (!kSwaTail16 || extra_length > 0) publish_paired_row(ca_start + tid, extra_row);
+            if (native_main_tail && tid < 2 * kTile) {
+                const int slot = 2 * kTile + tid;
+                const int index = slot < main_length
+                    ? __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + slot) : -1;
+                publish_paired_row(slot, row_for_index<false, kSwaRowUnit, false, true>(p, index));
+            }
+            if (native_v4 && extra_length > kThreads) {
+                const int slot = tid + kThreads;
+                const int index = slot < extra_length ? __ldg(ca_indices + slot) : -1;
+                publish_paired_row(ca_start + slot, row_for_index<true, kCaRowUnit, false, true>(p, index));
+            }
             if constexpr (PreloadCaScales) {
                 if (extra_row != kInvalidRow) {
                     const auto* base = reinterpret_cast<const uint8_t*>(p.extra_k_ptr);
@@ -1295,14 +1439,14 @@ __device__ __forceinline__ void run_query_impl(
                 unpack_staged_fp8_vec<true, 0>(main_a, swa_lane_offset, p0, swa_a_sc[2]);
                 unpack_staged_fp8_vec<true, 1>(main_a, swa_lane_offset, p1, swa_a_sc[3]);
             } else {
-                expand_main<false, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
-                expand_main<false, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
+                expand_main<false, 0, T>(main_a, main_scales_a, tid, swa_lane_offset, nullptr, native_v4);
+                expand_main<false, 1, T>(main_a, main_scales_a, tid, swa_lane_offset, nullptr, native_v4);
                 if constexpr (kInterleaveSwaCopies) {
                     if (skip_swa_b) FLASH_MLA_PIPE_WAIT_PRIOR(0);
                     else FLASH_MLA_PIPE_WAIT_PRIOR(2);
                 }
-                expand_main<true, 0, T>(main_a, main_scales_a, tid, swa_lane_offset);
-                expand_main<true, 1, T>(main_a, main_scales_a, tid, swa_lane_offset);
+                expand_main<true, 0, T>(main_a, main_scales_a, tid, swa_lane_offset, nullptr, native_v4);
+                expand_main<true, 1, T>(main_a, main_scales_a, tid, swa_lane_offset, nullptr, native_v4);
             }
         } else if constexpr (SplitKv && !kDirectCaPipeline && !kExtraFP4 && kPipeExpand && kInterleaveSwaCopies) {
             const int init_first = 2 * split_cfg->start_pair;
@@ -1356,14 +1500,14 @@ __device__ __forceinline__ void run_query_impl(
                 FLASH_MLA_PIPE_WAIT_PRIOR(0);
                 __syncwarp();
                 if (swa_b_tiles >= 2 || tid < 256)
-                    expand_main<false, 0, T>(main_b, main_scales_b, tid, swa_lane_offset);
+                    expand_main<false, 0, T>(main_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                 if (swa_b_tiles == 4 || (swa_b_tiles == 3 && tid < 256))
-                    expand_main<false, 1, T>(main_b, main_scales_b, tid, swa_lane_offset);
+                    expand_main<false, 1, T>(main_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                 if constexpr (kPureSwa) {
                     if (swa_b_tiles >= 2 || tid < 256)
-                        expand_main<true, 0, T>(main_b, main_scales_b, tid, swa_lane_offset);
+                        expand_main<true, 0, T>(main_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                     if (swa_b_tiles == 4 || (swa_b_tiles == 3 && tid < 256))
-                        expand_main<true, 1, T>(main_b, main_scales_b, tid, swa_lane_offset);
+                        expand_main<true, 1, T>(main_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                 }
             }
         }
@@ -1926,7 +2070,7 @@ __device__ __forceinline__ void run_query_impl(
                          part == Fp8CopyPart::FutureBoth) ? raw : base_b_scales,
                 rows, tid, swa_lane_offset, (part == Fp8CopyPart::HighToScratch ||
                     part == Fp8CopyPart::FirstCaLow) ? retired_scores : next_b_low,
-                kMain256 && tile < kMainTiles);
+                (kMain256 && tile < kMainTiles) || (native_main_tail && tile < 4), native_v4);
         };
         auto expand_ca_fp8 = [&](const PairedKvBank &dst, auto chunk, auto previous_low) {
             constexpr int c = decltype(chunk)::value;
@@ -1936,7 +2080,7 @@ __device__ __forceinline__ void run_query_impl(
                 __syncwarp();
             }
             if constexpr (c % 2 == 0 && (!decltype(previous_low)::value || c >= 4))
-                expand_main<(c >= 4), (c / 2) % 2, T>(dst, raw, tid, swa_lane_offset);
+                expand_main<(c >= 4), (c / 2) % 2, T>(dst, raw, tid, swa_lane_offset, nullptr, native_v4);
         };
 
         // The next CA tile remains packed in registers until its retired bank is available.
@@ -2191,7 +2335,7 @@ __device__ __forceinline__ void run_query_impl(
                             constexpr int pass = (c / 2) % 2;
                             const bool tile_active = pass == 0 ? (swa_b_tiles >= 2 || tid < 256)
                                 : (swa_b_tiles == 4 || (swa_b_tiles == 3 && tid < 256));
-                            if (tile_active) expand_main<high, pass, T>(tile_b, main_scales_b, tid, swa_lane_offset);
+                            if (tile_active) expand_main<high, pass, T>(tile_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                         }
                     }
                 } else if constexpr (swa && (c == 0 || c == 4)) {
@@ -2199,7 +2343,7 @@ __device__ __forceinline__ void run_query_impl(
                         : (swa_b_tiles == 4 || (swa_b_tiles == 3 && tid < 256));
                     if constexpr (!kPureSwa) {
                         if (!skip_swa_b && tile_active)
-                            expand_main<true, c / 4, T>(tile_b, main_scales_b, tid, swa_lane_offset);
+                            expand_main<true, c / 4, T>(tile_b, main_scales_b, tid, swa_lane_offset, nullptr, native_v4);
                     }
                     if constexpr (kExtraFP4 && prefetch_next && c == 4 && !kDirectFirstCaB) {
                         __syncwarp();
@@ -2400,7 +2544,7 @@ __device__ __forceinline__ void run_query_impl(
                                     __syncwarp();
                                 }
                                 if constexpr (c == 5 || c == 7)
-                                    expand_main<true, (c == 7 ? 1 : 0), T>(next_tile_a, raw, tid, swa_lane_offset);
+                                    expand_main<true, (c == 7 ? 1 : 0), T>(next_tile_a, raw, tid, swa_lane_offset, nullptr, native_v4);
                             }
                         } else if constexpr ((kPipeExpand || kSwaTail16) && !kWideRowCopy) {
                             // Pipeline the first extra tile while QK consumes the second SWA tile.
@@ -2856,6 +3000,12 @@ __device__ __forceinline__ void run_query_impl(
                         }
                     } else {
                         expand_ca_fp8(tile_a, chunk, std::false_type{});
+                        if constexpr (kPublishInPvTail && decltype(chunk)::value == 7) {
+                            // Chunk 6 expanded the last B vector. All remaining
+                            // PV operands are in registers, so publish both KV
+                            // banks here as in the V4.1 lookahead pipeline.
+                            hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, kThreads);
+                        }
                     }
                 } else if constexpr (prefetch_next) {
                     constexpr int c = decltype(chunk)::value;
@@ -3338,13 +3488,10 @@ __device__ __forceinline__ void run_query_impl(
                 p, query, cached_rope, acc, output_normalizers, output_peaks, pv_warp, output_lane, wg,
                 kPureSwa && Layout::kPerTokenScale && previous != nullptr);
         };
-        if constexpr (T::kSupportsPlain) {
-            if (plain) {
-                T::store_plain_output(p, query, acc, output_normalizers, pv_warp, output_lane, wg);
-                return;
-            }
-        }
-        if constexpr ((kMain256 && !T::kPerTokenScale) || (kVariableTopk && !kExtraFP4)) {
+        if (plain) {
+            // Pure SWA still owes its deferred LSE store below.
+            PlainOutput::store_plain_output(p, query, acc, output_normalizers, pv_warp, output_lane, wg);
+        } else if constexpr ((kMain256 && !T::kPerTokenScale) || (kVariableTopk && !kExtraFP4)) {
             static_assert(!T::kHeadSplitWarpBlock32);
             if (p.output_format == fused::core_attn::OutputFormat::BF16)
                 store_output(static_cast<PairedOutput<T, true>*>(nullptr));
@@ -4569,6 +4716,15 @@ static bool launch_fused_hs64_head_split_wi(const Params& p) {
     constexpr int kFp8LookaheadMinRows = 2 * kFusedHs64PackedSmCount<89>;
     auto params = make_fused_hs64_decode_params<ExtraFP4>(OutputParams<PerTokenScale>{p});
     if constexpr (VariableTopk && !ExtraFP4) params.channel_output = p.per_token_scale;
+    if constexpr (!ExtraFP4 && !Bf16Output && !VariableTopk && PerTokenScale) {
+        if (p.cache_bytes == 584) {
+            // V4 exchanges checked token IDs and forms 64-bit addresses at
+            // copy time, so it needs neither packed nor wide V4.1 offsets.
+            params.k_row_stride = params.extra_k_row_stride = p.cache_bytes;
+            launch_fused_hs64_wi<WithLengths>(params, params.b, p.stream);
+            return true;
+        }
+    }
     const bool narrow_offsets =
         flashmla::dsa::sparse_decode_hs64_v41_kv_offsets_fit_u32<false>(params, ExtraFP4);
     if constexpr (ExtraFP4 && !VariableTopk) {
@@ -4917,6 +5073,19 @@ static bool launch_pure_swa_output(const Params& p) {
 static bool try_shared_fp8_decode(const Params& p);
 
 bool try_fused_decode_hs64_head_split_wi(const Params& p, bool extra_fp4) {
+    if (p.cache_bytes == 584) {
+        if (p.num_blocks <= 0 || (p.extra_topk > 0 && p.extra_num_blocks <= 0)) return false;
+        if (p.extra_topk <= 0 && p.topk <= 128) {
+            using Packed = FusedHs64PackedTraits<false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Flat,
+                                                89, true, true, false, false>;
+            using T = FusedHs64HeadSplitWiTraits<Packed, true, false, false, false>;
+            auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
+            params.k_row_stride = p.cache_bytes;
+            launch_fused_hs64_wi<T>(params, params.b, p.stream);
+            return true;
+        }
+        return launch_fused_hs64_head_split_wi<true, false, false, false>(p);
+    }
     if (!extra_fp4 && p.topk == 256 && try_shared_fp8_decode(p)) return true;
     if (!p.extra_kv || p.extra_topk <= 0) {
         if (p.output_format == OutputFormat::BF16) {
@@ -5005,6 +5174,33 @@ template void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed<true, true>(
 namespace flashmla::dsa::hs64 {
 namespace wi = flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn;
 
+// Use the same two length-aware kernel instantiations as fused V4.
+// A null positions pointer selects head-major Q and the plain BF16 store.
+template<bool PureSwa>
+static void launch_v40_head_split(const Flash_fwd_params& p, hggcStream_t stream) {
+    using Packed = wi::FusedHs64PackedTraits<false, true, 128, Hs64Worklist::Flat,
+                                             89, true, true, false, !PureSwa>;
+    using T = wi::FusedHs64HeadSplitWiTraits<Packed, true, false, false, false>;
+    typename T::FusedParams view{};
+    static_cast<Flash_fwd_params&>(view) = p;
+    // Flatten only the tasks. Length vectors are still indexed by request.
+    view.b *= p.q_orig;
+    view.seqlen_q = 64;
+    if (p.q_orig > 1) {
+        view.q_batch_stride = 64 * p.q_row_stride;
+        view.o_batch_stride = 64 * p.o_row_stride;
+        view.indices_batch_stride = p.indices_row_stride;
+        view.extra_indices_batch_stride = p.extra_indices_row_stride;
+    }
+    wi::launch_fused_hs64_wi<T>(view, view.b, stream);
+}
+
+void run_v40_head_split(const Flash_fwd_params& p, hggcStream_t stream) {
+    const bool extra = p.extra_topk > 0;
+    if (!extra && p.topk <= 128) launch_v40_head_split<true>(p, stream);
+    else launch_v40_head_split<false>(p, stream);
+}
+
 // Share the paired-warp PV layout across plain, BF16, block32 and channelwise stores.
 using SharedPacked = wi::FusedHs64PackedTraits<false, true, 128, Hs64Worklist::Flat, 89, true, false>;
 using SharedWide = wi::FusedHs64HeadSplitWiTraits<
@@ -5016,62 +5212,6 @@ struct SharedHs64Decode : wi::FusedHs64ExactOnlineTraits<
                                wi::FusedHs64Fp8WideTraits<SharedWide, 7, 0>>>, 4> {
     static constexpr bool kSupportsPlain = true;
     static constexpr bool kDualPool256 = Main256;
-#if ACOMPUTE_VERSION >= 10500
-    // Each group of four lanes owns one head and a 4x4 array of BF16
-    // pairs. Swap one column bit with one lane bit at each step so every
-    // lane can write four consecutive pairs in a single 16-byte store.
-    static __device__ __forceinline__ void transpose4_lane(uint32_t v[4], int lane) {
-        #pragma unroll
-        for (int p = 0; p < 4; p += 2) {
-            uint32_t send = (lane & 1) ? v[p] : v[p + 1];
-            uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 1);
-            if (lane & 1) v[p] = recv; else v[p + 1] = recv;
-        }
-        #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            uint32_t send = (lane & 2) ? v[p] : v[p + 2];
-            uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 2);
-            if (lane & 2) v[p] = recv; else v[p + 2] = recv;
-        }
-    }
-
-    static __device__ __forceinline__ void store_plain_output(
-        const Flash_fwd_params& p, int query, float (&acc)[2][4][8],
-        const float (&normalizers)[4], int pv_warp, int lane, int wg) {
-        auto *row = static_cast<cutlass::bfloat16_t*>(p.o_ptr)
-                  + int64_t(query) * p.o_batch_stride;
-
-        const int pv_base = (pv_warp >> 1) * 64 + (pv_warp & 1) * 4;
-        const int lane_q = lane & 3;
-        const int head_lane = lane >> 2;
-
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int head = wg * 32 + g * 8 + head_lane;
-            auto *dst = reinterpret_cast<__ppu_bfloat162*>(
-                row + int64_t(head) * p.o_row_stride);
-            const float inv = normalizers[g];
-
-            #pragma unroll
-            for (int off = 0; off < 2; ++off) {
-                uint32_t q[4];
-                #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    const float *v = &acc[g / 2][n][2 * (g & 1)];
-                    auto val = FLASH_MLA_FLOAT22BF162_RN(
-                        {v[off * 4 + 0] * inv, v[off * 4 + 1] * inv});
-                    q[n] = *reinterpret_cast<const uint32_t*>(&val);
-                }
-
-                transpose4_lane(q, lane);
-
-                const int pair_off = pv_base + lane_q * 8 + off * 32;
-                *reinterpret_cast<uint4*>(dst + pair_off) =
-                    make_uint4(q[0], q[1], q[2], q[3]);
-            }
-        }
-    }
-#endif
 };
 
 template<bool Main256, bool Strided = false, bool Channel = false>

@@ -110,11 +110,13 @@ struct SparseDecodeV41NativeFP4SteadyTraits : T {
     static constexpr bool kMixedFP4=false;
 };
 struct SparseDecodeV41FixedExtraFP8CacheAdapter;
+struct SparseDecodeV40CacheAdapter;
 template<typename T>
 struct SparseDecodeV41FixedExtraFP8SteadyTraits : T {
     static_assert(T::kDecode && !T::kMixedFP4 && !T::kFP4Cache);
-    static_assert(T::kDecodeFP8ScopeRow32 && !T::kDecodePageBase64);
-    using CacheAdapter=SparseDecodeV41FixedExtraFP8CacheAdapter;
+    static constexpr bool kNativeV4=std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>;
+    static_assert((kNativeV4 || T::kDecodeFP8ScopeRow32) && !T::kDecodePageBase64);
+    using CacheAdapter=std::conditional_t<kNativeV4,SparseDecodeV40CacheAdapter,SparseDecodeV41FixedExtraFP8CacheAdapter>;
     static constexpr bool kDecodeFixedExtraIndex=true;
 };
 
@@ -334,6 +336,12 @@ struct V41Fp8RegisterPacket {
     uint8_t scale_raw0,scale_raw1;
 };
 static_assert(sizeof(V41Fp8RegisterPacket)==36);
+struct SparseDecodeV40PairedTraits;
+// The upper half of the last group is stored as BF16, not E4M3.
+struct V40Fp8RegisterPacket : V41Fp8RegisterPacket {
+    uint32_t x2,y2,z2,w2;
+};
+static_assert(sizeof(V40Fp8RegisterPacket)==52);
 struct V41MixedRegisterPacket {
     union {
         V41Fp8RegisterPacket fp8;
@@ -343,7 +351,10 @@ struct V41MixedRegisterPacket {
 };
 struct SparseWiNoRegisterPacket {};
 template<typename T>
-using V41QuantRegisterPacket=std::conditional_t<T::kQuantCache,std::conditional_t<T::kMixedFP4,V41MixedRegisterPacket,std::conditional_t<T::kFP4Cache,V41Fp4RegisterPacket,V41Fp8RegisterPacket>>,SparseWiNoRegisterPacket>;
+using V41QuantRegisterPacket=std::conditional_t<!T::kQuantCache,SparseWiNoRegisterPacket,
+    std::conditional_t<T::kMixedFP4,V41MixedRegisterPacket,
+    std::conditional_t<T::kFP4Cache,V41Fp4RegisterPacket,
+    std::conditional_t<std::is_base_of_v<SparseDecodeV40PairedTraits,T>,V40Fp8RegisterPacket,V41Fp8RegisterPacket>>>>;
 template<int S,int E,typename T>
 __forceinline__ __device__ V41QuantRegisterPacket<T> quant_cache_register_load(
     const typename T::Params &params,int tidx,int token_idx,bool valid,int block_idx=-1) {
@@ -481,9 +492,9 @@ __forceinline__ __device__ void quant_cache_fp4_register_finish(RawK &raw_sK,int
     asm volatile("" ::: "memory");
 }
 
-template<int S,int E,typename T,bool FRONT_DRAIN=true,typename RawK>
+template<int S,int E,typename T,bool FRONT_DRAIN=true,typename RawK,typename Packet>
 __forceinline__ __device__ void quant_cache_fp8_register_finish(
-    RawK &raw_sK,int tidx,bool valid,const V41Fp8RegisterPacket &packet) {
+    RawK &raw_sK,int tidx,bool valid,const Packet &packet) {
     static_assert(!T::kFP4Cache && T::kBlockM==128 && T::kBlockN==32 && T::kHeadDim==512 && T::kUsePairedCubes);
     const int row=tidx/8,old_lane=tidx&7;
     const int paired_base=(S/2)*4096+(row>>4)*2048+(row&15)*64
@@ -499,6 +510,14 @@ __forceinline__ __device__ void quant_cache_fp8_register_finish(
     { // All256 threads remain active; adjacent4lane groups own pairedtiles.
         #pragma unroll
         for(int group=0;group<(E-S)/2;++group) {
+            if constexpr(S==4 && std::is_same_v<Packet,V40Fp8RegisterPacket>) {
+                if(group==1 && old_lane>=4) {
+                    // Invalid packets are zero-initialized by the loader.
+                    *reinterpret_cast<uint4*>(dst+first_chunk+4096)=uint4{packet.x1,packet.y1,packet.z1,packet.w1};
+                    *reinterpret_cast<uint4*>(dst+second_chunk+4096)=uint4{packet.x2,packet.y2,packet.z2,packet.w2};
+                    continue;
+                }
+            }
             uint32_t scale_bits2=0;
             {
                 uint4 packed{}; // one16B load for16FP8 values
@@ -529,10 +548,18 @@ __forceinline__ __device__ int quant_wi_token_index(
     const typename T::Params &params, int block_idx, int real_end_block_idx, int tidx) {
     const int column=tidx/8;
     const int absolute=block_idx*T::kBlockN+column;
-    const bool extra=T::kDecodeFixedExtraIndex || absolute>=params.main_padded_length;
+    // V4 pads the window to a whole number of block pairs. Select the
+    // pool once per block, including the partially filled final pair.
+    constexpr bool native_v4=std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>;
+    const bool extra=T::kDecodeFixedExtraIndex ||
+        (native_v4 ? block_idx*T::kBlockN : absolute)>=params.main_padded_length;
     const int position=extra?absolute-params.main_padded_length:absolute;
     if constexpr(T::kAllValidNoLengths) {
         if(block_idx<0 || block_idx>=real_end_block_idx) return -1;
+    } else if constexpr(native_v4) {
+        // Task creation clamps both lengths to their physical index widths.
+        const int length=extra?params.extra_length:params.main_length;
+        if(uint32_t(position)>=uint32_t(length)) return -1;
     } else {
         const int storage=extra?params.extra_storage_topk:params.main_storage_topk;
         const int length=extra?params.extra_length:params.main_length;
@@ -555,6 +582,11 @@ __forceinline__ __device__ void dsa_compute_K_addr(
 {
     if constexpr(T::kAllValidNoLengths) {
         precomp_valid=true;
+    } else if constexpr(std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>) {
+        // quant_wi_token_index already emits -1 outside the stored prefix.
+        const bool extra = T::kDecodeFixedExtraIndex ||
+            block_idx * T::kBlockN >= params.main_padded_length;
+        precomp_valid = uint32_t(token_idx) < uint32_t(extra ? params.extra_s_kv : params.s_kv);
     } else {
         const int absolute=block_idx*T::kBlockN+idx_in_warpgroup/8;
         const bool extra=T::kDecodeFixedExtraIndex || absolute>=params.main_padded_length;
@@ -1096,7 +1128,8 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
     const int cute_warp = T::kV41PairedPipeline
         ? warp_idx * 32 : (warp_idx % T::kAtomLayoutM) * 32;
     constexpr bool interleave_loads = [] {
-        if constexpr (T::kV41PairedPipeline) return false;
+        if constexpr (T::kV41PairedPipeline)
+            return std::is_same_v<typename T::CacheAdapter, flashmla::dsa::v41::SparseDecodeV40CacheAdapter>;
         else return T::CvtGemmSwzlLd;
     }();
     ThrMMA thr_mma = tiled_mma.get_slice(cute_idx);
@@ -1135,7 +1168,9 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
     auto gemm_four_tiles = [&](auto first) {
         constexpr int start = decltype(first)::value;
 #if ACOMPUTE_VERSION >= 10500
-        if constexpr (interleave_loads && T::kHeadDim == 576) {
+        // Each V4 paired phase also supplies four ready 64-channel
+        // tiles. Refill the slice slots in the same MMA order.
+        if constexpr (interleave_loads && (T::kHeadDim == 576 || T::kV41PairedPipeline)) {
             auto &sK = start == 0 ? sKV0_tiled : sKV1_tiled;
             auto &src_k = start == 0 ? thr_mma_sKV0_tiled : thr_mma_sKV1_tiled;
             qkt_gemm_four_tiles_sQ<start, T>(tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
@@ -4001,7 +4036,7 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
     int real_end_block_idx, // [Even-align] REAL topk block count: gIndices prefetch guards only
     int idx_in_warpgroup, int wg_idx, int &kv_idx, int &nxt_token_idx0, int &nxt_token_idx1,
     V41PrecomputedKAddress<T> &precomp_ptr0, V41PrecomputedKAddress<T> &precomp_ptr1, bool &precomp_valid0,
-    bool &precomp_valid1, Tensor<EngineVI, LayoutVI> &smem_valid_indices) {
+    bool &precomp_valid1, V40Fp8RegisterPacket &carry, Tensor<EngineVI, LayoutVI> &smem_valid_indices) {
     using InputT = typename T::InputT;
     int start_token_idx = block_idx * T::kBlockN;
     int nxt_block0 = block_idx + 4;
@@ -4019,13 +4054,17 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
     constexpr bool supply_after_scale1 = T::kDecodeFP8WG1SupplyAfterScale1 && T::kDecode && !T::kFP4Cache &&
                                          !T::kMixedFP4 && T::kDecodeFixedExtraIndex &&
                                          T::kAllValidNoLengths && !IS_BLK0_LAST && !IS_BLK1_LAST;
+    constexpr bool native_v4 = std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>;
+    constexpr bool early_fp8 = T::kDecodeFP8WG1EarlyPacket && (T::kAllValidNoLengths || native_v4);
     auto early_rP1b = [&]() {
         V41QuantRegisterPacket<T> first_register_packet{};
-        if constexpr (T::kDecodeFP8WG1EarlyPacket && T::kAllValidNoLengths && !IS_BLK0_LAST &&
-                      !IS_BLK1_LAST) {
-            static_assert(T::kDecode && !T::kMixedFP4 && !T::kFP4Cache && T::kDecodeFP8ScopeRow32);
+        if constexpr (native_v4) {
+            first_register_packet = carry;
+        } else if constexpr (early_fp8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+            static_assert(T::kDecode && !T::kMixedFP4 && !T::kFP4Cache &&
+                (T::kDecodeFP8ScopeRow32 || std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>));
             first_register_packet = quant_cache_register_load_prepared<4, T::NUM_TILES, T>(
-                params, idx_in_warpgroup, nxt_token_idx1, true, block_idx + 3, precomp_ptr0);
+                params, idx_in_warpgroup, nxt_token_idx1, precomp_valid0, block_idx + 3, precomp_ptr0);
         }
         if constexpr (kFP4AsyncEarly && T::kFP4Cache && !IS_BLK0_LAST && !IS_BLK1_LAST) {
             const int staged_token = nxt_token_idx1;
@@ -4064,12 +4103,11 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
             dsa_issue_K_load<4, T::NUM_TILES, T, true, false,
                              (kFP4AsyncEarly &&
                               (T::kFP4Cache || (T::kDecode && T::kMixedFP4 && T::kDecodeExtraFP4AsyncEarly))),
-                             (T::kDecodeFP8WG1EarlyPacket && T::kAllValidNoLengths)>(
-                &barriers_K1[1], precomp_ptr0,
-                (T::kDecodeFP8WG1EarlyPacket && T::kAllValidNoLengths) ? true : precomp_valid0,
+                             early_fp8>(
+                &barriers_K1[1], precomp_ptr0, precomp_valid0,
                 nxt_block1, real_end_block_idx, nxt_token_idx1, nxt_sK1, idx_in_warpgroup, params,
                 nxt_token_idx1,
-                (T::kDecodeFP8WG1EarlyPacket && T::kAllValidNoLengths) ? &first_register_packet : nullptr,
+                early_fp8 ? &first_register_packet : nullptr,
                 block_idx + 3);
         }
         return published_rP1b;
@@ -4112,9 +4150,11 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
         warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup, wg_idx);
     }
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
-    constexpr bool remote_pv_before_finish = T::kDecodeFP4WG1RemotePVBeforeFinish && T::kDecode &&
-                                             T::kFP4Cache && T::kAllValidNoLengths && !IS_BLK0_LAST &&
-                                             !IS_BLK1_LAST;
+    // As in V4.1, consume the current V0 bank while the next K0 packet
+    // is in flight. Keep the tail on its original drain schedule.
+    constexpr bool remote_pv_before_finish = !IS_BLK0_LAST && !IS_BLK1_LAST &&
+        (native_v4 || (T::kDecodeFP4WG1RemotePVBeforeFinish && T::kDecode &&
+                       T::kFP4Cache && T::kAllValidNoLengths));
     if constexpr (remote_pv_before_finish) {
         static_assert(T::kUsePairedCubes && T::kBlockN == 32 && T::kHeadDim == 512);
         warpgroup_cooperative_pv_gemm_remoteP<T>(sP0, sV0R, rO1, idx_in_warpgroup, wg_idx);
@@ -4130,6 +4170,10 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
             dsa_compute_K_addr<T, true>(params, gK_base, nxt_token_idx1, block_idx + 5,
                                         idx_in_warpgroup, smem_valid_indices, 2 + (block_idx / 2) % 2,
                                         precomp_ptr0, precomp_valid0);
+            if constexpr (native_v4) {
+                carry = quant_cache_register_load_prepared<4,T::NUM_TILES,T>(
+                    params,idx_in_warpgroup,nxt_token_idx1,precomp_valid0,block_idx+5,precomp_ptr0);
+            }
         }
         if (block_idx + 4 < end_block_idx) {
             dsa_compute_K_addr<T, false>(params, gK_base, nxt_token_idx0, block_idx + 4,
@@ -4314,7 +4358,8 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
         bool native_phase=false;
         int native_begin=0;
         if constexpr(T::kDecodeNativeFP4Steady || T::kDecodeFixedExtraFP8Steady) {
-            native_phase=params.main_padded_length==128 && params.extra_length>0
+            native_phase=(params.main_padded_length==128 ||
+                std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>) && params.extra_length>0
                 && end_block_idx>params.main_padded_length/T::kBlockN;
             native_begin=max(start_block_idx,params.main_padded_length/T::kBlockN-2);
         }
@@ -4415,6 +4460,15 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
         Tensor rP1 = partition_fragment_C(tiled_mma, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{});  // MMA, MMA_M, MMA_K
         const int wg_idx = __builtin_ppu_to_uniform_b32(idx_in_warpgroup / 32);
 
+        // WG1 starts loading the next odd block before QK. Carry its validated
+        // packet across the main/extra boundary.
+        V40Fp8RegisterPacket carry{};
+        if constexpr (std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>) {
+            if (start_block_idx+3 < end_block_idx) {
+                carry = quant_cache_register_load_prepared<4,T::NUM_TILES,T>(
+                    params,idx_in_warpgroup,nxt_token_idx1,precomp_valid0,start_block_idx+3,precomp_ptr0);
+            }
+        }
         if (start_block_idx+1 < end_block_idx) {
             // Issue rP1 = sQ @ sK1, wait
             warpgroup_cooperative_qkt_gemm<T, 1>(sQ, cur_sK1, cur_sK0, rP1, rQ8, barriers_K1, cur_phase_K1, idx_in_warpgroup, wg_idx);
@@ -4427,17 +4481,18 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
             rP1, rO, rL,                 \
             barriers_K0, barriers_K1, cur_phase_K1, params, \
             block_idx, end_block_idx, real_end_block_idx, idx_in_warpgroup, wg_idx, idx, nxt_token_idx0, nxt_token_idx1, precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1 \
-            , smem_valid_indices);
+            , carry, smem_valid_indices);
         #define V41_QUANT_WG1_TYPED(TRAITS, IS_BLK0_LAST, IS_BLK1_LAST)                     \
             dsa_wg1_subroutine<TRAITS, IS_BLK0_LAST, IS_BLK1_LAST>(                            \
             sQ, sK, cur_sK0, cur_sK1, nxt_sK0, sP0, sP1, sM, sScale0, sScale1, rQ8, \
             rP1, rO, rL,                 \
             barriers_K0, barriers_K1, cur_phase_K1, params, \
             block_idx, end_block_idx, real_end_block_idx, idx_in_warpgroup, wg_idx, idx, nxt_token_idx0, nxt_token_idx1, precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1 \
-            , smem_valid_indices);
+            , carry, smem_valid_indices);
         int block_idx = start_block_idx;
         if constexpr(T::kDecodeNativeFP4Steady || T::kDecodeFixedExtraFP8Steady) {
-            const bool native_phase=params.main_padded_length==128 && params.extra_length>0
+            const bool native_phase=(params.main_padded_length==128 ||
+                std::is_same_v<typename T::CacheAdapter,SparseDecodeV40CacheAdapter>) && params.extra_length>0
                 && end_block_idx>params.main_padded_length/T::kBlockN;
             const int native_begin=max(start_block_idx,params.main_padded_length/T::kBlockN-2);
             if(native_phase) {
@@ -4689,6 +4744,76 @@ __forceinline__ __device__ SparseDecodeV41CacheParams sparse_decode_v41_cache_sc
     scope.quant_block_stride=extra?params.extra_block_stride:params.quant_block_stride;
     return scope;
 }
+// V4 keeps seven UE8M0 scales at the page tail and 64 unquantized
+// RoPE coordinates in each 576-byte row. Reuse the paired V4.1 tile
+// layout, QK/PV pipeline, masking and epilogue for both cache pools.
+struct SparseDecodeV40CacheAdapter {
+    template<int S,int E,typename T>
+    static __forceinline__ __device__ V40Fp8RegisterPacket register_load(
+            const typename T::Params &params,int tidx,int token_idx,bool valid,int block_idx) {
+        static_assert(E-S==4 && (S==0 || S==4));
+        V40Fp8RegisterPacket packet{};
+        if(!valid) return packet;
+        const auto scope=T::kDecodeFixedExtraIndex
+            ? SparseDecodeV41CacheParams{params.extra_kv,params.extra_page_size,params.extra_block_stride}
+            : sparse_decode_v41_cache_scope(params,block_idx);
+        const int page=token_idx>>__builtin_ctz(scope.quant_page_size);
+        const int off=token_idx&(scope.quant_page_size-1);
+        const auto *base=static_cast<const uint8_t*>(scope.kv)+int64_t(page)*scope.quant_block_stride;
+        const auto *row=base+int64_t(off)*576;
+        const auto *scales=base+int64_t(scope.quant_page_size)*576+int64_t(off)*8;
+        const int lane=tidx&7;
+        const auto *data=reinterpret_cast<const uint4*>(row+S*64);
+        const uint4 first=__ldg(data+lane);
+        packet.x0=first.x; packet.y0=first.y; packet.z0=first.z; packet.w0=first.w;
+        packet.scale_raw0=__ldg(scales+S+(lane>>2));
+        if constexpr(S==4) {
+            if(lane>=4) {
+                const auto *rope=reinterpret_cast<const uint4*>(row+448)+(lane-4)*2;
+                const uint4 lo=__ldg(rope), hi=__ldg(rope+1);
+                packet.x1=lo.x; packet.y1=lo.y; packet.z1=lo.z; packet.w1=lo.w;
+                packet.x2=hi.x; packet.y2=hi.y; packet.z2=hi.z; packet.w2=hi.w;
+                return packet;
+            }
+        }
+        const uint4 second=__ldg(data+8+lane);
+        packet.x1=second.x; packet.y1=second.y; packet.z1=second.z; packet.w1=second.w;
+        packet.scale_raw1=__ldg(scales+S+2+(lane>>2));
+        return packet;
+    }
+
+    template<int S,int E,typename T,bool FRONT_DRAIN,typename RawK>
+    static __forceinline__ __device__ void register_finish(
+            const typename T::Params &,RawK &raw_sK,int tidx,int,bool valid,
+            const V40Fp8RegisterPacket &packet) {
+        quant_cache_fp8_register_finish<S,E,T,FRONT_DRAIN>(raw_sK,tidx,valid,packet);
+    }
+
+    template<int S,int E,typename T,bool FRONT_DRAIN,typename RawK>
+    static __forceinline__ __device__ void load(
+            const typename T::Params &params,RawK &raw_sK,int tidx,int token_idx,
+            bool valid,int block_idx,bool) {
+        const auto packet=register_load<S,E,T>(params,tidx,token_idx,valid,block_idx);
+        register_finish<S,E,T,FRONT_DRAIN>(params,raw_sK,tidx,token_idx,valid,packet);
+    }
+};
+struct SparseDecodeV40PairedTraits : SparseDecodeV41PairedTraits<false> {
+    using Scheduler=SparseDecodeV41BoundedPrefixScheduler;
+    using CacheAdapter=SparseDecodeV40CacheAdapter;
+    static constexpr bool kDecodeFP8WG1EarlyPacket=true;
+    static constexpr bool kSingleTaskCTA=true;
+    static constexpr bool kDecodePageBase64=false;
+    static constexpr bool kTaskAllValidGuard=true;
+    static constexpr bool kLengthGuardAllowed=true;
+};
+template<>
+struct SparseDecodeV41AllValidTaskTraits<SparseDecodeV40PairedTraits> : SparseDecodeV40PairedTraits {
+    static constexpr bool kAllValidNoLengths=true;
+    static constexpr bool kDecodeFixedExtraFP8Steady=true;
+    static constexpr bool kDecodeFP8WG1SupplyAfterScale1=true;
+    static constexpr bool kDecodeFP8WG0FinishAfterP0=true;
+};
+
 struct SparseDecodeV41FixedExtraFP4CacheAdapter {
     template<typename T>
     static __forceinline__ __device__ SparseDecodeV41CacheParams scope(const typename T::Params &p) {
@@ -5027,15 +5152,18 @@ __forceinline__ __device__ bool sparse_decode_v41_task_allvalid(
 template<typename T>
 __forceinline__ __device__ typename T::Params make_sparse_decode_v41_task(
     const typename T::KernelParams &p,const int4 &schedule,int first_split,int batch,int query) {
-    const int main_length=p.topk_len_ptr?__ldg(p.topk_len_ptr+batch):p.topk;
-    const int extra_length=p.extra_topk>=0
+    int main_length=p.topk_len_ptr?__ldg(p.topk_len_ptr+batch):p.topk;
+    int extra_length=p.extra_topk>=0
         ?(p.extra_topk_len_ptr?__ldg(p.extra_topk_len_ptr+batch):p.extra_topk):0;
+    if constexpr(std::is_same_v<T,SparseDecodeV40PairedTraits>) {
+        main_length=min(max(main_length,0),p.topk);
+        extra_length=min(max(extra_length,0),max(p.extra_topk,0));
+    }
     const int main_padded=cute::round_up(max(main_length,1),64);
     const int total=main_padded+cute::round_up(extra_length,64);
     const int start=batch==schedule.x?schedule.y/32:0;
     const int end=batch==schedule.z?cute::round_up(schedule.w,64)/32:total/32;
     const bool no_split=start==0 && end==total/32;
-    const int split=p.num_splits_ptr[batch]+(batch==schedule.x?first_split:0);
 
     typename T::Params task{};
     task.s_q=1; task.s_kv=p.num_blocks*p.page_block_size;
@@ -5063,6 +5191,7 @@ __forceinline__ __device__ typename T::Params make_sparse_decode_v41_task(
             +int64_t(query)*p.ngroups*p.o_row_stride;
         task.lse=static_cast<float*>(p.softmax_lse_ptr)+int64_t(batch)*p.seqlen_q+int64_t(query)*p.ngroups;
     } else {
+        const int split=p.num_splits_ptr[batch]+(batch==schedule.x?first_split:0);
         task.out=static_cast<float*>(p.oaccum_ptr)+int64_t(split)*p.seqlen_q*T::kHeadDimV
             +int64_t(query)*p.ngroups*T::kHeadDimV;
         task.lse=static_cast<float*>(p.softmax_lseaccum_ptr)+int64_t(split)*p.seqlen_q+int64_t(query)*p.ngroups;
@@ -5089,7 +5218,7 @@ __forceinline__ __device__ void run_sparse_decode_v41_task(
         if(task_allvalid) {
             sparse_wi_tile_driver<SparseDecodeV41AllValidTaskTraits<T>>(task,head_tile);
         } else {
-            if constexpr(FullLengths) {
+            if constexpr(FullLengths && !std::is_same_v<T,SparseDecodeV40PairedTraits>) {
                 using CheckedT=std::conditional_t<T::kMixedFP4,
                     SparseDecodeV41Sq1CheckedOffset32FP4Traits,
                     SparseDecodeV41Sq1CheckedU32FP8Traits>;
@@ -5170,8 +5299,11 @@ struct SparseDecodeV41BoundedPrefixScheduler {
         const int head_tiles=p.ngroups/T::kBlockM;
         const int query=tile/head_tiles;
         const int head_tile=tile%head_tiles;
-        const int64_t split_origin=int64_t(p.num_splits_ptr[0]);
-        const int64_t total_tasks=int64_t(p.num_splits_ptr[p.b])-split_origin;
+        // On a full V4 grid the saved metadata belongs to the next layer.
+        // Reuse the no-split case without reading that schedule.
+        const bool direct=std::is_same_v<T,SparseDecodeV40PairedTraits> && !p.tile_scheduler_metadata_ptr;
+        const int64_t split_origin=direct?0:int64_t(p.num_splits_ptr[0]);
+        const int64_t total_tasks=direct?p.b:int64_t(p.num_splits_ptr[p.b])-split_origin;
         if(ordinal>=total_tasks) return;
         int partition=-1,batch=-1,first_split=0;
         int4 schedule{};
@@ -5221,7 +5353,8 @@ void launch_sparse_decode_wg_v41_main(typename T::KernelParams &p,hggcStream_t s
     hggcLaunchAttribute attributes[1];
     attributes[0].id=hggcLaunchAttributeProgrammaticStreamSerialization;
     attributes[0].val.programmaticStreamSerializationAllowed=1;
-    const int64_t z_blocks=T::kSingleTaskCTA?int64_t(p.b)+p.num_sm_parts-1:p.num_sm_parts;
+    const int64_t z_blocks=T::kSingleTaskCTA && p.tile_scheduler_metadata_ptr
+        ?int64_t(p.b)+p.num_sm_parts-1:p.num_sm_parts;
     hggcLaunchConfig_t config={dim3(m_blocks,p.h,unsigned(z_blocks)),dim3(T::NUM_THREADS,1,1),bytes,stream,attributes,1};
     hggcLaunchKernelEx(&config,kernel,p);
     CHECK_CUDA_KERNEL_LAUNCH();
