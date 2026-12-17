@@ -150,7 +150,7 @@ Both pools use raw E4M3 rows with shape `[pages, page_size, 1, 512]`, as in
 the existing native FP8 attention API. Each pool's index width is
 rounded up to 64; the combined padded width must be at most 2176. KV page
 bases and strides must be aligned to 16 bytes. FP4 extra KV is rejected.
-Prefill continues to use the existing implementation.
+See [FP8 Mega prefill](docs/native_fp8_prefill.md) for the opt-in prefill API.
 
 On M890P, native H64 verify selects the optimized schedule by default.
 Eligible SWA128 plus top-512 and standalone SWA128 shapes use FP16 PV accumulation.
