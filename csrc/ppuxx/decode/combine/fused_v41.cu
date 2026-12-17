@@ -45,6 +45,8 @@ __forceinline__ __device__ uint8_t pack_output(OutputFormat format, float scaled
 template<bool PerTokenScale>
 struct OutputParams : Params {
     static constexpr bool per_token_scale = PerTokenScale;
+    const float* part_max;
+    float* max_logits;
 };
 
 template<int kMaxSplits, bool PerTokenScale, bool Sm89Bf16Output = false, bool OutputRoPE = true>
@@ -73,6 +75,20 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
     __syncthreads();
     if (warp >= valid_rows && !PerTokenScale) return;
     const int head = m_block * kBlockM + warp;
+
+    // V3.2 prefill adds the true peak to decode's split output contract.
+    // Each warp already owns a head and can reduce all its parts in parallel.
+    if constexpr (!OutputRoPE && PerTokenScale && kMaxSplits == 32) {
+        if (params.max_logits && warp < valid_rows) {
+            float peak = -INFINITY;
+            for (int i = lane; i < num_splits; i += 32)
+                peak = fmaxf(peak, params.part_max[int64_t(start_split + i) * heads + head]);
+            #pragma unroll
+            for (int offset = 16; offset >= 1; offset /= 2)
+                peak = fmaxf(peak, __shfl_xor_sync(uint32_t(-1), peak, offset));
+            if (lane == 0) params.max_logits[int64_t(token) * heads + head] = peak;
+        }
+    }
 
     constexpr int kLsePerLane = (kMaxSplits + 31) / 32;
     float local_lse[kLsePerLane];
@@ -472,9 +488,9 @@ void run_fused_decode_h64_pair_combine(const Params& params) {
 }
 
 template<bool PerTokenScale, bool OutputRoPE = true>
-void launch_fused_combine(const Params& params) {
+void launch_fused_combine(const Params& params, const float* part_max = nullptr, float* max_logits = nullptr) {
     if (params.s_q == 0) return;
-    const OutputParams<PerTokenScale> kernel_params{params};
+    const OutputParams<PerTokenScale> kernel_params{params, part_max, max_logits};
     MLA_NUM_SPLITS_SWITCH(params.num_sm_parts, kMaxSplits, [&] {
         if constexpr (!PerTokenScale) {
             if (params.arch == 80) {
@@ -492,6 +508,11 @@ void launch_fused_combine(const Params& params) {
             <<<dim3(params.s_q, (params.h_q + kBlockM - 1) / kBlockM), kNumThreads, 0, params.stream>>>(kernel_params);
     });
     CHECK_CUDA_KERNEL_LAUNCH();
+}
+
+void run_fused_v32_prefill_combine(const Params& params, const float* part_max, float* max_logits) {
+    TORCH_CHECK(params.num_sm_parts <= 32, "V3.2 prefill requires at most 32 splits");
+    launch_fused_combine<true, false>(params, part_max, max_logits);
 }
 
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params) {

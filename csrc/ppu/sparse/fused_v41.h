@@ -17,6 +17,7 @@ struct Params {
     bool enable_q_norm;
     bool per_token_scale;
     OutputFormat output_format = OutputFormat::FP8;
+    float q_scale = 1.f, kv_scale = 1.f; // Native E4M3 scalar dequantization scales.
     const void* q;
     const void* kv;
     const int32_t* indices;
