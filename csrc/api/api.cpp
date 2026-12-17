@@ -50,6 +50,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
     m.def("fused_norm_rope_attn_rope_cast_fwd_fp8", &fused_norm_rope_attn_rope_cast_fwd_fp8);
+    m.def("fused_norm_rope_attn_rope_cast_fwd_fp8_out", &fused_norm_rope_attn_rope_cast_fwd_fp8_out);
     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);
     m.def("fused_norm_rope_attn_rope_cast_decode_fp8", &fused_norm_rope_attn_rope_cast_decode_fp8);
     m.def("permute_q_b_proj", &permute_q_b_proj);
@@ -77,7 +78,9 @@ TORCH_LIBRARY(_flashmla_C, m) {
     m.def("fused_norm_rope_attn_rope_cast_fwd", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
     m.def("fused_norm_rope_attn_rope_cast_fwd_fp8", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8));
+    m.def("fused_norm_rope_attn_rope_cast_fwd_fp8_out", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8_out));
     m.impl("fused_norm_rope_attn_rope_cast_fwd_fp8", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8));
+    m.impl("fused_norm_rope_attn_rope_cast_fwd_fp8_out", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8_out));
     m.def("fused_norm_rope_attn_rope_cast_decode", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
     m.impl("fused_norm_rope_attn_rope_cast_decode", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
     m.def("fused_norm_rope_attn_rope_cast_decode_fp8", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_fp8));

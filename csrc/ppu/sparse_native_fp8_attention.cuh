@@ -810,6 +810,10 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         BlockN == 128 && Prefix == 0 && GatherLanes == 4 && !Dual &&
         !GuardRequests && LogicalHeads == 64 && !SharedRequests && !GuardGatherReuse;
     constexpr bool Fused = !std::is_void_v<Policy>;
+    constexpr bool NeedPeak = [] {
+        if constexpr (std::is_void_v<Policy>) return false;
+        else return Policy::WriteStats;
+    }();
     constexpr bool ResidentFp8 = WideScan && ResidentQ && DeferredVUnpack && !QBF16 &&
         !TRUSTED_FULL_TOPK;
     static_assert(!DeferredVUnpack || WideScan);
@@ -1027,7 +1031,8 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         };
         // Length masks and shifted int32 views keep their existing scalar path.
         // The padded tail must be filled with -1 rather than read past the row.
-        const bool vector_indices = index_width == n_tiles * BN && !gTopkLength &&
+        const bool vector_indices = index_width == n_tiles * BN &&
+            (!gTopkLength || (Fused && !NeedPeak && topk_length == index_width)) &&
             (reinterpret_cast<uintptr_t>(gIdx) & 15u) == 0;
         if (vector_indices) {
             for (int i = tid * 4; i < active_tiles * BN; i += NTHR * 4)
@@ -1246,6 +1251,12 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
 
         bool all_columns_valid = false;
+        if constexpr (Fused && !NeedPeak) {
+            static_assert(ResidentQ && BN==128 && Traits::QKWarpN==4);
+            // Each warp covers two stripes of 16 keys. Test each column once.
+            const int k = wn * 16 + (lane >> 4) * 64 + lane % 16;
+            all_columns_valid = __all_sync(0xffffffffu,unsigned(sIdx[t*BN+k]) < unsigned(s_kv));
+        }
         if constexpr (WideScan && !ResidentQ && !TRUSTED_FULL_TOPK) {
             static_assert(BN == 128 && QK_THREADS == NTHR && Traits::QKWarpN == 2);
             // An N128 QK warp covers four N16 stripes. The 32 lanes check
@@ -1416,7 +1427,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     const float first = fmaxf(owner_tile_max, sPmax[BM + tid]);
                     const float last = fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]);
                     const float raw = fmaxf(first, last) * qk_scale_log2;
-                    if constexpr (Fused) fused_peak = fmaxf(fused_peak, raw);
+                    if constexpr (NeedPeak) fused_peak = fmaxf(fused_peak, raw);
                     const float prev = sRunMax[row];
                     const float next = fmaxf(prev, ceilf(raw));
                     sRunMax[row] = next;
@@ -1449,7 +1460,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
         float owner_tile_sum = 0.f;
         if constexpr (ResidentQ) {
             owner_tile_sum = flashmla_fp8_std::quantize_probability_four_rows<
-                Traits, BM, ScoreValues, Fused, MidpointVLoad>(acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0,
+                Traits, BM, ScoreValues, NeedPeak, MidpointVLoad>(acc_s, tqk, sPt, sPsum, sRunMax, lane, wn, r0,
                 qk_scale_log2, midpoint_vload);
         } else if (tid < QK_THREADS) {
             float mx0, mx1;
@@ -1606,7 +1617,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             int row = tid;
             if constexpr (ResidentQ) row = Traits::row_from_partial_slot(tid);
             sRunSum[row] = register_running_sum;
-            if constexpr (Fused) {
+            if constexpr (NeedPeak) {
                 if (fp.max_logits)
                     fp.max_logits[(int64_t(q_token) * h_q + head_group * BM) + row] =
                         register_running_sum > 0.f ? fused_peak * float(M_LN2) : -INFINITY;

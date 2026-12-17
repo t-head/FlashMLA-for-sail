@@ -515,7 +515,60 @@ void run_fused_v32_prefill_combine(const Params& params, const float* part_max, 
     launch_fused_combine<true, false>(params, part_max, max_logits);
 }
 
+// Natural log LSE. One 64-thread block/head, vectorized BF16 partials.
+template <int Parts> __global__ void combine_v32_bf16(Params p) {
+    const int row = blockIdx.x, col = threadIdx.x * 8;
+    const int ns = Parts ? Parts : p.num_sm_parts, first = (row / 64) * ns * 64 + row % 64;
+    const auto* src = reinterpret_cast<const cutlass::bfloat16_t*>(p.o_accum);
+    const int lane = threadIdx.x % 32;
+    const float x = lane < ns ? p.lse_accum[first + lane * 64] : -INFINITY;
+    float peak = x;
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, i));
+    const bool active = peak != -INFINITY;
+    float weight = x == -INFINITY ? 0.f : exp2f((x - peak) * float(M_LOG2E));
+    float sum = weight, acc[8] = {};
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+        sum += __shfl_xor_sync(0xffffffffu, sum, i);
+#pragma unroll
+    for (int i = 0; i < ns; ++i) {
+        const int r = first + i * 64;
+        const float w = __shfl_sync(0xffffffffu, weight, i);
+        {
+            const uint4 packed = *reinterpret_cast<const uint4*>(src + int64_t(r) * 512 + col);
+            const auto* v = reinterpret_cast<const cutlass::bfloat16_t*>(&packed);
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                acc[k] += w * float(v[k]);
+        }
+    }
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+    uint4 packed;
+    auto* v = reinterpret_cast<cutlass::bfloat16_t*>(&packed);
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        v[k] = cutlass::bfloat16_t(acc[k] * inv);
+    auto* out = reinterpret_cast<cutlass::bfloat16_t*>(p.out_fp8);
+    *reinterpret_cast<uint4*>(out + int64_t(row) * 512 + col) = packed;
+    if (col == 0) p.lse[row] = active ? peak + logf(sum) : INFINITY;
+}
+
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params) {
+    if (params.per_token_scale && !params.apply_output_rope && params.output_format == OutputFormat::BF16) {
+        TORCH_CHECK(!params.attn_sink && params.h_q == 64 && params.num_sm_parts > 1 &&
+                        params.num_sm_parts <= 32 && params.s_q > 0,
+                    "Invalid V3.2 BF16 split-KV shape");
+        auto kernel = params.num_sm_parts == 12
+                          ? combine_v32_bf16<12>
+                          : (params.num_sm_parts == 8
+                                 ? combine_v32_bf16<8>
+                                 : (params.num_sm_parts == 16 ? combine_v32_bf16<16> : combine_v32_bf16<0>));
+        kernel<<<params.s_q * 64, 64, 0, params.stream>>>(params);
+        CHECK_CUDA_KERNEL_LAUNCH();
+        return;
+    }
     if (!params.per_token_scale) {
         launch_fused_combine<false>(params);
     } else if (params.apply_output_rope) {
@@ -524,5 +577,4 @@ void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params) {
         launch_fused_combine<true, false>(params);
     }
 }
-
 }

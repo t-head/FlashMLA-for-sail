@@ -41,12 +41,16 @@ def prefill(
     use_fp8_compute: Optional[bool] = None,
     q_scale: float = 1.0,
     kv_scale: float = 1.0,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+    compute_aux: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
     D512 for V4/V4.1 supports SM80 and SM89.
     D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
-    FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
+    FP8 channel4096 output, and 16-byte-aligned Q and KV rows. Post-RoPE
+    E4M3 H64 queries without a sink also support direct BF16 output.
+    compute_aux=False omits both max_logits and lse (returned as None)
+    on the SM89 H64 direct wide scan with packed FP8 KV and 2048 indices.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     Native D576 E4M3 compute supports 0 to 2176 indices per row, including partial tiles.
     With BF16 compute, H8 requires positive topk divisible by 64.
@@ -91,7 +95,9 @@ def prefill(
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
 
     Returns:
-        - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
+        - out: [s_q, h_q, d_v] in head order for native D576 H64 BF16 output
+          (post-RoPE E4M3 Q, flat cache, no sink). All other outputs retain
+          [s_q, n_wv_group, 8 * d_v] in WV layout.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling, or None for BF16.
         - max_logits:  [s_q, h_q], float
@@ -102,6 +108,10 @@ def prefill(
     backend_prefill = (_backend.fused_norm_rope_attn_rope_cast_fwd_fp8
                        if native else _backend.fused_norm_rope_attn_rope_cast_fwd)
     scale_args = (q_scale, kv_scale) if native else ()
+    if not compute_aux:
+        if not native or num_per_channels != 0:
+            raise ValueError("output-only prefill requires native FP8 and BF16 output")
+        backend_prefill = _backend.fused_norm_rope_attn_rope_cast_fwd_fp8_out
     results = backend_prefill(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
@@ -110,6 +120,8 @@ def prefill(
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
         *scale_args,
     )
+    if not compute_aux:
+        return results[0], None, None, None
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse
 
@@ -214,7 +226,9 @@ def decode(
             kv_scale. BF16 compute requires both arguments to be 1.0.
 
     Returns:
-        - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
+        - out: [s_q, h_q, d_v] in head order for native D576 H64 BF16 output
+          (post-RoPE E4M3 Q, flat cache, no sink). All other outputs retain
+          [s_q, n_wv_group, 8 * d_v] in WV layout.
           Contains the attention result before WV projection, with output RoPE applied for V4 and V4.1.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, or contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.

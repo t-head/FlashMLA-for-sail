@@ -485,32 +485,49 @@ __device__ __forceinline__ void issue_raw_k(
 }
 
 // Flat fused attention shares the N128 QK and PV loop with flat native FP8 attention.
-struct WideFusedPolicy {
+template <bool DirectBF16, bool Stats = true> struct WideFusedPolicy {
+    static constexpr bool WriteStats = Stats;
     static __device__ __forceinline__ bool interleave_gather(const V32Params& p) {
-        return !p.qbf && p.s_kv >= 131072;
+        return !DirectBF16 && !p.qbf && p.s_kv >= 131072;
     }
     template <class QTile>
-    static __device__ __forceinline__ void prepare_q(
-        const V32Params& p, int token, int group, QTile& sQt, int tid) {
+    static __device__ __forceinline__ void prepare_q(const V32Params& p, int token, int group, QTile& sQt,
+                                                     int tid) {
         prepare_v32_q<false, 64, 64, 18>(p, token, group, sQt, sQt, tid);
     }
 
-    // Natural-log LSE (empty row -> +inf) then the shared channelwise FP8 store.
+    // Natural-log LSE (empty row -> +inf) when requested, then store BF16 or scaled FP8.
     template <class Output, int ScaleCount>
-    static __device__ __forceinline__ void store_out(
-        const V32Params& p, int token, int group, Output& acc, const float (&rs)[ScaleCount],
-        char* scratch, int warp, int lane, const float* run_max, const float* run_sum) {
+    static __device__ __forceinline__ void store_out(const V32Params& p, int token, int group, Output& acc,
+                                                     const float (&rs)[ScaleCount], char* scratch, int warp,
+                                                     int lane, const float* run_max, const float* run_sum) {
         const int tid = warp * 32 + lane;
-        if (tid < 64 && p.lse) {
+        if (Stats && tid < 64 && p.lse) {
             const float m = run_max[tid], s = run_sum[tid];
             p.lse[int64_t(token) * p.h_q + group * 64 + tid] =
                 (s > 0.f) ? (m + log2f(s * (1.f / P_SCALE))) * 0.6931471805599453f : INFINITY;
+        }
+        if constexpr (DirectBF16) {
+            auto* dst = reinterpret_cast<cutlass::bfloat16_t*>(p.out_fp8) +
+                        (int64_t(token) * p.h_q + group * 64 + lane / 4) * 512;
+            CUTE_UNROLL
+            for (int g = 0; g < 8; ++g) {
+                int m = g / 2, j = (g % 2) * 2;
+                CUTE_UNROLL
+                for (int n = 0; n < 4; ++n) {
+                    int col = warp * 32 + (n & 1) * 16 + (n >> 1) * 256 + (lane & 3) * 4;
+                    *reinterpret_cast<uint2*>(dst + g * 8 * 512 + col) = make_uint2(
+                        pack_bf16_pair(make_float2(acc(j, m, n) * rs[g], acc(j + 1, m, n) * rs[g])),
+                        pack_bf16_pair(make_float2(acc(j + 4, m, n) * rs[g], acc(j + 5, m, n) * rs[g])));
+                }
+            }
+            return;
         }
         store_channelwise_fragment<8, true>(p, token, group, acc, rs, scratch, warp, lane);
     }
 };
 
-template<int BM, int LogicalHeads, bool Flat>
+template <int BM, int LogicalHeads, bool Flat>
 __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p) {
     constexpr int BN = 64, Prefix = 8, DQK = V32HeadDim;
     const int h_q = BM == 64 && !Flat ? 64 : p.h_q;
@@ -549,6 +566,7 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
     const int main_length = p.topk_length ? max(0, min(p.topk, p.topk_length[q_token])) : p.topk;
     const int main_tiles = (main_length + BN - 1) / BN;
     const int splits = int(gridDim.y), part = int(blockIdx.y);
+    const bool bf16_partials = p.output_format == OutputFormat::BF16 && p.mode == FwdMode::Decode;
     const int first_tile = main_tiles * part / splits;
     int active_tiles = max(1, main_tiles);
     const int64_t part_row = (int64_t(q_token) * splits + part) * h_q + head_group * LogicalHeads;
@@ -560,8 +578,12 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
         // Divide the live prefix on device so graph replay can change lengths.
         active_tiles = main_tiles * (part + 1) / splits - first_tile;
         if (!active_tiles) {
-            // The combine kernel skips the output load for zero-weight parts.
+            // BF16 combine reads every part. Zero empty rows to avoid 0 * NaN on replay.
             if (tid < LogicalHeads) p.split.lse_accum[part_row + tid] = -INFINITY;
+            if (bf16_partials) {
+                auto* z=reinterpret_cast<uint4*>(p.split.o_accum)+part_row*(DV/8);
+                for(int i=tid;i<LogicalHeads*(DV/8);i+=Threads) z[i]=make_uint4(0,0,0,0);
+            }
             return;
         }
     }
@@ -813,9 +835,21 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
             : (splits > 1 ? -INFINITY : INFINITY);
     }
     if (splits > 1) {
+        if (bf16_partials) {
+            auto out = make_tensor(make_gmem_ptr(reinterpret_cast<cutlass::bfloat16_t*>(p.split.o_accum)+part_row*DV),
+                Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
+            normalize_direct_pv<BM,LogicalHeads,true>(acc_o,out,rs,lane,wp);
+            return;
+        }
         auto partial = make_tensor(make_gmem_ptr(p.split.o_accum + part_row * DV),
             Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
         normalize_direct_pv<BM, LogicalHeads>(acc_o, partial, rs, lane, wp);
+        return;
+    }
+    if (p.output_format == OutputFormat::BF16) {
+        auto out = make_tensor(make_gmem_ptr(reinterpret_cast<cutlass::bfloat16_t*>(p.out_fp8) + part_row * DV),
+            Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
+        normalize_direct_pv<BM, LogicalHeads, true>(acc_o, out, rs, lane, wp);
         return;
     }
     // V3.2 has no inverse output RoPE. Reduce and pack each eight-head
@@ -852,6 +886,8 @@ void run_fused_v32_fp8(
             return;
         }
     }
+    TORCH_CHECK(p.lse || p.output_format != OutputFormat::BF16 || p.mode != FwdMode::Prefill,
+                "output-only prefill must use wide scan");
     const int splits = split.num_splits ? split.num_sm_parts : 1;
     const int head_groups = h8 ? 1 : p.h_q / 64;
     const int shared = h8 ? v32_shared_bytes<16>() : v32_shared_bytes<64>();
@@ -921,10 +957,14 @@ static void launch_fused_v32_wide(const Params& p, bool qbf) {
     static_assert(V32HeadDim == 576);
     const int n_tiles = p.topk / 128;
     using flashmla_fp8_std::resident_wide_scan_kernel;
-    const bool aiu_q = !qbf &&
+    const bool aiu_q = p.output_format != OutputFormat::BF16 && !qbf &&
         flashmla::sparse_native_fp8::aiu_q_eligible(
             p.topk, p.s_kv, p.h_q, p.d_qk, p.q, p.stride_q_s_q);
-    auto kernel = resident_wide_scan_kernel<false, V32Params, WideFusedPolicy>();
+    const bool direct = p.output_format == OutputFormat::BF16;
+    auto kernel = direct ? resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<true>>()
+                         : resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<false>>();
+    if (direct && !p.lse && !p.max_logits)
+        kernel = resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<true,false>>();
     const auto mode = aiu_q ? flashmla_fp8_std::WideQ::Aiu : flashmla_fp8_std::WideQ::E4M3;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, WideShared));
     kernel<<<dim3(p.s_q * (p.h_q / 64)), 256, WideShared, p.stream>>>(
