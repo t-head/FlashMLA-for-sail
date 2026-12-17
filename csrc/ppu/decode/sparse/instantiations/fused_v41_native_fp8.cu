@@ -2543,19 +2543,26 @@ void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
 }
 
 
+bool use_two_row_verify_recovery(int compute_units, const char* setting) {
+    if (compute_units != 36 && compute_units != 39) return false;
+    // Keep two-row recovery as the default on 36-CU devices only.
+    if (!setting) return compute_units == 36;
+    return std::strcmp(setting, "1") == 0;
+}
+
 template<bool WindowOnly = false, int ScanRows = 4, bool WideRecovery = false>
 __global__ __launch_bounds__(Threads, 2)
 void retry_half_pv_rows(Params p, int n_tiles) {
     extern __shared__ char smem[];
-    static_assert(ScanRows == 4 || ScanRows == 8 || ScanRows == 16);
+    static_assert(ScanRows == 2 || ScanRows == 4 || ScanRows == 8 || ScanRows == 16);
     constexpr int VoteWarps = ScanRows / 4;
     auto* vote = reinterpret_cast<uint32_t*>(smem);
     const int first = blockIdx.x, stride = gridDim.x;
-    if (threadIdx.x < ScanRows * 8) {
-        const int token = first + (threadIdx.x / 8) * stride;
+    if (threadIdx.x < (ScanRows == 2 ? 32 : ScanRows * 8)) {
+        const int token = first + ((threadIdx.x / 8) % ScanRows) * stride;
         const auto* scale = p.out_sf + int64_t(token) * p.n_wv_group + (threadIdx.x & 7);
-        unsigned bad = __ballot_sync(0xffffffffu, __ldg(scale) >= 0x7f800000u);
-        if constexpr (ScanRows == 4) {
+        unsigned bad = __ballot_sync(0xffffffffu, threadIdx.x < ScanRows * 8 && __ldg(scale) >= 0x7f800000u);
+        if constexpr (ScanRows <= 4) {
             if (threadIdx.x == 0) *vote = bad;
         } else {
             if ((threadIdx.x & 31) == 0) {
@@ -2577,7 +2584,7 @@ void retry_half_pv_rows(Params p, int n_tiles) {
     if (bits == 0) return;
     __syncthreads();
     do {
-        const int row = (__ffs(static_cast<int>(bits)) - 1) / (ScanRows == 4 ? 8 : 1);
+        const int row = (__ffs(static_cast<int>(bits)) - 1) / (ScanRows <= 4 ? 8 : 1);
         const int token = first + row * stride;
         if constexpr (WindowOnly) {
             verify_swa128_body<false>(p, smem, token);
@@ -2586,7 +2593,7 @@ void retry_half_pv_rows(Params p, int n_tiles) {
                                  false, false, false, false, false, WideRecovery>(
                 p, n_tiles, nullptr, smem, token);
         }
-        bits &= ~(ScanRows == 4 ? 0xffu << (8 * row) : 1u << row);
+        bits &= ~(ScanRows <= 4 ? 0xffu << (8 * row) : 1u << row);
         if (bits) __syncthreads();
     } while (bits);
 }
@@ -3092,7 +3099,14 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         // CTAs to distribute FP32 recovery if many rows overflow.
         auto retry = retry_half_pv_rows<false>;
         int rows_per_block = 4;
-        if (p.s_q >= 1024) {
+        if (p.s_q == 256) {
+            const char* two_row_recovery = std::getenv("FLASHMLA_PPU_VERIFY_RECOVERY_2_ROWS");
+            const auto* device = flashmla::sparse_native_fp8::device_properties();
+            if (device && use_two_row_verify_recovery(device->compute_units, two_row_recovery)) {
+                retry = retry_half_pv_rows<false, 2>;
+                rows_per_block = 2;
+            }
+        } else if (p.s_q >= 1024) {
             // The wider KV swizzle improves the FP32 replay under load.
             retry = retry_half_pv_rows<false, 16, true>;
             rows_per_block = 16;
