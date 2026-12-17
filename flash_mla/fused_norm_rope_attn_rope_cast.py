@@ -113,7 +113,6 @@ def prefill(
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse
 
-
 def decode(
     enable_q_norm: bool,
     rms_norm_eps: float,
@@ -175,20 +174,30 @@ def decode(
     Args (Core Attn):
         q: [s_q, h_q, d_qk], torch.bfloat16. Produced by the Q projection using weights prepared
             with permute_q_b_proj. The head dimension is 576 for V3.2 and 512 for V4/V4.1.
-            V3.2 also accepts post-RoPE E4M3 Q stored as torch.float8_e4m3fn
+            Native V3.2 compute also accepts post-RoPE E4M3 Q stored as torch.float8_e4m3fn
             or torch.uint8 bytes. Use the same [s_q, h_q, 576] head-major layout
             as flash_mla_sparse_quantized_decode_fwd. Each token is contiguous
             and may have aligned trailing padding. Store rotated_q / q_scale.
             Pass token_positions and cos_sin_cache as usual. The kernel skips
             Q permutation, RoPE and requantization for this input.
-        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 accepts 656-byte
-            legacy rows or contiguous 576-byte E4M3 rows with native FP8 compute.
-            V4 uses 584-byte rows. Both require SM89, 8 or 64 query heads, disabled Q norm,
-            and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.
+        k_cache: [num_blocks, page_block_size, 1, bytes_per_token].
+            On SM89, V3.2 accepts 656-byte legacy rows or contiguous 576-byte E4M3 rows
+            with native FP8 compute. V4 uses 584-byte native FP8 rows. Both support
+            8 or 64 query heads, disabled Q norm, and num_per_channels=4096.
+            On SM80, V3.2 accepts torch.int8 or torch.float8_e4m3fn with BF16 compute.
+            Each 656-byte row stores 512 values of the indicated dtype, four FP32 scales
+            (one per 128 values), and 64 BF16 RoPE values. The kernel dequantizes the first
+            512 values to BF16. It supports 8 or 64 query heads, disabled Q norm, and only
+            the main cache. num_per_channels=0 returns BF16 WV output; -4096 returns signed
+            INT8 and 4096 returns E4M3FN. Each channel4096 group shares a FP32 scale:
+            max(1e-4, max(abs(O))) / 127 or / 448. Quantization follows normalization and
+            the optional sink, with nearest-even rounding and finite saturation.
+            Restore values with out.float() * out_sf. LSE retains the attention value before
+            the sink. V3.2 applies Q RoPE over channels 512–575 and returns the attention
+            output directly. V4.1 uses 528-byte rows with data followed by scales.
             The page size is read from this tensor's second dimension, independently of topk.
-            On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
-            A torch.uint8 main cache uses FP8/FP4 when extra_k_cache has dtype torch.float8_e4m3fn,
-            and INT8/INT4 otherwise.
+                For V4.1 on SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
+            A V4.1 torch.uint8 main cache uses FP8/FP4 when extra_k_cache has dtype torch.float8_e4m3fn, and INT8/INT4 otherwise.
         indices_in_kvcache: [s_q, topk], torch.int32. Each index is page_id * page_block_size + slot.
         sm_scale: float, scaling factor for attention scores
         d_v: value dimension, must be 512

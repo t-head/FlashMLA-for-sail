@@ -376,16 +376,21 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
     if failures:
         raise RuntimeError(f"{len(failures)} profiler case(s) failed; see logs and output CSV")
 
-def read_cmds_from_file(casefile):
+def read_cmds_from_file(casefile, *, with_source=False, _parents=()):
     test_cases = list()
     with open(casefile, "r") as f:
         lines = f.readlines()
-        for line in lines:
+        for number, line in enumerate(lines, 1):
             line = line.strip()
             if line == "" or line.startswith("#"):
                 continue
             if line.endswith("list"):
-                _case = read_cmds_from_file(line)
+                if not os.path.exists(line):
+                    line = os.path.join(os.path.dirname(casefile), line)
+                parents = _parents + (os.path.realpath(casefile),)
+                if os.path.realpath(line) in parents:
+                    raise ValueError("Recursive caselist include: " + line)
+                _case = read_cmds_from_file(line, with_source=with_source, _parents=parents)
                 test_cases.extend(_case)
                 continue
             # Some caselists (e.g. dsa.list) have `[MLA] --format=...` glued onto
@@ -397,5 +402,15 @@ def read_cmds_from_file(casefile):
             # Drop progress-bar / log noise that has no test directive.
             if mla_pos < 0 and ("warmup:" in line or "it/s]" in line):
                 continue
-            test_cases.append(line)
+            test_cases.append((casefile, number, line) if with_source else line)
     return test_cases
+
+
+def read_unique_cmds(caselist):
+    """Merge comma-separated files in order. Keep single-file case indices intact."""
+    paths = str_to_list(caselist, str)
+    if not all(paths):
+        raise ValueError("--caselist contains an empty path")
+    if len(paths) == 1:
+        return read_cmds_from_file(paths[0])
+    return list(dict.fromkeys(cmd for path in paths for cmd in read_cmds_from_file(path)))

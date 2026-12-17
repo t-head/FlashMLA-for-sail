@@ -493,13 +493,13 @@ void launch_fused_combine(const Params& params, const float* part_max = nullptr,
     const OutputParams<PerTokenScale> kernel_params{params, part_max, max_logits};
     MLA_NUM_SPLITS_SWITCH(params.num_sm_parts, kMaxSplits, [&] {
         if constexpr (!PerTokenScale) {
-            if (params.arch == 80) {
+            if (params.arch == 80 && OutputRoPE) {
                 fused_norm_rope_attn_rope_cast_combine_block32_sm80_kernel<kMaxSplits>
                     <<<dim3(params.s_q, (params.h_q + 3) / 4), 256, 0, params.stream>>>(params);
                 return;
             }
             if (params.output_format == OutputFormat::BF16) {
-                fused_norm_rope_attn_rope_cast_combine_kernel<kMaxSplits, false, true>
+                fused_norm_rope_attn_rope_cast_combine_kernel<kMaxSplits, false, true, OutputRoPE>
                     <<<dim3(params.s_q, (params.h_q + kBlockM - 1) / kBlockM), kNumThreads, 0, params.stream>>>(kernel_params);
                 return;
             }
@@ -517,7 +517,11 @@ void run_fused_v32_prefill_combine(const Params& params, const float* part_max, 
 
 void run_fused_norm_rope_attn_rope_cast_combine_kernel(const Params& params) {
     if (!params.per_token_scale) {
-        launch_fused_combine<false>(params);
+        // OutputRoPE controls inverse RoPE on the last 64 output channels after
+        // merging splits. V3.2 takes V from the first 512 of 576 QK channels,
+        // so only V4.0/V4.1 need this rotation. Q RoPE is handled separately.
+        if (params.apply_output_rope) launch_fused_combine<false>(params);
+        else launch_fused_combine<false, false>(params);
     } else if (params.apply_output_rope) {
         launch_fused_combine<true>(params);
     } else {
