@@ -6,6 +6,11 @@ import torch
 
 from flash_mla.fused_norm_rope_attn_rope_cast import decode
 
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="PPU1.5 native FP8 requires sm89 compatibility",
+)
+
 
 def pack_cache(x, page):
     rows = x.shape[0]

@@ -1,7 +1,7 @@
 #include "common.h"
 #include <cmath>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAException.h>
 #include "fused_norm_rope_attn_rope_cast_fwd.h"
 #include "ppu/decode/sparse/sparse_decode_wg.h"
 #include "ppu/sparse/fused_v41.h"
@@ -1092,7 +1092,11 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode_fp8_rows(
 int64_t native_fp8_capture_id(const at::Tensor& q) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
-    return static_cast<int64_t>(c10::cuda::currentStreamCaptureIdMayInitCtx().value_or(0));
+    hggcStreamCaptureStatus status{};
+    unsigned long long capture_id = 0;
+    C10_CUDA_CHECK(hggcStreamGetCaptureInfo(
+        at::cuda::getCurrentCUDAStream().stream(), &status, &capture_id));
+    return status == hggcStreamCaptureStatusActive ? static_cast<int64_t>(capture_id) : 0;
 }
 
 std::vector<at::Tensor> permute_q_b_proj(
