@@ -9,6 +9,12 @@ namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 enum class FwdMode : uint8_t { Prefill, Decode };
 enum class OutputFormat : uint8_t { FP8, INT8, BF16 };
 
+constexpr int kV32QKDim = 576;
+constexpr int kV32KVBytesPerToken = 656;
+constexpr int kV40KVBytesPerToken = 584;
+constexpr int kV41KVBytesPerToken = 528;
+constexpr int kV41Extra4BitKVBytesPerToken = 288;
+
 struct Params {
     FwdMode mode;
     int arch;
@@ -45,7 +51,12 @@ struct Params {
     int64_t stride_out_sf_token, stride_out_sf_group, stride_out_sf_word;
     hggcStream_t stream;
     int d_qk = 512;
-    int cache_bytes = 528;
+    int cache_bytes = kV41KVBytesPerToken;
+
+    bool is_v32() const { return cache_bytes == kV32KVBytesPerToken; }
+    bool is_v40() const { return cache_bytes == kV40KVBytesPerToken; }
+    bool is_v41() const { return cache_bytes == kV41KVBytesPerToken; }
+    bool is_sm80_v32() const { return arch == 80 && is_v32(); }
 };
 
 // Keep output-format choices constant inside kernels while the host API selects

@@ -25,8 +25,9 @@ from flash_mla import get_mla_metadata, flash_mla_with_kvcache, flash_mla_sparse
 import json
 import os
 import sys
-from utils import read_cmds_from_file
-from sparse_decode_config import normalize_sparse_decode_config
+from utils import read_unique_cmds
+from sparse_decode_config import (normalize_sparse_decode_config, parse_case_config,
+                                  parse_int_list, resolve_cache_seqlens)
 
 # `tests/quant.py` provides both V3 (d_qk=576) and MODEL1 (d_qk=512) FP8 KV
 # cache layouts. The bench-local `quantize_k_cache` defined further down only
@@ -794,34 +795,8 @@ available_targets = [
 #     for batch in [128] for seqlen in [1024, 2048, 4096, 8192, 8192*2, 8192*4] for head in [128]
 # ]
 
-def convert_value(value):
-    try:
-        return int(value)
-    except ValueError:
-        if value.lower() == 'true':
-            return True
-        elif value.lower() == 'false':
-            return False
-        # Keep other cases as strings
-        return value
-
-def _parse_int_list(s):
-    """Parse a JSON-style list like '[1,2,3]' into a Python list of ints."""
-    if isinstance(s, list):
-        return list(s)
-    if isinstance(s, str) and s.startswith("[") and s.endswith("]"):
-        return json.loads(s)
-    return None
-
 def get_params(input_str):
-    input_str = re.sub(r'^.*?format=', '', input_str)
-    input_str = re.sub(r'^.*?flash_mla,MLA:', '', input_str).rstrip(".")
-    # `[^,]*?` (zero-or-more lazy) lets `seqlen_k:,...` match an empty value.
-    pattern = r'(\w+):(\[.*?\]|[^,]*?)(?=,\w+:|$|,)'
-    matches = re.findall(pattern, input_str)
-    config_dict = {key: value for key, value in matches}
-
-    config_dict = {k: convert_value(v) for k, v in config_dict.items()}
+    config_dict = parse_case_config(input_str)
 
     if "kv_dtype" in config_dict:
         config_dict = normalize_sparse_decode_config(
@@ -837,8 +812,8 @@ def get_params(input_str):
     config_dict["seq_q"] = int(config_dict["seqlen_q"])
 
     # New dsa.list fields: topk_len / extra_topk / extra_topk_len
-    topk_len = _parse_int_list(config_dict.get("topk_len"))
-    extra_topk_len = _parse_int_list(config_dict.get("extra_topk_len"))
+    topk_len = parse_int_list(config_dict.get("topk_len"))
+    extra_topk_len = parse_int_list(config_dict.get("extra_topk_len"))
     config_dict["topk_len"] = topk_len
     config_dict["extra_topk_len"] = extra_topk_len
     if "extra_topk" in config_dict and not isinstance(config_dict["extra_topk"], int):
@@ -847,31 +822,9 @@ def get_params(input_str):
     torch.manual_seed(0)
     random.seed(0)
 
-    seqlen_k = config_dict.get("seqlen_k")
-    if isinstance(seqlen_k, int):
-        # varlen with scalar mean
-        config_dict["cache_seqlens"] = torch.tensor(
-            [max(random.normalvariate(seqlen_k, seqlen_k / 2), config_dict["seq_q"]) + i
-             for i in range(config_dict["batch_size"])],
-            dtype=torch.int32, device=ref_device,
-        )
-    elif isinstance(seqlen_k, str) and seqlen_k.startswith("["):
-        # explicit per-batch list
-        config_dict["cache_seqlens"] = torch.tensor(
-            json.loads(seqlen_k), dtype=torch.int32, device=ref_device,
-        )
-    else:
-        # seqlen_k missing/empty (dsa.list style). Derive a synthetic cache size
-        # that comfortably holds `topk` indices; the per-query topk_length tells
-        # the kernel how many of them actually matter.
-        topk = int(config_dict["topk"])
-        max_topk_len = max(topk_len) if topk_len else 0
-        max_extra_topk_len = max(extra_topk_len) if extra_topk_len else 0
-        baseline = max(topk, max_topk_len, max_extra_topk_len) * 2
-        baseline = max(baseline, 256)  # floor so block_table layout is sane
-        config_dict["cache_seqlens"] = torch.full(
-            (config_dict["batch_size"],), baseline, dtype=torch.int32, device=ref_device,
-        )
+    config_dict["cache_seqlens"] = torch.tensor(
+        resolve_cache_seqlens(config_dict, rng=random), dtype=torch.int32, device=ref_device,
+    )
 
     if config_dict["dtype"] == "fp8":
         config_dict["dtype"] = torch.bfloat16
@@ -886,7 +839,7 @@ def get_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--format", type=str, required=False, default=None,
                         help="use this option to pass fmha_params string.")
-    parser.add_argument("--caselist", type=str, required=False, help="input flashmla test caselist")
+    parser.add_argument("--caselist", type=str, required=False, help="comma-separated caselist paths")
     parser.add_argument("--case_idx", type=int, required=False, help="line index of flashmla case in caselist")
     parser.add_argument('--backend', default="flash_mla", type=str, required=False, help='specify backend, flash_mla, flash_infer, flash_mla_triton')
     parser.add_argument("--ref_device", type=str, choices=['cuda', 'cpu'], help="where to initilize input" )
@@ -903,7 +856,7 @@ if __name__ == "__main__":
     if args.format:
         mla_cases = [args.format]
     elif args.caselist:
-        mla_cases = read_cmds_from_file(args.caselist)
+        mla_cases = read_unique_cmds(args.caselist)
         if len(mla_cases) == 0:
             print("no mla_cases found")
             exit(-1)

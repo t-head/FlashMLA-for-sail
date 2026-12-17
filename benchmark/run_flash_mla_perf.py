@@ -2,13 +2,13 @@ import argparse
 import os
 import subprocess
 import sys
-from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_cmds_from_file
+from utils import run_fa_cycle_on_device, str_to_list, worker, split_list_into_groups, read_unique_cmds
 import multiprocessing as mp
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description='Performance Testing for FA with format or list.')
-    parser.add_argument('--caselist', default=None, type=str, required=False, help='the list of FA cases')
+    parser.add_argument('--caselist', default=None, type=str, required=False, help='comma-separated caselist paths')
     parser.add_argument('--string', default=None, type=str, required=False, help='the string of FA cases')
     parser.add_argument('--format', default=None, type=str, required=False, help='the string of FA cases')
     parser.add_argument('--output', default="output", type=str, required=False, help='the output storing cycles of FA cases')
@@ -27,7 +27,7 @@ if __name__ == '__main__':
     elif args.caselist:
         # Use the shared loader so dsa.list / nested .list / tqdm-progress
         # noise is handled the same way as in run_flash_mla.py.
-        fa_cases = read_cmds_from_file(args.caselist)
+        fa_cases = read_unique_cmds(args.caselist)
     else:
         print("Must give a string a format or a caselist file!")
         exit(-1)
