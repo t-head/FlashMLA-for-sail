@@ -3,6 +3,8 @@
 // both QK and PV, with the next gather overlapping the current tile.
 
 #include "ppu/sparse_native_fp8_attention.cuh"
+#include <cstdlib>
+#include <cstring>
 
 // Flat BF16 KV is converted once per pool. The direct API uses unit
 // conversion, while fused V3.2 divides BF16 inputs by the operand scale.
@@ -977,7 +979,17 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
         // Use a cheap pool-size screen to avoid sampling overhead when cache reuse may favor four lanes.
         const int64_t gather_locality_budget_bytes = int64_t(device->cache_bytes) *
             flashmla::sparse_native_fp8::GatherLocalityCacheFootprints;
-        const bool large_gather_pool = device->cache_bytes > 0 &&
+        // The allocation can be much larger than the live causal prefix.
+        // Opt in only for known-local traffic. Random full-pool gathers can regress.
+        static const bool prefer_local_scan = [] {
+            const char* value = std::getenv("FLASH_MLA_LOCAL_Q8_PREFILL");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        const bool local_scan = prefer_local_scan && device->compute_units == 39 &&
+            params.heads == 64 && params.queries >= 256 && params.width == 2048 &&
+            !params.qbf && !params.lse && !params.maxima && params.splits == 1 &&
+            device->shared_bytes >= 130560;
+        const bool large_gather_pool = !local_scan && device->cache_bytes > 0 &&
             int64_t(params.kvrows) * params.dim > gather_locality_budget_bytes;
         const bool adaptive_gather = enough_scan && large_gather_pool;
         if (!params.maxima && !params.lse && adaptive_gather) {
