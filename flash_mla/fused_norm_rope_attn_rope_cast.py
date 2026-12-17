@@ -29,6 +29,18 @@ def native_fp8_capture_id(q: torch.Tensor) -> int:
     return _backend.native_fp8_capture_id(q)
 
 
+def _use_native_fp8(q, use_fp8_compute, q_scale, kv_scale):
+    if use_fp8_compute is None:
+        use_fp8_compute = (
+            q.dim() == 3
+            and q.size(2) == 576
+            and q.dtype in (torch.float8_e4m3fn, torch.uint8)
+        )
+    if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
+        raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
+    return use_fp8_compute
+
+
 def prefill(
     enable_q_norm: bool,
     rms_norm_eps: float,
@@ -51,6 +63,9 @@ def prefill(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    use_fp8_compute: Optional[bool] = None,
+    q_scale: float = 1.0,
+    kv_scale: float = 1.0,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
@@ -58,9 +73,11 @@ def prefill(
     D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
     FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
-    H8 requires positive topk divisible by 64 and 16-byte-aligned KV rows.
-    D576 H64 and H128 support arbitrary nonnegative topk on WIPC, which
-    requires aligned Q, KV, and RoPE tensors and a finite positive sm_scale.
+    Native D576 E4M3 compute supports 0 to 2176 indices per row, including partial tiles.
+    With BF16 compute, H8 requires positive topk divisible by 64.
+    For D576, H64 and H128 support any nonnegative topk when sm_scale is
+    finite and positive. Both require a contiguous FP32 cos_sin_cache.
+    H64 accepts any element offset. H128 requires 16-byte alignment.
     The D576 H64 fallback requires positive topk divisible by 128.
 
     Args (Norm):
@@ -82,8 +99,13 @@ def prefill(
             all False for ±4096, and ignored for BF16.
 
     Args (Core Attn):
-        q: [s_q, h_q, d_qk], bfloat16, with d_qk=512 or 576
-        kv: [s_kv, h_kv, d_qk], bfloat16, with the same d_qk as Q
+        q: [s_q, h_q, d_qk], permuted BF16 from the Q projection, or for native
+            D576 compute, post-RoPE E4M3/uint8 in natural head order.
+        kv: [s_kv, 1, d_qk], BF16 or, for native D576 compute, E4M3/uint8.
+        use_fp8_compute: enable native E4M3 QK and PV on SM89 for V3.2.
+            Defaults to True for D576 E4M3/uint8 Q and False for BF16 Q.
+        q_scale, kv_scale: scalar dequantization scales. BF16 inputs are divided
+            by their scale before conversion. E4M3 inputs are already quantized.
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to < 0, or >= s_kv
         sm_scale: float, scaling factor for attention scores
         d_v: value dimension, must be 512
@@ -101,12 +123,17 @@ def prefill(
         - lse: [s_q, h_q], float
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
-    results = _backend.fused_norm_rope_attn_rope_cast_fwd(
+    native = _use_native_fp8(q, use_fp8_compute, q_scale, kv_scale)
+    backend_prefill = (_backend.fused_norm_rope_attn_rope_cast_fwd_fp8
+                       if native else _backend.fused_norm_rope_attn_rope_cast_fwd)
+    scale_args = (q_scale, kv_scale) if native else ()
+    results = backend_prefill(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
 
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
+        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
+        *scale_args,
     )
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse
@@ -137,7 +164,7 @@ def decode(
     extra_k_cache: Optional[torch.Tensor] = None,
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
-    use_fp8_compute: bool = False,
+    use_fp8_compute: Optional[bool] = None,
     q_scale: float = 1.0,
     kv_scale: float = 1.0,
     sparse_rows: Optional[NativeFP8SparseRows] = None,
@@ -174,7 +201,7 @@ def decode(
     Args (Core Attn):
         q: [s_q, h_q, d_qk], torch.bfloat16. Produced by the Q projection using weights prepared
             with permute_q_b_proj. The head dimension is 576 for V3.2 and 512 for V4/V4.1.
-            Native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
+            V4.1 native verify also accepts post-RoPE E4M3 [s_q, 32, 64, 16],
             indexed by token, dimension // 16, head, dimension % 16. Its
             producer must apply BF16 rounding before and after Q RoPE and
             quantize with scalar scale 1. This form requires more than 16
@@ -188,9 +215,17 @@ def decode(
             disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
             defaults to "all" and accepts "1" for mixed layers only or "0"
             for FP32 PV. All modes use the supplied scalar Q and KV scales.
-        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 and V4 use native FP8 rows
-            of 656 and 584 bytes respectively. Both require SM89, 8 or 64 query heads, disabled Q norm,
-            and num_per_channels=4096. V4.1 uses 528-byte rows with data followed by scales.
+            V3.2 also accepts post-RoPE E4M3 Q stored as torch.float8_e4m3fn
+            or torch.uint8 bytes. Use the same [s_q, h_q, 576] head-major layout
+            as flash_mla_sparse_quantized_decode_fwd. Each token is contiguous
+            and may have aligned trailing padding. Store rotated_q / q_scale.
+            Pass token_positions and cos_sin_cache as usual. The kernel skips
+            Q permutation, RoPE and requantization for this input.
+        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 accepts 656-byte
+            legacy rows or contiguous 576-byte E4M3 rows with native FP8 compute.
+            V4 uses 584-byte rows. Both require SM89, 8 or 64 query heads, disabled Q norm,
+            and num_per_channels=4096. V4.1 uses 528-byte rows by default or 512-byte rows
+            for native FP8 compute.
             The page size is read from this tensor's second dimension, independently of topk.
             On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
             A torch.uint8 main cache uses FP8/FP4 when extra_k_cache has dtype torch.float8_e4m3fn,
@@ -201,25 +236,30 @@ def decode(
         attn_sink: optional, [h_q], float32. Per-head attention sink bias
         topk_length: optional, [s_q], int32. Actual valid topk count of the request
         extra_k_cache: optional, [extra_num_blocks, extra_page_block_size, 1, bytes_per_token].
-            V4 uses 584-byte native FP8 rows. V4.1 supports 528-byte 8-bit or 288-byte packed 4-bit rows.
+            V4 uses 584-byte native FP8 rows. V4.1 supports 528-byte 8-bit or 288-byte packed 4-bit
+            rows by default, and 512-byte E4M3 rows for native FP8 compute.
             V3.2 uses only the main cache. Raw uint8 storage inherits the main cache's encoding.
             Pass extra_indices_in_kvcache with an extra cache.
             The extra cache has its own page size and page stride.
         extra_indices_in_kvcache: optional, [s_q, extra_topk], int32. Indices into the extra KV cache
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
-        use_fp8_compute: opt in to native E4M3 QK/PV on PPU0015. This path
-            accepts raw E4M3 caches with 512 elements per row in both pools;
-            each pool is padded to 64 entries, up to 2176 combined entries.
-            Q is converted on chip after RoPE. Output retains the Mega WV-group
-            permutation. The default uses per-32 UE8M0 output scales; native
-            compute also accepts num_per_channels=4096 with all three output
-            format flags False, returning row-major FP32 [s_q,n_wv_group,1]
-            scales for direct channelwise WO-A consumption.
-        q_scale, kv_scale: scalar dequantization scales for native FP8 compute,
-            default 1.0. Both KV pools share kv_scale. Q is divided by q_scale
-            before E4M3 conversion; RMSNorm remains a per-head score multiplier.
-            Tensor/block scales are unsupported. BF16 compute uses the packed
-            cache scales and requires these arguments to retain their defaults.
+        use_fp8_compute: enable native E4M3 QK and PV on SM89.
+            Defaults to True for D576 E4M3/uint8 Q and False for BF16 Q.
+            V3.2 supports up to 2176 indices per row and a single paged cache
+            with E4M3 or uint8 storage. Each page must be 16-byte aligned and pages
+            must not overlap. The 576-byte layout requires tightly packed pages.
+            For V4.1, explicitly set True to use 512-byte raw E4M3 rows
+            in both pools. Each index width is padded to a multiple of 64,
+            up to 2176 entries combined. Output supports Block32 or Channel4096.
+        sparse_rows: optional V4.1 H64 verify snapshot for Channel4096 output.
+            Reuse only while the sparse selection and pool shapes are unchanged.
+        q_scale, kv_scale: scalar dequantization scales for native FP8 compute.
+            BF16 Q is divided by q_scale after RoPE before converting to E4M3.
+            The 656-byte path applies KV block scales before dividing by kv_scale
+            and converting to E4M3. The 576-byte path reads values already quantized
+            at kv_scale. Scores restore both scales and PV restores
+            kv_scale. V4.1 shares kv_scale across both pools.
+            BF16 compute requires both arguments to be 1.0.
 
     Returns:
         - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
@@ -228,14 +268,13 @@ def decode(
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.
         - lse: [s_q, h_q], torch.float32.
     """
-    if not use_fp8_compute and (q_scale != 1.0 or kv_scale != 1.0):
-        raise ValueError("q_scale/kv_scale apply only to native FP8 compute")
-    scale_args = (q_scale, kv_scale) if use_fp8_compute else ()
+    native = _use_native_fp8(q, use_fp8_compute, q_scale, kv_scale)
     backend_decode = (_backend.fused_norm_rope_attn_rope_cast_decode_fp8
-                      if use_fp8_compute else _backend.fused_norm_rope_attn_rope_cast_decode)
+                      if native else _backend.fused_norm_rope_attn_rope_cast_decode)
+    scale_args = (q_scale, kv_scale) if native else ()
     if sparse_rows is not None:
-        if not use_fp8_compute or num_per_channels != 4096:
-            raise ValueError("Sparse row snapshots require native FP8 channelwise decode")
+        if not native or (q.dim() == 3 and q.size(2) != 512) or num_per_channels != 4096:
+            raise ValueError("Sparse row snapshots require V4.1 native FP8 channelwise decode")
         backend_decode = _backend.fused_norm_rope_attn_rope_cast_decode_fp8_rows
         scale_args += (sparse_rows.tensor,)
     result = backend_decode(
@@ -244,7 +283,7 @@ def decode(
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
-        *scale_args
+        *scale_args,
     )
     if sparse_rows is not None:
         sparse_rows.tensor = result[3]

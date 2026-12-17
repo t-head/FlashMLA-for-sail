@@ -177,17 +177,8 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& p) {
         }
         return;
     }
-    if (wipc::prefer_wipc_fused<512>(p) && wipc::can_launch_wipc_fused<512>(p)) {
-        if (p.output_format == OutputFormat::FP8) {
-            if (p.per_token_scale)
-                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, true, 128>(p);
-            else
-                wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::FP8, false, 128>(p);
-            return;
-        } else if (p.output_format == OutputFormat::BF16 && !p.per_token_scale) {
-            wipc::launch_fused_prefill_wipc<512, EnableNorm, OutputFormat::BF16, false, 128>(p);
-            return;
-        }
+    if (wipc::can_launch_wipc_fused<512>(p) && wipc::launch_fused_prefill_wipc_d512<EnableNorm, 128>(p)) {
+        return;
     }
     if (p.per_token_scale) run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, true>(p);
     else if (p.output_format == OutputFormat::BF16)

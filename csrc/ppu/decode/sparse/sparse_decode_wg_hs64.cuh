@@ -3790,21 +3790,47 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
         else flash::int8_to_bf16(codes, output, scale);
         hs64_store_v41_sm80_tile<T>(dst, token, dst_dim, output);
     } else {
-        const auto scale2 = [&] {
-            if constexpr (Scale == Hs64Fp8Scale::PackedBF16) {
-                // UE8M0 copies its exponent into BF16. Codes 0 and 255
-                // use the SDK encodings for 2^-127 and NaN.
-                const uint32_t extra = raw == 0 ? 0x40u : (raw == 255 ? 0x7fu : 0u);
-                const uint32_t scale = valid ? (uint32_t(raw) << 7) | extra : 0u;
-                const uint32_t packed_scale = scale | (scale << 16);
-                return *reinterpret_cast<const __ppu_bfloat162*>(&packed_scale);
-            } else {
-                if constexpr (Scale == Hs64Fp8Scale::BF16) {
-                    if (valid && raw != 0xffu)
-                        return __bfloat162bfloat162(static_cast<__ppu_bfloat16>(e8m0));
-                }
-                return FLASH_MLA_FLOAT2BF162_RN(valid ? float(e8m0) : 0.0f);
+        if constexpr (Scale == Hs64Fp8Scale::PackedBF16) {
+            // Direct 7-op SIMD E4M3->BF16 bit unpack with UE8M0 scale pre-shifted by 2^120
+            // (eliminates v.pcnvt FP8->FP16 latency while staying bit-exact for scales <= 2^7).
+            const uint32_t scale = valid ? (uint32_t(raw + 120u) << 7) : 0u;
+            const uint32_t packed_scale = scale | (scale << 16);
+            const auto scale2 = *reinterpret_cast<const __ppu_bfloat162*>(&packed_scale);
+            const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+            uint32_t output_words[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t w = words[i];
+                const uint32_t lo_b = (w << 4) & 0xf0f0f0f0u;
+                const uint32_t hi_b = (w & 0x80808080u) | ((w >> 4) & 0x07070707u);
+                const uint32_t u0 = __byte_perm(lo_b, hi_b, 0x5140u);
+                const uint32_t u1 = __byte_perm(lo_b, hi_b, 0x7362u);
+                const __ppu_bfloat162 r0 = __hmul2(
+                    *reinterpret_cast<const __ppu_bfloat162*>(&u0), scale2);
+                const __ppu_bfloat162 r1 = __hmul2(
+                    *reinterpret_cast<const __ppu_bfloat162*>(&u1), scale2);
+                output_words[i * 2] = *reinterpret_cast<const uint32_t*>(&r0);
+                output_words[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&r1);
             }
+            const uint4 output0 = {output_words[0], output_words[1],
+                                   output_words[2], output_words[3]};
+            const uint4 output1 = {output_words[4], output_words[5],
+                                   output_words[6], output_words[7]};
+            if constexpr (kSharedStore) {
+                cutlass::arch::shared_store<16>(cute::cast_smem_ptr_to_uint(&dst(token, dst_dim)), &output0);
+                cutlass::arch::shared_store<16>(cute::cast_smem_ptr_to_uint(&dst(token, dst_dim + 8)), &output1);
+            } else {
+                *reinterpret_cast<uint4*>(&dst(token, dst_dim)) = output0;
+                *reinterpret_cast<uint4*>(&dst(token, dst_dim + 8)) = output1;
+            }
+            return;
+        }
+        const auto scale2 = [&] {
+            if constexpr (Scale == Hs64Fp8Scale::BF16) {
+                if (valid && raw != 0xffu)
+                    return __bfloat162bfloat162(static_cast<__ppu_bfloat16>(e8m0));
+            }
+            return FLASH_MLA_FLOAT2BF162_RN(valid ? float(e8m0) : 0.0f);
         }();
         const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
         uint32_t output_words[8];
@@ -6657,8 +6683,11 @@ __forceinline__ __device__ void hs64_attention(
                 }
                 else if constexpr (kHs64FusedDirectQueries<T> || kV40CompleteQueries<T>)
                     extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
-                ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
             }
+            // Packed 256 also serves SWA alone. Its second pair of tiles
+            // belongs to the main cache even when no extra pool is present.
+            if (kPackedMain<T> == 256 || params.extra_topk >= 0)
+                ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
         }
         const int total_k = seqlen_kpad + cute::round_up(extra_seqlen_k, kBlockN * 2);
         const int start_block_idx = kFixedPrefillBlocks != 0 ? 0
@@ -7995,8 +8024,15 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                 ? sparse_decode_hs64_v41_kv_offsets_fit_u32<true>(params, T::kExtraFP4)
                 : sparse_decode_hs64_kv_offsets_fit_u32(params));
         if (!narrow) {
+            // Wide FP8 rows reuse the batch kernel with or without extra KV.
+            // With the single-row grid (grid.z == b), its loop runs once.
+            constexpr bool single_fp8 = std::is_same_v<T,
+                Hs64PackedFp8ExtraWorklist<128, Hs64Worklist::Single>>;
+            using Wide = std::conditional_t<single_fp8,
+                Hs64PackedFp8ExtraWorklist<128, Hs64Worklist::Batch>, T>;
+            static_assert(sizeof(typename Wide::SharedMemoryPlan) == sizeof(typename T::SharedMemoryPlan));
             mla_kernel = &flash_sparse_decode_wg_kernel_hs64<
-                Hs64KvOffsetTraits<T, typename T::index_t>, AllowExtra>;
+                Hs64KvOffsetTraits<Wide, typename T::index_t>, AllowExtra || single_fp8>;
             if constexpr (T::kV41FP8 && kPackedMain<T> == 0) {
                 if (sparse_decode_hs64_v41_kv_offsets_fit_u32<false>(params, T::kExtraFP4)) {
                     mla_kernel = &flash_sparse_decode_wg_kernel_hs64<Hs64RowUnitOffsetTraits<T>, AllowExtra>;

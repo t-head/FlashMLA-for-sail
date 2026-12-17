@@ -272,9 +272,41 @@ def gen_v41_testcase() -> List[RawTestParam]:
         )
         for b, sq in [(8, 2), (64, 1)]
     ]
+    # V4.1 SWA uses 128 slots normally. Ragged verification flattens the
+    # queries and pads the window plus draft tokens to 256 slots.
+    swa_cases = [
+        RawTestParam(
+            b, 64, sq, 1, 512, True, topk=window, block_size=window, d_qk=512,
+            fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+            have_topk_length=lengths, enable_attn_sink=lengths,
+            have_zero_seqlen_k=lengths and b > 1, contiguous_inputs=contiguous,
+            check_correctness=True, num_runs=0,
+        )
+        for window in (128, 256)
+        for b, sq, lengths, contiguous in [
+            (1, 1, False, True), (9, 3, True, False), (78, 1, True, True),
+        ]
+    ]
+    csa_fp8_cases = [
+        RawTestParam(
+            b, 64, sq, 1, 512, True, topk=window, block_size=window, d_qk=512,
+            extra_s_k=1024, extra_topk=512, extra_block_size=64,
+            fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+            extra_fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+            have_topk_length=True, have_extra_topk_length=True, enable_attn_sink=True,
+            contiguous_inputs=True, check_correctness=True, num_runs=0,
+        )
+        for b, sq, window in [
+            (19, 1, 128), (20, 1, 128), (13, 3, 128), (10, 4, 128),
+            (58, 1, 256), (59, 1, 256), (12, 5, 128),
+            (77, 1, 128), (78, 1, 128), (27, 3, 128), (20, 4, 128), (17, 5, 128),
+            (78, 1, 256), (119, 1, 256),
+        ]
+    ]
     testcases = (
         correctness_cases + corner_cases + partial_extra_block_cases
         + performance_cases + performance_cases_prefill_as_decode + fixed_small_batches
+        + swa_cases + csa_fp8_cases
     )
     for idx, raw in enumerate(testcases):
         if raw.seed == -1:
