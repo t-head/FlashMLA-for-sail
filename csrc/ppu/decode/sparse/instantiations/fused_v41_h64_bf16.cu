@@ -840,7 +840,8 @@ __device__ __forceinline__ void run_query_impl(
     constexpr bool kDirectCaPipeline = kStrictOnline && T::kHeadSplitDirectCaPipeline;
     constexpr float kActiveHeadroom = float(T::kHeadSplitExactHeadroom);
     constexpr bool kLinearDirectKv = kDirectCaPipeline && AlignedQueryInputs && !kWideCa;
-    constexpr bool kRegisterCaIndex = kSwaTail16 || (kLinearDirectKv && T::kHeadSplitRegisterCaIndex);
+    constexpr bool kChannelTail = TailWaveOnly && T::kPerTokenScale;
+    constexpr bool kRegisterCaIndex = kChannelTail || kSwaTail16 || (kLinearDirectKv && T::kHeadSplitRegisterCaIndex);
     // FP8 CA and SWA can share the SWA copy timing with the fixed FP4 route.
     // Keep the initial SWA copies interleaved even when the second pair uses lookahead.
     constexpr bool kInterleaveSwaCopies = kSwaTail16 || kDirectCaPipeline || T::kHeadSplitInterleaveSwa ||
@@ -3021,7 +3022,8 @@ __device__ __forceinline__ void run_query_impl(
                 } else {
                     process_pair(first_tile, 0, std::true_type{}, std::true_type{}, end_tile, std::false_type{});
                     int bank = 2;
-                    for (int f = first_tile + 2; f + 2 < end_tile; f += 2) {
+                    // Each Channel tail part covers at most two pairs.
+                    for (int f = first_tile + 2; !kChannelTail && f + 2 < end_tile; f += 2) {
                         process_pair(f, bank, std::true_type{}, std::false_type{}, end_tile, std::false_type{});
                         bank = bank == 0 ? 2 : bank - 1;
                     }
@@ -3167,7 +3169,8 @@ __device__ __forceinline__ void run_query_impl(
                 }
                 int* is_last_smem = reinterpret_cast<int*>(wksp_buf);
                 bool did_fast_last = false;
-                if constexpr (TailWaveOnly) {
+                // Only Block32 defers SWA until after the full waves.
+                if constexpr (TailWaveOnly && !kChannelTail) {
                     int* fast_last_smem = is_last_smem + 1;
                     __syncthreads();
                     if (tid == 0) {
@@ -4358,14 +4361,24 @@ fused_hs64_tail_wave_split_wi_kernel(
     const int w = params.b / kCores;
     const int r = params.b % kCores;
     const int F = w * kCores;
-    const int P = min(5, kCores / max(1, r));
-    const int n_tasks = w + (c < r * P ? 1 : 0);
+    // The launcher limits r to 1..13 on 39 cores, so P is 3, 4 or 5.
+    constexpr bool kChannel = T::kPerTokenScale;
+    const int P = kChannel ? (r <= kCores / 5 ? 5 : r <= kCores / 4 ? 4 : 3)
+                           : min(5, kCores / max(1, r));
+    const int n_tasks = (kChannel ? 0 : w) + (c < r * P ? 1 : 0);
 
     #pragma unroll 1
     for (int t = 0; t < n_tasks; ++t) {
         int query;
         flashmla::dsa::hs64::head_split::Hs64SmallSplitConfig cfg{0, 5, 0, 1, 0, 0};
-        if (c < r) {
+        if constexpr (kChannel) {
+            const int row = c / P;
+            const int part = c % P;
+            query = F + row;
+            const int begin = P == 3 && part ? 2 * part - 1 : part;
+            const int end = part + 1 == P ? 5 : (P == 3 && part ? 3 : part + 1);
+            cfg = {begin, end, part, P, row * P, row};
+        } else if (c < r) {
             if (t < w) {
                 query = c * w + t;
             } else {
@@ -4392,10 +4405,25 @@ fused_hs64_tail_wave_split_wi_kernel(
         flashmla::dsa::hs64::head_split::run_query_impl<
             T, T::kHeadSplitPreloadCa, true, kDeeperPipeline, false, true, true, true>(
             params, query, wksp_buf, &cfg, &scratch);
-        if (t + 1 < n_tasks) {
+        if (kChannel || t + 1 < n_tasks) {
             flashmla::dsa::hs64::hs64_scoped_barrier_sync<
                 flashmla::dsa::hs64::Hs64BarrierScope::Shared>(0, T::NUM_THREADS);
         }
+    }
+
+    // Keep split state out of the Channel full waves. The launcher guarantees w >= 1.
+    if constexpr (kChannel) {
+        int query = c * w;
+        const int last = query + w;
+        #pragma unroll 1
+        do {
+            flashmla::dsa::hs64::head_split::run_query_impl<
+                T, T::kHeadSplitPreloadCa, true, kDeeperPipeline, false, true, false, true>(
+                params, query, wksp_buf);
+            if (++query == last) break;
+            flashmla::dsa::hs64::hs64_scoped_barrier_sync<
+                flashmla::dsa::hs64::Hs64BarrierScope::Shared>(0, T::NUM_THREADS);
+        } while (true);
     }
 #endif
 }
