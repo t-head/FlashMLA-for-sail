@@ -72,6 +72,7 @@ def prefill(
     D512 for V4/V4.1 supports SM80 and SM89.
     D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
     FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
+    For H64 with post-RoPE E4M3 Q, E4M3 KV and no sink, num_per_channels=0 selects BF16.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     Native D576 E4M3 compute supports 0 to 2176 indices per row, including partial tiles.
     With BF16 compute, H8 requires positive topk divisible by 64.
@@ -116,7 +117,7 @@ def prefill(
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
 
     Returns:
-        - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
+        - out: [s_q, 64, d_v] for D576 BF16 output, otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling, or None for BF16.
         - max_logits:  [s_q, h_q], float
@@ -224,7 +225,8 @@ def decode(
         k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 accepts 656-byte
             legacy rows or contiguous 576-byte E4M3 rows with native FP8 compute.
             V4 uses 584-byte rows. Both require SM89, 8 or 64 query heads, disabled Q norm,
-            and num_per_channels=4096. V4.1 uses 528-byte rows by default or 512-byte rows
+            and num_per_channels=4096. V3.2 also accepts 0 for H64 with post-RoPE E4M3 Q,
+            576-byte E4M3 rows and no sink. V4.1 uses 528-byte rows by default or 512-byte rows
             for native FP8 compute.
             The page size is read from this tensor's second dimension, independently of topk.
             On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
@@ -262,7 +264,7 @@ def decode(
             BF16 compute requires both arguments to be 1.0.
 
     Returns:
-        - out: [s_q, n_wv_group, 8 * d_v], in WV layout and the selected output dtype.
+        - out: [s_q, 64, d_v] for D576 BF16 output, otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
           Contains the attention result before WV projection, with output RoPE applied for V4 and V4.1.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, or contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.

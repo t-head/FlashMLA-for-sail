@@ -2153,7 +2153,7 @@ def test_partial_head_resident_pipeline_graph(heads, kind):
     assert (storage[:64] == 17).all() and (storage[-64:] == 17).all()
 
 
-# V3.2 fused prefill and decode use packed outputs and natural-log LSE.
+# V3.2 fused prefill and decode use natural-log LSE.
 FP8 = torch.float8_e4m3fn
 
 
@@ -2427,6 +2427,7 @@ class TestV32FusedFP8:
         (8, 96, 128, torch.bfloat16, torch.bfloat16),
         (8, 128, 640, torch.bfloat16, FP8),
         (64, 5, 640, FP8, torch.uint8),
+        (64, 12, 640, FP8, FP8),
         (64, 16, 2048, FP8, FP8),
         (128, 16, 2048, torch.bfloat16, torch.bfloat16),
         (128, 5, 640, torch.uint8, FP8),
@@ -2484,6 +2485,27 @@ class TestV32FusedFP8:
         kv8.view(torch.uint8).bitwise_xor_(128)
         graph.replay()
         verify(replay)
+
+        if heads == 64 and q_dtype != torch.bfloat16 and kv_dtype != torch.bfloat16:
+            # The same E4M3 rows serve as flat prefill KV and a single decode page.
+            flat = kv8.contiguous()
+            direct = fused_args(q, q_scale=q_scale, kv_scale=kv_scale, topk_length=args["topk_length"])
+            direct["num_per_channels"] = 0
+            graph, (pf, dec) = capture(lambda: (
+                prefill(**direct, kv=flat, indices=ids),
+                decode(**direct, k_cache=flat[None], indices_in_kvcache=ids[:, 0])))
+            # Replay the same graph across the head/KV split boundary.
+            lengths[:3] = ids.new_tensor([0, 64, 65])
+            if tokens == 12:
+                lengths[1], lengths[4] = 256, 257
+            graph.replay()
+            ref, lse, peak, _ = fused_reference(q8, flat, ids[:, 0], direct, slice(5))
+            for out, sf, *_, log in (pf, dec):
+                assert out.shape == (tokens, 64, 512) and out.dtype == torch.bfloat16
+                assert out.is_contiguous() and sf is None and not out[3].count_nonzero()
+                check_l2(out[:5].cpu(), ref, 0.04)
+                torch.testing.assert_close(log[:5].cpu(), lse.float(), atol=0.003, rtol=0.0005)
+            torch.testing.assert_close(pf[2][:5].cpu(), peak.float(), atol=0.005, rtol=0.002)
 
     @pytest.mark.parametrize("heads,tokens,width,page_size,padding,cache_dtype,q_scale,kv_scale", [
         (8, 5, 67, 31, 1, FP8, 1.0, 1.0),
@@ -2739,6 +2761,34 @@ class TestV32FusedFP8:
         values = unpack_output(out, heads)
         torch.testing.assert_close(values, torch.full_like(values, 448), atol=0.01, rtol=0)
 
+    @pytest.mark.parametrize("case", ["cancellation", "unequal_counts", "overflow", "scaled_cancellation"])
+    def test_v32_bf16_decode_split_precision(self, case):
+        q = torch.zeros(1, 64, 576, device="cuda")
+        kv = torch.zeros(2048, 576, device="cuda")
+        ids = torch.arange(2048, device="cuda", dtype=torch.int32)[None]
+        lengths = ids.new_full((1,), 2048)
+        scale = 2.**124 if case in ("overflow", "scaled_cancellation") else 1.
+        if case in ("cancellation", "scaled_cancellation"):
+            # Rounding -447.5 to BF16 loses the residual. Applying a large
+            # scale before the two parts cancel would overflow instead.
+            kv[:64], kv[128:191], kv[191] = 448, -448, -416
+            ids[:, 64:128] = ids[:, 192:] = -1
+        elif case == "unequal_counts":
+            # Equal large logits hide the 63:65 count ratio in rounded partial LSE.
+            q[..., 512:] = kv[:, 512:] = 448
+            kv[:63, :512], kv[128:193, :512] = 448, -448
+            ids[:, 63:128] = ids[:, 193:] = -1
+        else:
+            # Sixteen unnormalized partials overflow FP32 even though the mean is finite.
+            kv.fill_(1)
+        q, cache = q.to(FP8), kv.to(FP8).view(-1, 64, 1, 576)
+        args = fused_args(q, k_cache=cache, indices_in_kvcache=ids, topk_length=lengths,
+                          sm_scale=math.log(2) / 16, q_scale=1 / scale, kv_scale=scale)
+        out, _, lse = decode(**dict(args, num_per_channels=0))
+        ref, log, *_ = fused_reference(q, cache, ids, args)
+        torch.testing.assert_close(out.cpu(), ref.bfloat16(), atol=0, rtol=0)
+        torch.testing.assert_close(lse.cpu(), log.float(), atol=0.003, rtol=0.0005)
+
     @pytest.mark.parametrize("heads,tokens,topk", [(8, 5, 128), (64, 1, 2048), (64, 128, 640), (64, 512, 128)])
     @pytest.mark.parametrize("bf16_q", [False, True])
     @pytest.mark.parametrize("row_bytes", [656, 576])
@@ -2820,6 +2870,10 @@ class TestV32FusedFP8:
 
     def test_v32_native_fp8_compact_cache_rejects(self):
         cache = torch.empty(2, 32, 1, 576, device="cuda", dtype=torch.uint8)
+        direct = dict(_v32_native_fp8_args(heads=64), num_per_channels=0)
+        for invalid in (dict(attn_sink=None), dict(k_cache=cache)):
+            with pytest.raises(RuntimeError, match="BF16 output"):
+                decode(**(direct | invalid))
         args = _v32_native_fp8_args(bf16=True, cache=cache)
         with pytest.raises(RuntimeError, match="contiguous"):
             decode(**(args | {"k_cache": cache[:, :-1]}))
@@ -2869,6 +2923,8 @@ class TestV32FusedFP8:
         assert maxima.shape == lse.shape == (0, 8)
 
     def test_v32_fp8_prefill_rejects(self):
+        with pytest.raises(RuntimeError, match="BF16 output"):
+            prefill(**dict(_v32_prefill_args(64, 64), num_per_channels=0))
         with pytest.raises(RuntimeError, match="at most 2176"):
             prefill(**_v32_prefill_args(1, 2177))
         with pytest.raises(RuntimeError, match="Native FP8 scales"):
