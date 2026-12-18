@@ -19,6 +19,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashMLA";
     m.attr("supports_native_fp8_channelwise_output") = true;
     m.attr("supports_native_fp8_rotated_query") = true;
+    m.attr("supports_native_fp8_mega_prefill") = true;
     namespace py = pybind11;
     using flashmla::quantized_attention::Config;
     py::class_<Config>(m, "QuantizedAttentionConfig",
