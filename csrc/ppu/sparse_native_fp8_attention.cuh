@@ -8,6 +8,7 @@
 namespace flashmla::sparse_native_fp8 {
 
 inline constexpr int ValueDim = 512;
+inline constexpr int V32HeadSplitKeys = 256;
 inline constexpr int TileKeys = 64;
 inline constexpr int MaxTopk = 2048;
 inline constexpr int MaxVerifyQueries = 32;
@@ -120,6 +121,10 @@ struct MergeParams {
     int lse_queries{};
     const float *partial_maxima{};
     float *maxima{};
+    // Fused V3.2 stores unnormalized FP32 PV and (max, sum) pairs.
+    bool unnormalized{};
+    const int *lengths{};
+    float kv_scale{1.f};
     MergeParams() = default;
     explicit MergeParams(const AttentionParams &p)
         : part(p.part), plse(p.plse), out(p.out), lse(p.lse), sink(p.sink), tokens(p.queries),

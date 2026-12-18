@@ -27,27 +27,72 @@ bool try_v32_shared_decode(const flashmla::sparse_native_fp8::AttentionParams &p
 void run_native_d512_dual_compact(const flashmla::sparse_native_fp8::AttentionParams &params);
 
 template <bool WriteMax, bool WriteLse>
-__global__ void native_attention_merge_kernel(const cutlass::bfloat16_t *part, const float *plse,
-    cutlass::bfloat16_t *out, float *lse, const float *sink, int tokens, int splits, int heads,
-    int lse_queries, const float *partial_maxima, float *maxima) {
+__global__ void native_attention_merge_kernel(const void *part, const float *plse,
+    cutlass::bfloat16_t *out, float *lse, const float *sink, int splits, int heads,
+    int lse_queries, const float *partial_maxima, float *maxima, bool unnormalized,
+    const int *lengths, float kv_scale) {
     constexpr int Values = 8;
-    const int row = blockIdx.x, column = threadIdx.x * Values;
-    if (row >= static_cast<long>(tokens) * heads)
-        return;
-    const int token = row / heads, head = row % heads;
-    float maximum = -INFINITY;
-    for (int j = 0; j < splits; j++)
-        maximum = fmaxf(maximum, plse[((long)token * splits + j) * heads + head]);
+    const bool raw = WriteLse && !WriteMax && unnormalized;
+    const int row = blockIdx.x;
+    const int token = heads == 64 ? row / 64 : row / heads;
+    const int head = row - token * heads;
+    if (raw && lengths && lengths[token] <= flashmla::sparse_native_fp8::V32HeadSplitKeys) return;
+    // One lane per split (at most 8 native or 16 fused). Read each statistic
+    // once per warp, then broadcast weights in the original partition order.
+    const int lane = threadIdx.x % 32, column = threadIdx.x * Values;
+    const long first = (long)token * splits * heads + head;
+    float2 stat = make_float2(-INFINITY, 0.f);
+    if (lane < splits) {
+        const long index = first + lane * heads;
+        stat = raw ? reinterpret_cast<const float2 *>(plse)[index] : make_float2(plse[index], 1.f);
+    }
+    const float m = stat.y > 0.f ? stat.x : -INFINITY;
+    float maximum = m;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, d));
     const bool active = maximum != -INFINITY;
     const float safe_max = active ? maximum : 0.f;
+    const float w = active ? exp2f(m - safe_max) : 0.f;
+    if (raw) {
+        float sum = fmaf(stat.y, w, 0.f);
+        // FP32 partials use four values per thread. Keep the tree sum for
+        // the denominator and apply KV dequantization after normalization.
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, d);
+        float acc[4] = {};
+        const int col = threadIdx.x * 4;
+        for (int j = 0; j < splits; ++j) {
+            const float weight = __shfl_sync(0xffffffffu, w, j);
+            if (weight == 0.f) continue;
+            const int offset = (int(first) + j * 64) * 512 + col;
+            const auto v = *reinterpret_cast<const float4 *>(static_cast<const float *>(part) + offset);
+            acc[0] += weight * v.x;
+            acc[1] += weight * v.y;
+            acc[2] += weight * v.z;
+            acc[3] += weight * v.w;
+        }
+        const float inv = sum > 0.f ? 1.f / sum : 0.f;
+        uint2 packed;
+        auto *values = reinterpret_cast<cutlass::bfloat16_t *>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            values[i] = cutlass::bfloat16_t(acc[i] * inv * kv_scale);
+        *reinterpret_cast<uint2 *>(out + row * 512 + col) = packed;
+        if (col == 0)
+            lse[row] = sum > 0.f
+                ? (maximum + log2f(sum / flashmla_fp8_std::P_SCALE)) * float(M_LN2) : INFINITY;
+        return;
+    }
     float sum = 0.f;
     float accum[Values] = {};
     for (int j = 0; j < splits; j++) {
-        const long base = ((long)token * splits + j) * heads + head;
-        const float weight = active ? exp2f(plse[base] - safe_max) : 0.f;
+        const long base = first + (long)j * heads;
+        const float weight = __shfl_sync(0xffffffffu, w, j);
         sum += weight;
         if (weight > 0.f) {
-            const uint4 packed = *reinterpret_cast<const uint4 *>(part + base * 512 + column);
+            const uint4 packed = *reinterpret_cast<const uint4 *>(static_cast<const cutlass::bfloat16_t *>(part) + base * 512 + column);
             const auto *values = reinterpret_cast<const cutlass::bfloat16_t *>(&packed);
 #pragma unroll
             for (int i = 0; i < Values; ++i)
@@ -85,10 +130,11 @@ void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergePara
         auto kernel = params.maxima ? native_attention_merge_kernel<true, true>
                       : params.lse  ? native_attention_merge_kernel<false, true>
                                     : native_attention_merge_kernel<false, false>;
-        kernel<<<blocks, 64, 0, params.stream>>>(
-            static_cast<const cutlass::bfloat16_t *>(params.part), params.plse,
-            static_cast<cutlass::bfloat16_t *>(params.out), params.lse, params.sink, params.tokens,
-            params.splits, params.heads, params.lse_queries, params.partial_maxima, params.maxima);
+        kernel<<<blocks, params.unnormalized ? 128 : 64, 0, params.stream>>>(
+            params.part, params.plse,
+            static_cast<cutlass::bfloat16_t *>(params.out), params.lse, params.sink,
+            params.splits, params.heads, params.lse_queries, params.partial_maxima, params.maxima,
+            params.unnormalized, params.lengths, params.kv_scale);
     }
 }
 

@@ -307,12 +307,14 @@ __device__ __forceinline__ void accumulate_pv_64_heads(
     }
 }
 
-template<int Heads, int LogicalHeads = Heads, bool StoreBF16 = false, class Output, class Stage>
+template<int Heads, int LogicalHeads = Heads, bool StoreBF16 = false, bool WidePV = false,
+         class Output, class Stage>
 __device__ __forceinline__ void normalize_direct_pv(
     const Output& output, Stage& stage, const float (&row_scales)[Heads / 8], int lane, int warp) {
     CUTE_UNROLL
     for (int n = 0; n < 4; ++n) {
-        const int dim = warp * 64 + n * 16 + (lane & 3) * 4;
+        const int dim = (WidePV ? warp * 32 + (n & 1) * 16 + (n >> 1) * 256
+                                : warp * 64 + n * 16) + (lane & 3) * 4;
         CUTE_UNROLL
         for (int m = 0; m < Heads / 16; ++m) {
             CUTE_UNROLL
@@ -323,8 +325,8 @@ __device__ __forceinline__ void normalize_direct_pv(
                 const int j = 2 * half;
                 if constexpr (StoreBF16) {
                     *reinterpret_cast<uint2*>(&stage(head, dim)) = make_uint2(
-                        pack_bf16_pair(make_float2(output(j, m, n) * scale, output(j + 4, m, n) * scale)),
-                        pack_bf16_pair(make_float2(output(j + 1, m, n) * scale, output(j + 5, m, n) * scale)));
+                        pack_bf16_pair(make_float2(output(j, m, n) * scale, output(j + (WidePV ? 1 : 4), m, n) * scale)),
+                        pack_bf16_pair(make_float2(output(j + (WidePV ? 4 : 1), m, n) * scale, output(j + 5, m, n) * scale)));
                 } else {
                     *reinterpret_cast<float4*>(&stage(head, dim)) = make_float4(
                         output(j, m, n) * scale, output(j + 4, m, n) * scale,
@@ -337,11 +339,18 @@ __device__ __forceinline__ void normalize_direct_pv(
 
 // Each scale covers eight heads of 512 channels. V3.2 normalizes and
 // quantizes directly in PV registers, with no inverse output rotation.
-template<int Groups, bool WidePV = false, class Output, int ScaleCount>
-__device__ __forceinline__ void store_channelwise_fragment(
+template<int Groups, bool WidePV, bool DirectBF16, class Output, int ScaleCount>
+__device__ __forceinline__ void store_v32_fragment(
     const Params& p, int token, int head_group, Output& acc, const float (&rs)[ScaleCount],
     char* scratch, int warp, int lane) {
     static_assert(Groups <= ScaleCount);
+    if constexpr (DirectBF16) {
+        constexpr int Heads = Groups * 8;
+        auto* dst = reinterpret_cast<cutlass::bfloat16_t*>(p.out_fp8)
+            + (int64_t(token) * p.h_q + head_group * Heads) * DV;
+        auto out = make_tensor(make_gmem_ptr(dst), Shape<Int<Heads>, Int<DV>>{}, GenRowMajor{});
+        return normalize_direct_pv<Heads, Heads, true, WidePV>(acc, out, rs, lane, warp);
+    }
     auto* partial = reinterpret_cast<float*>(scratch);
     auto* inverses = partial + 8 * Groups;
     const int tid = warp * 32 + lane;
@@ -485,6 +494,7 @@ __device__ __forceinline__ void issue_raw_k(
 }
 
 // Flat fused attention shares the N128 QK and PV loop with flat native FP8 attention.
+template<bool DirectBF16>
 struct WideFusedPolicy {
     static __device__ __forceinline__ bool interleave_gather(const V32Params& p) {
         return !p.qbf && p.s_kv >= 131072;
@@ -495,7 +505,7 @@ struct WideFusedPolicy {
         prepare_v32_q<false, 64, 64, 18>(p, token, group, sQt, sQt, tid);
     }
 
-    // Natural-log LSE (empty row -> +inf) then the shared channelwise FP8 store.
+    // Natural-log LSE (empty row -> +inf) is independent of the output format.
     template <class Output, int ScaleCount>
     static __device__ __forceinline__ void store_out(
         const V32Params& p, int token, int group, Output& acc, const float (&rs)[ScaleCount],
@@ -506,11 +516,11 @@ struct WideFusedPolicy {
             p.lse[int64_t(token) * p.h_q + group * 64 + tid] =
                 (s > 0.f) ? (m + log2f(s * (1.f / P_SCALE))) * 0.6931471805599453f : INFINITY;
         }
-        store_channelwise_fragment<8, true>(p, token, group, acc, rs, scratch, warp, lane);
+        store_v32_fragment<8, true, DirectBF16>(p, token, group, acc, rs, scratch, warp, lane);
     }
 };
 
-template<int BM, int LogicalHeads, bool Flat>
+template<int BM, int LogicalHeads, bool Flat, bool DirectBF16 = false, bool SplitBF16 = false>
 __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p) {
     constexpr int BN = 64, Prefix = 8, DQK = V32HeadDim;
     const int h_q = BM == 64 && !Flat ? 64 : p.h_q;
@@ -543,17 +553,19 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32;
     // Keep head groups adjacent to reuse KV, without the grid.y size limit.
     const int head_groups = h_q / LogicalHeads;
-    const int q_token = blockIdx.x / head_groups;
-    const int head_group = blockIdx.x % head_groups;
+    constexpr bool by_head = DirectBF16 && BM < 64;
+    const int q_token = by_head ? blockIdx.x : blockIdx.x / head_groups;
+    const int head_group = by_head ? blockIdx.y : blockIdx.x % head_groups;
 
     const int main_length = p.topk_length ? max(0, min(p.topk, p.topk_length[q_token])) : p.topk;
     const int main_tiles = (main_length + BN - 1) / BN;
-    const int splits = int(gridDim.y), part = int(blockIdx.y);
+    const int splits = DirectBF16 && !SplitBF16 ? 1 : int(gridDim.y);
+    const int part = by_head ? 0 : int(blockIdx.y);
     const int first_tile = main_tiles * part / splits;
     int active_tiles = max(1, main_tiles);
     const int64_t part_row = (int64_t(q_token) * splits + part) * h_q + head_group * LogicalHeads;
     if (splits > 1) {
-        if (part == 0 && head_group == 0 && tid == 0) {
+        if (!SplitBF16 && part == 0 && head_group == 0 && tid == 0) {
             p.split.num_splits[q_token] = q_token * splits;
             if (q_token == p.s_q - 1) p.split.num_splits[p.s_q] = p.s_q * splits;
         }
@@ -561,7 +573,12 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
         active_tiles = main_tiles * (part + 1) / splits - first_tile;
         if (!active_tiles) {
             // The combine kernel skips the output load for zero-weight parts.
-            if (tid < LogicalHeads) p.split.lse_accum[part_row + tid] = -INFINITY;
+            if (tid < LogicalHeads) {
+                if constexpr (DirectBF16)
+                    reinterpret_cast<float2*>(p.split.lse_accum)[part_row + tid] = make_float2(-INFINITY, 0.f);
+                else
+                    p.split.lse_accum[part_row + tid] = -INFINITY;
+            }
             return;
         }
     }
@@ -618,8 +635,8 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
     }
     __syncthreads();
     auto* raw_tail = reinterpret_cast<uint8_t*>(sFlag + 4);
-    const bool raw = BM == 64 && Flat && p.raw_out != nullptr;
-    const bool flat_kv = BM == 64 ? Flat : p.cache_bytes == V32HeadDim;
+    const bool raw = !DirectBF16 && BM == 64 && Flat && p.raw_out != nullptr;
+    const bool flat_kv = (BM == 64 || by_head) ? Flat : p.cache_bytes == V32HeadDim;
     auto issue_K = [&](int t) {
         Tensor stage = make_tensor(make_smem_ptr(pK + (t & 1) * KTILE), LayoutK8{});
         const auto* tile_indices = sIdx + t * BN;
@@ -633,7 +650,7 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
     // Overlap KV0 with Q packing. Only the register-resident prefix
     // uses the future KV1 slot. The tail goes straight to its final tile.
     bool q_ready = false;
-    if constexpr (BM == 64 && LogicalHeads == 64) {
+    if constexpr ((BM == 64 && LogicalHeads == 64) || by_head) {
         if (!p.qbf) {
             const auto* q_src = static_cast<const E4M3*>(p.q)
                 + int64_t(q_token) * p.stride_q_s_q
@@ -760,6 +777,20 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
             __syncthreads();
         }
     }
+    if constexpr (SplitBF16) {
+        // Keep the unscaled FP32 numerator and the two softmax statistics
+        // separate. A large logit can hide the count in a rounded LSE.
+        if (tid < LogicalHeads) {
+            reinterpret_cast<float2*>(p.split.lse_accum)[part_row + tid] =
+                make_float2(sRunMax[tid], sRunSum[tid]);
+        }
+        float ones[BM / 8];
+        CUTE_UNROLL
+        for (int j = 0; j < BM / 8; ++j) ones[j] = 1.f;
+        auto partial = make_tensor(make_gmem_ptr(p.split.o_accum + part_row * DV),
+            Shape<Int<LogicalHeads>, Int<DV>>{}, GenRowMajor{});
+        return normalize_direct_pv<BM, LogicalHeads>(acc_o, partial, ones, lane, wp);
+    }
     // Fold the sink and inverse sum into a per-row factor. The H64 V3.2 loop,
     // including the raw native path, lets each row owner publish sScale once:
     // its last-tile running sum and max are already final when the loop exits.
@@ -820,7 +851,30 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
     }
     // V3.2 has no inverse output RoPE. Reduce and pack each eight-head
     // group directly from the PV registers, including the H64 tile.
-    store_channelwise_fragment<LogicalHeads / 8>(p, q_token, head_group, acc_o, rs, smem, wp, lane);
+    store_v32_fragment<LogicalHeads / 8, false, DirectBF16>(p, q_token, head_group, acc_o, rs, smem, wp, lane);
+}
+
+__global__ __launch_bounds__(Threads, 2)
+void v32_fp8_bf16_output_kernel(CompactV32Params p) {
+    v32_compact_attention<64, 64, true, true>(p);
+}
+
+// Keep the choice on device so one graph can replay with mixed and changing lengths.
+__device__ __forceinline__ bool split_v32_heads(const Params& p, int token) {
+    return p.topk_length && p.topk_length[token] <= flashmla::sparse_native_fp8::V32HeadSplitKeys;
+}
+
+__global__ __launch_bounds__(Threads, 2)
+void v32_fp8_bf16_split_kernel(CompactV32Params p) {
+    // Short rows split heads instead of KV. Fit the head groups in one wave
+    // on 39 CUs, and write disjoint BF16 outputs without partials.
+    if (!split_v32_heads(p, blockIdx.x))
+        return v32_compact_attention<64, 64, true, true, true>(p);
+    if (4 * p.s_q <= 39 && gridDim.y >= 4) {
+        if (blockIdx.y < 4) v32_compact_attention<16, 16, true, true>(p);
+    } else if (blockIdx.y < 2) {
+        v32_compact_attention<32, 32, true, true>(p);
+    }
 }
 
 template<int BM, int LogicalHeads = BM>
@@ -856,6 +910,8 @@ void run_fused_v32_fp8(
     const int head_groups = h8 ? 1 : p.h_q / 64;
     const int shared = h8 ? v32_shared_bytes<16>() : v32_shared_bytes<64>();
     auto kernel = h8 ? v32_fp8_compact_kernel<16, 8> : v32_fp8_compact_kernel<64>;
+    if (p.output_format == OutputFormat::BF16)
+        kernel = splits > 1 ? v32_fp8_bf16_split_kernel : v32_fp8_bf16_output_kernel;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
     CompactV32Params args{{p, split, v32_kv_unit_mode(p), qbf}};
     // An empty cache masks every row. Give predicated copies a valid,
@@ -863,6 +919,22 @@ void run_fused_v32_fp8(
     if (p.mode == FwdMode::Decode && p.s_kv == 0) args.kv = p.q;
     kernel<<<dim3(p.s_q * head_groups, splits), Threads, shared, p.stream>>>(args);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (splits > 1 && p.output_format == OutputFormat::BF16) {
+        flashmla::sparse_native_fp8::MergeParams merge;
+        merge.part = split.o_accum;
+        merge.plse = split.lse_accum;
+        merge.out = p.out_fp8;
+        merge.lse = p.lse;
+        merge.tokens = p.s_q;
+        merge.splits = splits;
+        merge.heads = p.h_q;
+        merge.stream = p.stream;
+        merge.unnormalized = true;
+        merge.lengths = p.topk_length;
+        merge.kv_scale = p.kv_scale;
+        run_native_fp8_attention_merge(merge);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 // Non-fused native D576 decode through the shared compact loop. Returns false
@@ -924,7 +996,9 @@ static void launch_fused_v32_wide(const Params& p, bool qbf) {
     const bool aiu_q = !qbf &&
         flashmla::sparse_native_fp8::aiu_q_eligible(
             p.topk, p.s_kv, p.h_q, p.d_qk, p.q, p.stride_q_s_q);
-    auto kernel = resident_wide_scan_kernel<false, V32Params, WideFusedPolicy>();
+    auto kernel = p.output_format == OutputFormat::BF16
+        ? resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<true>>()
+        : resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<false>>();
     const auto mode = aiu_q ? flashmla_fp8_std::WideQ::Aiu : flashmla_fp8_std::WideQ::E4M3;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, WideShared));
     kernel<<<dim3(p.s_q * (p.h_q / 64)), 256, WideShared, p.stream>>>(

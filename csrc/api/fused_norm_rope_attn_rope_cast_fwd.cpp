@@ -61,6 +61,7 @@ std::pair<at::Tensor, at::Tensor> allocate_fused_output(Params& p, const at::Ten
     const auto dtype = bf16_output ? torch::kBFloat16 : p.output_format == OutputFormat::INT8
         ? torch::kInt8 : torch::kFloat8_e4m3fn;
     auto out = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512}, q.options().dtype(dtype));
+    if (bf16_output && p.d_qk == 576) out = out.view({p.s_q, p.h_q, 512});
     auto out_sf = bf16_output ? torch::empty({0}, q.options().dtype(torch::kFloat32))
                              : allocate_output_scale_factor(p, q);
     p.out_fp8 = static_cast<uint8_t*>(out.data_ptr());
@@ -204,10 +205,12 @@ struct UniformSplitWorkspace {
 UniformSplitWorkspace allocate_uniform_split(const Params& p, const at::Tensor& q, int splits) {
     const int offsets = (p.s_q + 1 + 63) / 64 * 64;
     const int64_t rows = int64_t(p.s_q) * splits * p.h_q;
-    auto storage = torch::empty({offsets + rows * (1 + 512 + (p.max_logits ? 1 : 0))},
+    // BF16 decode keeps (max, sum) instead of a single rounded partial LSE.
+    const int stats = p.output_format == OutputFormat::BF16 ? 2 : 1;
+    auto storage = torch::empty({offsets + rows * (stats + 512 + (p.max_logits ? 1 : 0))},
                                 q.options().dtype(torch::kFloat32));
     auto* data = storage.data_ptr<float>();
-    auto* partial_out = data + offsets + rows;
+    auto* partial_out = data + offsets + rows * stats;
     return {storage, {nullptr, reinterpret_cast<int*>(data), splits, data + offsets, partial_out},
             p.max_logits ? partial_out + rows * 512 : nullptr};
 }
@@ -237,6 +240,7 @@ void run_v32_fp8_split(const Params& p, const at::Tensor& q, int splits) {
     Params partial = p;
     partial.max_logits = workspace.part_max;
     fused::core_attn::run_fused_v32_fp8(partial, split, qbf);
+    if (p.output_format == OutputFormat::BF16) return;  // Merged by the native kernel launcher.
 
     // Only the final reduction applies the sink and the WV-group scale.
     fused::combine::Params c{};
@@ -629,8 +633,13 @@ void check_v32_flat_scale(const Params& p) {
                 "V3.2 native FP8 combined QK scale exceeds the softmax range");
 }
 
-// Both callers supply E4M3 rows with physical row indices. Decode omits
-// max_logits, including the per-partition storage and reduction for Split-KV.
+bool supports_v32_output(const Params& p, bool native_flat, const at::Tensor& q, const at::Tensor& kv) {
+    if (p.output_format == OutputFormat::FP8) return p.per_token_scale;
+    return p.output_format == OutputFormat::BF16 && native_flat && p.h_q == 64 &&
+           !p.attn_sink && q.element_size() == 1 && kv.element_size() == 1;
+}
+
+// Both callers supply E4M3 rows with physical row indices.
 void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
     const bool qbf = q.scalar_type() == torch::kBFloat16;
     const int sms = logical_sm_count();
@@ -642,12 +651,16 @@ void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
     const bool small_h8 = p.h_q == 8 && p.s_q <= 24 &&
         (p.topk >= 1536 || (p.topk >= 512 && p.s_q * (p.topk / 64) <= 2 * sms));
     const bool small_wide = p.h_q >= 64 && p.s_q <= 16 && p.topk >= 512;
-    if (sms == 39 && fixed && (small_h8 || small_wide)) {
+    const bool bf16_decode = p.output_format == OutputFormat::BF16 && p.mode == FwdMode::Decode;
+    if (sms == 39 && (small_h8 || small_wide) &&
+        ((p.output_format == OutputFormat::FP8 && fixed) || bf16_decode)) {
         const int groups = p.h_q == 128 ? 2 : 1;
         const int splits = std::min(v32_decode_splits(p, sms, p.topk / 64),
                                     2 * sms / (p.s_q * groups));
         if (splits > 1) {
-            run_v32_fp8_split(p, q, splits);
+            // Twelve parts per row fit in two waves for six verification rows.
+            const bool verify = bf16_decode && (p.s_q == 3 || p.s_q == 6);
+            run_v32_fp8_split(p, q, verify ? std::min(splits, 12) : splits);
             return;
         }
     }
@@ -701,8 +714,9 @@ std::vector<at::Tensor> fused_prefill_impl(
     p.stride_indices_s_q = indices.stride(0);
     if (p.d_qk == 576) {
         TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || p.h_q == 128) && !p.enable_q_norm
-                    && p.per_token_scale && p.output_format == OutputFormat::FP8,
-                    "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output");
+                    && supports_v32_output(p, native_fp8, q, kv),
+                    "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output"
+                    " or BF16 output for native E4M3 H64 Q and KV without an attention sink");
         TORCH_CHECK(p.stride_q_s_q % (16 / q.element_size()) == 0 && reinterpret_cast<uintptr_t>(p.q) % 16 == 0
                     && p.stride_kv_s_kv % (16 / kv.element_size()) == 0 && reinterpret_cast<uintptr_t>(p.kv) % 16 == 0,
                     "V3.2 fused Prefill requires 16-byte-aligned Q and KV rows");
@@ -883,8 +897,9 @@ std::vector<at::Tensor> fused_decode_impl(
     };
     if (native_fp8) {
         TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64) && !p.enable_q_norm
-                    && p.per_token_scale && p.output_format == OutputFormat::FP8,
-                    "Native V3.2/V4 fused Decode requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output");
+                    && supports_v32_output(p, flat_v32, q, kv),
+                    "Native V3.2/V4 fused Decode requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
+                    " or BF16 output for native V3.2 H64 E4M3 Q and flat 576-byte KV without an attention sink");
         const bool q_bytes = q.element_size() == 1;
         TORCH_CHECK((q_bytes ? p.stride_q_s_q % 16 == 0 : p.stride_q_s_q % 8 == 0)
                     && reinterpret_cast<uintptr_t>(p.q) % 16 == 0,
