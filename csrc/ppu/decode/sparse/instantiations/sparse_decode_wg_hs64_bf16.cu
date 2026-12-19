@@ -85,6 +85,21 @@ void run_flash_sparse_decode_wg_kernel_hs64(
     }
 }
 
+struct Hs64V32DirectDecode : Hs64Traits<576, true, 89> {
+    using kv_offset_t = uint32_t;
+    static constexpr bool kV32NativeSwa = true;
+    static constexpr int kBytesPerToken = 656;
+    static constexpr bool kV32PackedEven = true;
+    static constexpr bool kUseRowUnits = false;
+    static constexpr bool kFusedDirectQueries = true;
+    static constexpr auto kV32OddPolicy = Hs64V32OddPolicy::CacheAll;
+};
+
+void run_flash_sparse_decode_wg_kernel_hs64_v32_direct(
+        Flash_fwd_params &params, hggcStream_t stream) {
+    launch_flash_sparse_decode_wg_hs64<Hs64V32DirectDecode, false>(params, stream);
+}
+
 bool supports_v41_packed_flat_mtp(const Flash_fwd_params &params, int extra_bytes) {
     const int sq = params.q_orig;
     const bool supported_sq = sq == 3 || sq == 4 || sq == 5 || (sq == 2 && extra_bytes == 288);

@@ -24,7 +24,9 @@ void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& params)
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& params, int grid_rows);
 bool try_fused_decode_hs64_head_split_wi(const Params& params, bool extra_fp4);
 void run_fused_decode_hs64_native_swa_k128(const Params& params, int grid_rows);
-void run_fused_decode_hs64_v32_k640(const Params& params, int grid_rows);
+void run_v32_head_split(const Params&, float*);
+void run_v32_head_split_long(const Params&);
+void run_fused_decode_hs64_v32_paged(const Params& params, int grid_rows);
 bool try_fused_decode_hs64_v40(const Params& params, int grid_rows);
 }
 
@@ -468,7 +470,10 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
     meta.num_splits_ptr = num_splits.data_ptr<int>();
     meta.batch_size = p.s_q;
     meta.block_size_n = 64;
-    meta.fixed_overhead_num_blocks = 5;
+    const bool fixed_v32 = Legacy && p.arch == 89 && p.cache_bytes == 656 &&
+        p.topk >= 1024 && p.topk <= 2048 && !p.extra_kv && p.extra_topk == 0 &&
+        !p.topk_length && !p.extra_topk_length;
+    meta.fixed_overhead_num_blocks = fixed_v32 ? 2 : 5;
     meta.num_sm_parts = num_sm_parts;
     meta.topk = p.topk;
     meta.extra_topk = p.extra_topk;
@@ -530,7 +535,9 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
             const bool small_complete = sm_count == 39 && p.s_q == 16 && sparse_page128
                 && !p.attn_sink && fixed_lengths;
             if (p.s_q >= sm_count || small_complete) {
-                launch_fused_decode_complete_queries<8, false, false>(p, std::min(p.s_q, 2 * sm_count));
+                const bool full_grid = v32 && fixed_lengths && p.topk >= 1024 && p.s_q <= 65535;
+                launch_fused_decode_complete_queries<8, false, false>(
+                    p, full_grid ? p.s_q : std::min(p.s_q, 2 * sm_count));
             } else {
                 launch_fused_decode_splitkv<8, false, false, true>(p, q);
             }
@@ -572,11 +579,57 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
             && reinterpret_cast<uintptr_t>(p.out_fp8) % 16 == 0
             && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
                 p.num_blocks, p.page_block_size, 656, 16, p.stride_kv_s_kv)) {
-            fused::core_attn::run_fused_decode_hs64_v32_k640(p, v32_mid && p.s_q == 512 ? 2 * sm_count : sm_count);
+            fused::core_attn::run_fused_decode_hs64_v32_paged(p, v32_mid && p.s_q == 512 ? 2 * sm_count : sm_count);
+            return;
+        }
+        const bool v32_full = v32 && flashmla::dsa::v32_use_complete_queries(p.s_q, p.topk, sm_count, /*fused=*/true);
+        const int split_rows = flashmla::dsa::v32_head_split_rows(p.s_q, 1, sm_count, true);
+        const bool split_layout = v32 && p.arch == 89 &&
+            p.topk >= 256 && p.topk <= 2048 && p.topk % 128 == 0 &&
+            p.per_token_scale && p.output_format == OutputFormat::FP8 &&
+            p.n_wv_group == 8 && p.wv_group_size == 8 && !p.enable_q_norm &&
+            p.stride_kv_s_kv > 0 && uint64_t(p.num_blocks) <= (uint64_t{1} << 32) / p.stride_kv_s_kv;
+        const bool v32_split = split_layout && p.topk == 2048 && split_rows > 0;
+        if ((v32_split || v32_full) && fixed_lengths && !p.attn_sink && p.s_q <= 65535 &&
+            p.topk <= 2048 && p.topk % 128 == 0 && !p.extra_kv && p.extra_topk == 0 &&
+            (p.page_block_size == 64 || p.page_block_size == 128) &&
+            p.stride_kv_s_kv == (p.page_block_size + 1) * 656 &&
+            reinterpret_cast<uintptr_t>(p.out_fp8) % 16 == 0 &&
+            flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+                p.num_blocks, p.page_block_size, 656, 16, p.stride_kv_s_kv)) {
+            if (split_layout && !v32_split && p.page_block_size == 64 &&
+                flashmla::dsa::v32_head_split_long(p.s_q, p.topk, sm_count, p.sm_scale)) {
+                fused::core_attn::run_v32_head_split_long(p);
+            } else if (v32_split) {
+                const int words = flashmla::dsa::v32_head_split_floats(split_rows);
+                auto scratch = torch::empty({words}, q.options().dtype(at::kFloat));
+                const int prefix = p.s_q - split_rows;
+                auto tail = p;
+                if (prefix) {
+                    auto bulk = p;
+                    bulk.s_q = prefix;
+                    if (p.page_block_size == 64 &&
+                        flashmla::dsa::v32_head_split_long(prefix, p.topk, sm_count, p.sm_scale)) {
+                        fused::core_attn::run_v32_head_split_long(bulk);
+                    } else {
+                        fused::core_attn::run_fused_decode_hs64_v32_paged(bulk, prefix);
+                    }
+                    tail.q = static_cast<const cutlass::bfloat16_t*>(p.q) + int64_t(prefix) * p.stride_q_s_q;
+                    tail.indices += int64_t(prefix) * p.stride_indices_s_q;
+                    if (tail.token_positions)
+                        tail.token_positions += prefix;
+                    tail.out_fp8 += int64_t(prefix) * 32768;
+                    tail.out_sf += int64_t(prefix) * p.stride_out_sf_token;
+                    tail.lse += int64_t(prefix) * 64;
+                }
+                tail.s_q = split_rows;
+                fused::core_attn::run_v32_head_split(tail, scratch.data_ptr<float>());
+            } else
+                fused::core_attn::run_fused_decode_hs64_v32_paged(p, p.s_q);
             return;
         }
         bool use_complete_queries = p.s_q >= sm_count && p.s_q <= 65535 && fixed_lengths
-            && ((!p.attn_sink && (swa || fixed_sparse)) || page64_sink);
+            && ((!p.attn_sink && (swa || fixed_sparse || v32_full)) || page64_sink);
         if (sm_count == 39 && sparse_page128 && !p.attn_sink && fixed_lengths
             && (p.s_q == 1 || p.s_q == 16)) {
             if (fixed_sparse) {
