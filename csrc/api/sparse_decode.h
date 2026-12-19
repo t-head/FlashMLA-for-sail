@@ -18,12 +18,15 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params &params, hggcStream_t strea
 void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
 void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, hggcStream_t stream);
 
-static bool use_v32_packed_wg(const Flash_fwd_params &p, bool is_m890) {
+
+
+
+static bool use_v32_packed_wg(const Flash_fwd_params &p) {
     constexpr int64_t max_int = std::numeric_limits<int>::max();
     constexpr int64_t max_offset = std::numeric_limits<int64_t>::max();
-    if (!is_m890 || p.d != 576 || p.d_v != 512 || p.ngroups != 128 ||
+    if (p.d != 576 || p.d_v != 512 || (p.ngroups != 128 && p.ngroups != 64) ||
         p.h != 1 || p.h_h_k_ratio != 1 || p.b <= 0 || p.q_orig <= 0 ||
-        int64_t(p.seqlen_q) != int64_t(p.q_orig) * 128 ||
+        int64_t(p.seqlen_q) != int64_t(p.q_orig) * p.ngroups ||
         p.num_sm_parts <= 0 || p.num_sm_parts > 65535 ||
         p.extra_topk >= 0 || p.extra_k_ptr || p.extra_indices_ptr || p.extra_topk_len_ptr ||
         !flashmla::dsa::sparse_decode_m128_index_tiles_supported(p) || p.topk > max_int - 127 ||
@@ -334,7 +337,18 @@ sparse_attn_decode_interface(
         meta_params.num_splits_ptr = num_splits_t.data_ptr<int>();
         meta_params.batch_size = batch_size;
         meta_params.block_size_n = block_size_n;
-        meta_params.fixed_overhead_num_blocks = fixed_overhead_num_blocks;
+        // Charge the row transition in 64-key tiles. A full H128 WG
+        // carries more accumulator state than the smaller head tiles.
+        const bool v32_fixed = is_fp8 && dprops->major == 8 && dprops->minor == 9 &&
+            sizes[3] == 576 && kv.size(3) == 656 && num_heads_k == 1 &&
+            (ngroups == 8 || ngroups == 16 || ngroups == 32 || ngroups == 64 || ngroups == 128) &&
+            !enable_batch_invariant && !topk_length &&
+            !extra_kv && !extra_indices && !extra_topk_length &&
+            indices.size(-1) >= 1024 && indices.size(-1) <= 2048 &&
+            batch_size > 0 && batch_size <= num_sm_parts;
+        meta_params.fixed_overhead_num_blocks = v32_fixed
+            ? (ngroups == 128 ? 4 : ngroups == 64 ? 2 : 3)
+            : fixed_overhead_num_blocks;
         meta_params.num_sm_parts = num_sm_parts;
         meta_params.topk = indices.size(-1);
         meta_params.extra_topk = extra_indices.has_value() ? (int)extra_indices->size(-1) : 0;
@@ -716,12 +730,56 @@ sparse_attn_decode_interface(
         hs64_num_splits = hs64_num_splits_t;
     }
 
-    // splitkv
+    const bool v32 = is_fp8 && head_size == 576 && cc_major == 8 && cc_minor == 9 &&
+        kv.size(3) == 656 && !extra_kv && !extra_indices && !extra_topk_length;
+    const bool packed_v32 = v32 && kv.device() == q.device() &&
+        indices.device() == q.device() && out.device() == q.device() &&
+        dense_vector(topk_length, batch_size) && dense_vector(attn_sink, ngroups) &&
+        use_v32_packed_wg(params);
+    const bool use_v32_wg = packed_v32 && ngroups == 128;
+    const bool direct_wg = use_v32_wg &&
+        params.k_batch_stride == int64_t(params.page_block_size) * 656 &&
+        uint64_t(params.num_blocks) <= (uint64_t{1} << 32) / params.k_batch_stride;
+    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int64_t queries = int64_t(params.b) * params.q_orig;
+    // For shorter K the complete-query path needs a well populated grid.
+    const bool short_packed = packed_v32 && params.topk >= 512 && params.topk < 1024 &&
+        params.topk % 128 == 0 && !params.attn_sink_ptr && queries >= 3LL * sm_count;
+    const bool h64_tiles = packed_v32 && ngroups == 64 &&
+        !params.attn_sink_ptr && params.topk % 128 == 0 && params.topk <= 2048 &&
+        params.k_batch_stride == int64_t(params.page_block_size) * 656 &&
+        flashmla::dsa::sparse_decode_hs64_addressing_supported(params) &&
+        flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+            params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride);
+    const int split_rows = flashmla::dsa::v32_head_split_rows(params.b, params.q_orig, sm_count, false);
+    const bool v32_split = h64_tiles && params.topk == 2048 &&
+        params.k_batch_stride > 0 && uint64_t(params.num_blocks) <= (uint64_t{1} << 32) / params.k_batch_stride &&
+        split_rows > 0;
+    const bool direct_v32 = v32 && !enable_batch_invariant && !topk_length &&
+        params.b > 0 && params.b <= 65535 && ngroups <= 64 &&
+        (v32_split || short_packed ||
+         flashmla::dsa::v32_use_complete_queries(queries, params.topk, sm_count, ngroups == 64));
+    const bool direct_v32_h64 = direct_v32 && h64_tiles;
+    const bool h128_long_eligible = direct_wg && !enable_batch_invariant && !topk_length &&
+        params.b > 0 && params.b <= 65535 && !params.attn_sink_ptr &&
+        flashmla::dsa::sparse_decode_hs64_addressing_supported(params) &&
+        flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+            params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride);
+    const bool h128_native_long = h128_long_eligible &&
+        flashmla::dsa::v32_h128_native_long(queries, params.topk, sm_count, params.scale_softmax);
+    const int h128_split_tail = (h128_long_eligible && !h128_native_long)
+        ? flashmla::dsa::v32_h128_split_tail_batches(params.b, params.q_orig, params.topk, sm_count, params.scale_softmax)
+        : 0;
+    const bool h128_h64x2_long = h128_long_eligible && !h128_native_long && h128_split_tail == 0 &&
+        flashmla::dsa::v32_h128_h64x2_long(queries, params.topk, sm_count, params.scale_softmax);
+
+    // The cached metadata remains valid for layers that still split K. Only
+    // override the local launch descriptor when each CTA owns a full query.
     at::Tensor softmax_lse_accum, out_accum;
-    //std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
-    //    params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
-    //    head_size, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
-    if (!enable_batch_invariant && !packed_decode && !h8_direct_parts) {
+    if (direct_v32 || h128_native_long || h128_split_tail > 0 || h128_h64x2_long) {
+        params.tile_scheduler_metadata_ptr = nullptr;
+        params.num_sm_parts = params.b;
+    } else if (!enable_batch_invariant && !packed_decode && !h8_direct_parts) {
         softmax_lse_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q}, opts.dtype(at::kFloat));
         out_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
         params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
@@ -752,12 +810,61 @@ sparse_attn_decode_interface(
         flashmla::dsa::hs64::run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(params, stream);
     } else if (is_fp8) {
         if (head_size == 576) {
-            const bool use_v32_wg = kv.size(3) == 656 && !extra_kv && !extra_indices &&
-                !extra_topk_length && kv.device() == q.device() &&
-                indices.device() == q.device() && out.device() == q.device() &&
-                dense_vector(topk_length, batch_size) && dense_vector(attn_sink, ngroups) &&
-                use_v32_packed_wg(params, cc_major == 8 && cc_minor == 9);
-            if (use_v32_wg) {
+            if (h128_native_long || h128_h64x2_long) {
+                flashmla::dsa::hs64::run_v32_head_split_long(params, stream);
+            } else if (h128_split_tail > 0) {
+                const int prefix = params.b - h128_split_tail;
+                auto tail_params = params;
+                if (prefix > 0) {
+                    auto bulk = params;
+                    bulk.b = bulk.num_sm_parts = prefix;
+                    flashmla::dsa::hs64::run_v32_head_split_long(bulk, stream);
+                    tail_params.q_ptr =
+                        static_cast<cutlass::bfloat16_t*>(params.q_ptr) + int64_t(prefix) * params.q_batch_stride;
+                    tail_params.o_ptr =
+                        static_cast<cutlass::bfloat16_t*>(params.o_ptr) + int64_t(prefix) * params.o_batch_stride;
+                    tail_params.indices_ptr += int64_t(prefix) * params.indices_batch_stride;
+                    tail_params.softmax_lse_ptr =
+                        static_cast<float*>(params.softmax_lse_ptr) + int64_t(prefix) * params.seqlen_q;
+                }
+                tail_params.b = h128_split_tail;
+                const int tail_q = h128_split_tail * params.q_orig;
+                const int words = flashmla::dsa::v32_head_split_floats(tail_q, params.topk, 2);
+                auto scratch = torch::empty({words}, opts.dtype(at::kFloat));
+                flashmla::dsa::hs64::run_v32_head_split(tail_params, stream, scratch.data_ptr<float>());
+            } else if (direct_v32_h64) {
+                if (ngroups == 64 && !v32_split && flashmla::dsa::v32_head_split_long(
+                        queries, params.topk, sm_count, params.scale_softmax)) {
+                    flashmla::dsa::hs64::run_v32_head_split_long(params, stream);
+                } else if (v32_split) {
+                    const int words = flashmla::dsa::v32_head_split_floats(split_rows * params.q_orig);
+                    auto scratch = torch::empty({words}, opts.dtype(at::kFloat));
+                    auto tail_params = params;
+                    const int prefix = params.b - split_rows;
+                    if (prefix) {
+                        auto bulk = params;
+                        bulk.b = bulk.num_sm_parts = prefix;
+                        if (flashmla::dsa::v32_head_split_long(
+                                int64_t(prefix) * params.q_orig, params.topk, sm_count, params.scale_softmax)) {
+                            flashmla::dsa::hs64::run_v32_head_split_long(bulk, stream);
+                        } else {
+                            flashmla::dsa::hs64::run_flash_sparse_decode_wg_kernel_hs64_v32_direct(bulk, stream);
+                        }
+                        tail_params.q_ptr =
+                            static_cast<cutlass::bfloat16_t*>(params.q_ptr) + int64_t(prefix) * params.q_batch_stride;
+                        tail_params.o_ptr =
+                            static_cast<cutlass::bfloat16_t*>(params.o_ptr) + int64_t(prefix) * params.o_batch_stride;
+                        tail_params.indices_ptr += int64_t(prefix) * params.indices_batch_stride;
+                        tail_params.softmax_lse_ptr =
+                            static_cast<float*>(params.softmax_lse_ptr) + int64_t(prefix) * params.seqlen_q;
+                    }
+                    tail_params.b = split_rows;
+                    flashmla::dsa::hs64::run_v32_head_split(tail_params, stream, scratch.data_ptr<float>());
+                } else {
+                    flashmla::dsa::hs64::run_flash_sparse_decode_wg_kernel_hs64_v32_direct(
+                        params, stream);
+                }
+            } else if (use_v32_wg) {
                 run_flash_sparse_decode_wg_kernel_v32_fp8(params, stream);
             } else {
                 run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 576, 512, false>(params, stream);

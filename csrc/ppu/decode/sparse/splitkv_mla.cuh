@@ -23,6 +23,7 @@
 #include "utils.h"
 #include "ppuxx/decode/combine/combine.cuh"
 #include "decode/sparse/sparse_decode_wg.h"
+#include "decode/sparse/v32_compact.cuh"
 #include "kerutils/host/host.h"
 
 #include <hggc_ad.h>
@@ -52,7 +53,7 @@ template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, bool CheckKvCap
          bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv, typename Params>
 __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     const Params &params, const int batch_id, const int bidh, const int m_block,
-    const int n_split_idx, const int n_block_min, const int n_block_max, const bool NoSplit,
+    const int n_split_idx, const int n_block_min, int n_block_max, const bool NoSplit,
     const int ori_klen, const int ori_block_max, const int ext_klen) {
 
     using Element = typename Kernel_traits::Element;
@@ -159,9 +160,19 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
     }
 
+    // Skip masked tail tiles in this CTA's slice. Its original split ID and output contract
+    // remain unchanged, including when every index in the slice is masked.
+    constexpr bool kTrimTail = ACOMPUTE_VERSION >= 10500 && kHeadDim == 576 && FloatKV;
+    if constexpr (kTrimTail) {
+        const int begin = n_block_min * kBlockN;
+        const int length = min(min(ori_klen, params.topk) - begin, (n_block_max - n_block_min) * kBlockN);
+        if (length > kBlockN && length <= kV32MaxIndices) {
+            int* scratch = reinterpret_cast<int*>(smem_ + Kernel_traits::kSmemSizeAccum) + 2 * kBlockN;
+            n_block_max = __builtin_ppu_to_uniform_b32(n_block_min + v32_live_tiles<Kernel_traits::kNThreads, kBlockN>(
+                gIndices - col_in_indices + begin, length, scratch, tidx));
+        }
+    }
     auto load_token = [&](const int block_idx) {
-        // #pragma unroll
-        // for (int v = 0; v < KVCacheGmem::kColPerGmemNope; v++)
         if constexpr (kFusedSplitKV) {
             nxt_token_idx = block_idx * kBlockN + col_in_indices < idx_storage
                 ? __ldg(gIndices_ptr + block_idx * kBlockN) : -1;
@@ -182,7 +193,13 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
         valid = (nxt_token_idx >= 0)
             & ((col_in_indices + block_idx * kBlockN) < topk_len);
-        if constexpr (kFusedSplitKV || CheckKvCapacity) {
+        if constexpr (!kFusedSplitKV && !CheckKvCapacity && kHeadDim == 576 && kBlockM == 64) {
+            // Check the page already computed for this KV row. Match the
+            // direct H64 path even when the index is positive and out of range.
+            valid &= uint32_t(block_index) < uint32_t(params.num_blocks);
+            block_index = valid ? block_index : 0;
+            rel_idx_in_block = valid ? rel_idx_in_block : 0;
+        } else if constexpr (kFusedSplitKV || CheckKvCapacity) {
             const int64_t capacity = k_ptr == gExK_base
                 ? int64_t(params.extra_num_blocks) * params.extra_page_block_size
                 : int64_t(params.num_blocks) * params.page_block_size;
@@ -493,7 +510,9 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
             }
         } else {
             kvload_gmem.template cvt_fp8_store<
-                !IsExtraFP4 || RegisterFP4, FloatKV, kNativeWideDequant<Kernel_traits>>(
+                !IsExtraFP4 || RegisterFP4, FloatKV,
+                kNativeWideDequant<Kernel_traits> ||
+                    (ACOMPUTE_VERSION >= 10500 && kHeadDim == 576 && FloatKV)>(
                 sK_cvt, sK_cvt, tKrScale);
         }
         __syncthreads();
@@ -1065,14 +1084,18 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
     //extern __shared__ char shared_memory[];
     //auto &shared_storage = *reinterpret_cast<SharedStorage *>(shared_memory);
 
-    int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
-    int4 tile_scheduler_metadata = __ldg(reinterpret_cast<int4 *>(tile_scheduler_metadata_ptr));
-    int begin_idx = tile_scheduler_metadata.x;
-    int begin_seqlen = tile_scheduler_metadata.y; // sched_begin_block_idx*kBlockN
-    int end_idx = tile_scheduler_metadata.z;
-    int end_seqlen = tile_scheduler_metadata.w;
+    int4 tile_scheduler_metadata{partition_idx, 0, partition_idx, params.topk};
+    int begin_n_split_idx = 0;
+    if (!(IsFP8 && kHeadDim == 576 && FloatKV) || params.tile_scheduler_metadata_ptr) {
+        const int *metadata = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
+        tile_scheduler_metadata = __ldg(reinterpret_cast<const int4 *>(metadata));
+        begin_n_split_idx = __ldg(metadata + 4);
+    }
+    const int begin_idx = tile_scheduler_metadata.x;
+    const int begin_seqlen = tile_scheduler_metadata.y;
+    const int end_idx = tile_scheduler_metadata.z;
+    const int end_seqlen = tile_scheduler_metadata.w;
     if (begin_idx >= params.b) return;
-    int begin_n_split_idx = __ldg(tile_scheduler_metadata_ptr + 4);
 
     #pragma unroll 1
     for (int batch_id = begin_idx; batch_id <= end_idx; ++batch_id) {
@@ -1142,7 +1165,9 @@ void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream) 
     // TODO.
     constexpr size_t smem_size = Kernel_traits::kSmemSizeAccum
         + Kernel_traits::kBlockN * 2 * sizeof(int)
+        + (IsFP8 && Kernel_traits::kHeadDim == 576 ? flash::kV32IndexScratch : 0)
         + (IsExtraFP4 && Kernel_traits::kBlockM > 32 ? flash::kFp4LutEntries * sizeof(uint32_t) : 0);
+    static_assert(smem_size <= 256 * 1024);
     const int num_m_block = (params.seqlen_q / params.ngroups) * cute::ceil_div(params.ngroups, Kernel_traits::kBlockM);
 
         auto kernel = &flash::flash_sparse_decode_fwd_kernel<Kernel_traits, IsFP8, IsV41FP8, IsExtraFP4, MetadataBlockN>;
@@ -1261,28 +1286,28 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params& params, hggcStream_t strea
             && (params.ngroups < 128)
             && (params.seqlen_q == params.ngroups || params.ngroups % 64 == 0)
             && (params.page_block_size > 0);
-        SEQLENG_SWITCH_ALIGN(params.seqlen_q, [&] {
+        // A CTA reads one index row. MTP queries are separate grid tiles.
+        const int tile_rows = Headdim == 576 && params.v41_float_kv && is_sm89_or_newer()
+            ? params.ngroups : params.seqlen_q;
+        SEQLENG_SWITCH_ALIGN(tile_rows, [&] {
             IS_PAGE_POWER2(params.page_block_size, params.extra_page_block_size, [&] {
                 constexpr int AtomLayoutQ = kBlockM / 16;
                 constexpr int kNwarps0 = AtomLayoutQ * (kBlockN / 16);
                 constexpr int kNwarps = 16;
-                constexpr int AtomLayoutP = kBlockM == 64 ? 2 : 1; // to save regs(sum/max in softmax)
-                if (wi_enable_m128 && kPagePow2) {
-                    // The WG entry selects the paired V4.1 pipeline for complete
-                    // head tiles and retains the legacy partial-head fallback.
-                    run_flash_sparse_decode_wg_kernel<T, 89, IsFP8, 128,
-                        IsV41FP8, IsExtraFP4>(params, stream);
-                } else if (wi_enable_m64 && kPagePow2) {
-                    run_flash_sparse_decode_wg_kernel<T, 89, IsFP8, 64,
-                        IsV41FP8, IsExtraFP4>(params, stream);
-                } else {
-                    // Use splitkv when the WI path is unavailable.
-                    run_flash_sparse_decode_fwd<Flash_fwd_kernel_traits<
-                        Headdim, kBlockM, kBlockN, kNwarps, KeepQ/*Is_Q_in_regs*/, USE_MMA_M8/*Share_Q_K_smem*/,
-                        T, Headdim_V, 1/*CrossCut*/, USE_MMA_M8/*USE_MMA_M8*/, AtomLayoutQ, AtomLayoutP,
-                        kBlockN/*kBlockNPagedPerAiuLoad*/, 2/*kStages*/, kNwarps0, kPagePow2
-                        >, IsFP8, IsV41FP8, IsExtraFP4>(params, stream);
+                constexpr int AtomLayoutP = kBlockM == 64 ? 2 : 1;
+                if constexpr (IsV41FP8 && kPagePow2) {
+                    if (wi_enable_m128) {
+                        return run_flash_sparse_decode_wg_kernel<T, 89, true, 128, true, IsExtraFP4>(params, stream);
+                    }
+                    if (wi_enable_m64) {
+                        return run_flash_sparse_decode_wg_kernel<T, 89, true, 64, true, IsExtraFP4>(params, stream);
+                    }
                 }
+                run_flash_sparse_decode_fwd<Flash_fwd_kernel_traits<
+                    Headdim, kBlockM, kBlockN, kNwarps, KeepQ/*Is_Q_in_regs*/, USE_MMA_M8/*Share_Q_K_smem*/,
+                    T, Headdim_V, 1/*CrossCut*/, USE_MMA_M8/*USE_MMA_M8*/, AtomLayoutQ, AtomLayoutP,
+                    kBlockN/*kBlockNPagedPerAiuLoad*/, 2/*kStages*/, kNwarps0, kPagePow2
+                    >, IsFP8, IsV41FP8, IsExtraFP4>(params, stream);
             });
         });
     } else {

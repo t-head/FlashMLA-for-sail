@@ -563,7 +563,8 @@ struct FusedHs64Traits : Base {
         constexpr int kHeadDim = T::kHeadDim;
         constexpr unsigned full = 0xffffffffu;
         float cosine[4] = {}, sine[4] = {};
-        const bool rotate = pv_warp >= 6;
+        // V3.2 applies RoPE to Q only. Its 512 value channels contain no RoPE suffix.
+        const bool rotate = !kV32NativeSwa && pv_warp >= 6;
         if (rotate) {
             constexpr bool kWarpBlock32 = T::kHeadSplitWarpBlock32;
             const int first = (pv_warp & 1) * (kWarpBlock32 ? 16 : 4) + (lane & 3);
@@ -1287,8 +1288,12 @@ struct FusedHs64Traits : Base {
         static_assert(sizeof(plan.smem_sP) >= (64 + 8) * sizeof(float));
         auto* group_partials = reinterpret_cast<float*>(plan.smem_sP.data());
         auto* group_scales = group_partials + 64;
+        // The existing eight-lane Wv reduction also matches the channel4096
+        // decode layout. Keep the inverse local and write each scale once.
+        constexpr bool kLocalScale = kV32NativeSwa && kPerTokenScale && !Norm && WideOutput &&
+            flashmla::dsa::hs64::kHs64V32PackedEven<T> && T::kFusedDirectQueries;
         auto flush_group_scales = [&] {
-            if constexpr (kPerTokenScale && !Norm && !T::kVectorInt8PrefillOutput) {
+            if constexpr (kPerTokenScale && !Norm && !T::kVectorInt8PrefillOutput && !kLocalScale) {
                 // Publish global SF with the final FP8 stores. The scale
                 // publication barrier then has only shared-memory writes.
                 if (threadIdx.x < 8)
@@ -1536,7 +1541,7 @@ struct FusedHs64Traits : Base {
             }
             if ((threadIdx.x & 7) == 0) group_partials[threadIdx.x / 8] = amax;
             __syncthreads();
-            if constexpr (T::kVectorInt8PrefillOutput) {
+            if constexpr (T::kVectorInt8PrefillOutput || kLocalScale) {
                 // Every subgroup independently reduces the eight partials for its Wv group.
                 const int group = head / 8;
                 float value = group_partials[(threadIdx.x & 7) * 8 + group];
@@ -1630,7 +1635,7 @@ struct FusedHs64Traits : Base {
                     }
                 }
                 publish_group_scales(amax);
-                if constexpr (kCacheOutputInverse) {
+                if constexpr (kCacheOutputInverse && !kLocalScale) {
                     // The published FP32 scale stays unchanged across both halves.
                     output_scale_inv = __fdividef(1.0f, group_scales[head / 8]);
                 }

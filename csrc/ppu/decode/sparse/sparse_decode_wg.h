@@ -22,7 +22,102 @@ void run_flash_sparse_decode_wg_kernel_hs64(
 void run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(
     Flash_fwd_params &params, hggcStream_t stream);
 
+void run_flash_sparse_decode_wg_kernel_hs64_v32_direct(
+    Flash_fwd_params &params, hggcStream_t stream);
+
+void run_v32_head_split(const Flash_fwd_params&, hggcStream_t, float*);
+void run_v32_head_split_long(const Flash_fwd_params&, hggcStream_t);
+
 } // namespace hs64
+
+inline int v32_head_split_parts(int queries, int topk = 2048, int halves = 1) {
+    const int total_blocks = topk >> 6;
+    int parts = 39 / (queries * halves);
+    if (parts > 16) parts = 16;
+    if (parts > total_blocks) parts = total_blocks;
+    return parts;
+}
+
+inline int v32_head_split_floats(int queries, int topk = 2048, int halves = 1) {
+    // Per split, retain max and denominator plus 512 FP32 accumulators per head.
+    return queries * halves * v32_head_split_parts(queries, topk, halves) * 64 * (2 + 512);
+}
+
+// Native 128-head V3.2 paired 32-key pipeline (1 CTA/query, 2M x 2N x 2-way split-D).
+inline bool v32_h128_native_long(int64_t queries, int topk, int sm_count, float scale) {
+    if (sm_count != 39 || topk < 256 || topk > 2048 || topk % 128 != 0 ||
+        scale <= 0.f || scale > 1.f)
+        return false;
+    return queries >= 98 || (queries >= 59 && queries <= 78);
+}
+
+// Split-K H64x2 tail selector for tiny H128 grids (Q<=9) and 2-wave edge tails (Q=20..23).
+inline int v32_h128_split_tail_batches(int batches, int sq, int topk, int sm_count, float scale) {
+    if (sm_count != 39 || sq <= 0 || batches <= 0 || topk < 256 || topk > 2048 ||
+        topk % 128 != 0 || scale <= 0.f || scale > 1.f)
+        return 0;
+    const int64_t q = int64_t(batches) * sq;
+    if (q <= 9) {
+        const int parts = v32_head_split_parts(int(q), topk, 2);
+        return (parts >= 3 || (parts == 2 && 8 * int(q) * parts >= 3 * sm_count)) ? batches : 0;
+    }
+    if (q >= 20 && q <= 23) {
+        const int prefix = 19 / sq;
+        const int tail = batches - prefix;
+        if (prefix > 0 && tail > 0 && v32_head_split_parts(tail * sq, topk, 2) >= 2)
+            return tail;
+    }
+    return 0;
+}
+
+// Dual 64-head V3.2 pipeline (2 CTAs/query via gridDim.x=2) for medium H128 grids.
+inline bool v32_h128_h64x2_long(int64_t queries, int topk, int sm_count, float scale) {
+    if (sm_count != 39 || queries < 10 || topk < 256 || topk > 2048 || topk % 128 != 0 ||
+        scale <= 0.f || scale > 1.f)
+        return false;
+    return !v32_h128_native_long(queries, topk, sm_count, scale);
+}
+
+// When a query wave fills enough SMs (at least 24 queries on 39-SM M890),
+// let each CTA finish all 64 heads via the paired 64-key pipeline for
+// 128-aligned V3.2 TopK up to 2048.
+inline bool v32_head_split_long(int64_t queries, int topk, int sm_count, float scale) {
+    return sm_count == 39 && queries >= 24 && topk >= 256 && topk <= 2048 && topk % 128 == 0 &&
+           scale > 0.f && scale <= 1.f;
+}
+
+// M890 has 39 SMs. Keep whole batches on the full waves. On short grids
+// the last wave can instead spread a query over multiple KV partitions.
+// Larger grids amortize the tail and avoid two extra launches on short rows.
+inline int v32_head_split_rows(int batches, int sq, int sm_count, bool fused) {
+    if (sm_count != 39 || sq <= 0 || batches <= 0 || sq > sm_count / 2) return 0;
+    const int64_t queries = int64_t(batches) * sq;
+    if (queries >= 3 * sm_count || queries % sm_count == 0) return 0;
+    const int tail = batches - (queries / sm_count * sm_count) / sq;
+    // With an existing complete wave the reduction must save enough to
+    // compensate for a separate launch. Aim for at least four partitions.
+    const int min_parts = queries < sm_count ? 2 : 4;
+    if (!fused) {
+        // A two-way split must fill at least three quarters of the wave
+        // to repay the extra merge. Smaller grids can use more partitions.
+        if (queries < 3 || (3 * queries > sm_count && 8 * queries < 3 * sm_count)) return 0;
+    }
+    return min_parts * tail * sq <= sm_count ? tail : 0;
+}
+
+// A complete query avoids split workspaces and the final reduction. For a
+// short grid the last partial wave must not leave too many SMs idle.
+inline bool v32_use_complete_queries(int64_t queries, int topk, int sm_count,
+                                     bool fused = false) {
+    if (sm_count <= 0 || queries <= 0) return false;
+    if (queries >= 3LL * sm_count && topk >= 256 && topk <= 2048 && topk % 128 == 0) return true;
+    if (topk < 1024) return false;
+    // The fused epilogue avoids another launch and intermediate output.
+    // It pays for a partial wave sooner than the plain decode kernel.
+    if (queries >= 3LL * sm_count) return true;
+    const int64_t capacity = ((queries + sm_count - 1) / sm_count) * sm_count;
+    return fused ? 5 * queries >= 3 * capacity : 4 * queries >= 3 * capacity;
+}
 
 // FP8 caches 64-token metadata; V4.1 H64 MTP creates a private 128-token schedule.
 inline bool sparse_decode_needs_128_token_quantum(

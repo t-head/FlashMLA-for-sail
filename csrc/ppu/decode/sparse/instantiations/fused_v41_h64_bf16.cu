@@ -4207,12 +4207,13 @@ struct FusedHs64V32Page64SinkTraits : FusedHs64V32SwaK128Traits {
     static constexpr bool kV32PackedEven = true;
     static constexpr int kV32PaddedPageShift = 6;
     static constexpr bool kV32SyncEvenK8 = SyncEvenK8;
+    static constexpr auto kV32OddPolicy = flashmla::dsa::hs64::Hs64V32OddPolicy::CacheAll;
     static constexpr bool kDeferPrefillSink = true;
     static_assert(kPrefillSinkOffset + 64 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
 };
 
 template<typename T>
-static void launch_fused_decode_hs64_v32_k640(const Params& p, int grid_rows) {
+static void launch_fused_decode_hs64_v32_paged(const Params& p, int grid_rows) {
     auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
     params.d = params.q_row_stride = p.d_qk;
     params.k_row_stride = p.cache_bytes;
@@ -4220,13 +4221,13 @@ static void launch_fused_decode_hs64_v32_k640(const Params& p, int grid_rows) {
     launch_fused_hs64_wi<T>(params, grid_rows, p.stream);
 }
 
-void run_fused_decode_hs64_v32_k640(const Params& p, int grid_rows) {
-    if (!p.attn_sink)
-        launch_fused_decode_hs64_v32_k640<FusedHs64V32MidTraits>(p, grid_rows);
-    else if (p.s_q == 256 || p.s_q == 512)
-        launch_fused_decode_hs64_v32_k640<FusedHs64V32Page64SinkTraits<true>>(p, grid_rows);
+void run_fused_decode_hs64_v32_paged(const Params& p, int grid_rows) {
+    if (p.page_block_size == 128)
+        launch_fused_decode_hs64_v32_paged<FusedHs64V32MidTraits>(p, grid_rows);
+    else if (p.attn_sink && (p.s_q == 256 || p.s_q == 512))
+        launch_fused_decode_hs64_v32_paged<FusedHs64V32Page64SinkTraits<true>>(p, grid_rows);
     else
-        launch_fused_decode_hs64_v32_k640<FusedHs64V32Page64SinkTraits<false>>(p, grid_rows);
+        launch_fused_decode_hs64_v32_paged<FusedHs64V32Page64SinkTraits<false>>(p, grid_rows);
 }
 
 bool try_fused_decode_hs64_v40(const Params& p, int grid_rows) {
@@ -4995,9 +4996,9 @@ struct SharedHs64Decode : wi::FusedHs64ExactOnlineTraits<
 
     static __device__ __forceinline__ void store_plain_output(
         const Flash_fwd_params& p, int query, float (&acc)[2][4][8],
-        const float (&normalizers)[4], int pv_warp, int lane, int wg) {
+        const float (&normalizers)[4], int pv_warp, int lane, int wg, int query_in_batch = 0) {
         auto *row = static_cast<cutlass::bfloat16_t*>(p.o_ptr)
-                  + int64_t(query) * p.o_batch_stride;
+                  + int64_t(query) * p.o_batch_stride + int64_t(query_in_batch) * 64 * p.o_row_stride;
 
         const int pv_base = (pv_warp >> 1) * 64 + (pv_warp & 1) * 4;
         const int lane_q = lane & 3;
@@ -5118,3 +5119,6 @@ static bool try_shared_fp8_decode(const Params& p) {
     return has_aligned_hs64_query_inputs(view) && hs64::launch_shared_fp8_decode(view, p.stream);
 }
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn
+
+#include "decode/sparse/v32_head_split.cuh"
+#include "decode/sparse/v32_head_split_long.cuh"

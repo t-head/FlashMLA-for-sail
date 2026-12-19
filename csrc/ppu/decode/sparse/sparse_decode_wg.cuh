@@ -27,6 +27,7 @@
 #include <cute/util/debug.hpp>
 
 #include "decode/sparse/sparse_decode_wg.h"
+#include "decode/sparse/v32_compact.cuh"
 // M128 traits inherit the dense splitkv layout; M64 traits live alongside them
 // in the sparse WG traits header.
 #include "decode/sparse/sparse_decode_wg_traits.h"
@@ -777,11 +778,39 @@ __forceinline__ __device__ int pv_row_idx(int mi, int tid) {
            + (mi & 1) * 8 + (mi / 2) * (16 * T::kPvAtomLayoutM);
 }
 
-template<typename T, typename ER, typename LR, typename ES, typename LS>
+// The V3.2 paired PV layout keeps 128 FP32 outputs per lane. Maintain a
+// log2 upper bound so small record increases need no accumulator rescale.
+// Both halves use this same anchor for the numerator, sum and final LSE.
+template<typename T>
+inline constexpr bool kV32LazyScale =
+    std::is_base_of_v<V32OptimizedDecodeTraits, T> && T::kUsePv4x2;
+
+template<typename T>
+__forceinline__ __device__ float online_max(float previous, float current) {
+    if constexpr (kV32LazyScale<T>) {
+        return current > previous ? current + 4.0f : previous;
+    }
+    return max(previous, current);
+}
+
+template<typename T, typename Scale>
+__forceinline__ __device__ bool pv_needs_scale(int tid, Scale factor) {
+    bool changed = false;
+    CUTLASS_PRAGMA_UNROLL
+    for (int mi = 0; mi < 4; ++mi) {
+        changed |= factor(pv_row_idx<T>(mi, tid)) != 1.0f;
+    }
+    return __ballot_sync(0xffffffffu, changed) != 0;
+}
+
+template<typename T, bool Checked = false, typename ER, typename LR, typename ES, typename LS>
 __forceinline__ __device__ void pv_scale_one(
     Tensor<ER, LR> &rO, Tensor<ES, LS> const &scale, int tid) {
     auto rc = make_tensor(rO.data(), pv_rowcol_layout(rO.layout()));
     CUTE_STATIC_ASSERT_V(size<0>(rc) == _4{});
+    if constexpr (kV32LazyScale<T> && !Checked) {
+        if (!pv_needs_scale<T>(tid, [&](int row) { return scale(row); })) return;
+    }
     CUTLASS_PRAGMA_UNROLL
     for (int mi = 0; mi < 4; ++mi) {
         float factor = scale(pv_row_idx<T>(mi, tid));
@@ -1536,11 +1565,23 @@ __forceinline__ __device__ void wg0_bunch_0(
         }();
         const float scale_softmax_log2 = row_scale;
 
+        // Apply masking after score scaling on packed V3.2 decode so arbitrarily
+        // small softmax scales cannot lift masked entries above MAX_INIT_VAL_SM.
+        constexpr bool kPostScaleMask = kV32LazyScale<T>;
         // Mask, and get row-wise max
-        float cur_max = MAX_INIT_VAL;
+        float cur_max = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rP0); i += 4) {
-            if constexpr (!query_all_valid) {
+            if constexpr (kPostScaleMask) {
+                if constexpr (!query_all_valid) {
+                    int k_base = ((i/4) % 4) * 2;
+                    rP0(i)   = r_valid[k_base]     ? rP0(i) * scale_softmax_log2   : -INFINITY;
+                    rP0(i+1) = r_valid[k_base + 1] ? rP0(i+1) * scale_softmax_log2 : -INFINITY;
+                } else {
+                    rP0(i)   *= scale_softmax_log2;
+                    rP0(i+1) *= scale_softmax_log2;
+                }
+            } else if constexpr (!query_all_valid) {
                 int k_base = ((i/4) % 4) * 2;
                 rP0(i)   = r_valid[k_base]     ? rP0(i)   : MAX_INIT_VAL;
                 rP0(i+1) = r_valid[k_base + 1] ? rP0(i+1) : MAX_INIT_VAL;
@@ -1551,8 +1592,10 @@ __forceinline__ __device__ void wg0_bunch_0(
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
 
         // Update sM and sL
-        cur_max *= scale_softmax_log2;
-        float new_max = max(sM(row_idx), cur_max);
+        if constexpr (!kPostScaleMask) {
+            cur_max *= scale_softmax_log2;
+        }
+        float new_max = online_max<T>(sM(row_idx), cur_max);
         float scale_for_old = exp2f(sM(row_idx) - new_max);
         __syncwarp();   // Make sure all reads have finished before updating sM
         if (idx_in_warpgroup%4 == 0 && idx_in_warpgroup < T::kMmaThreads) {
@@ -1564,8 +1607,13 @@ __forceinline__ __device__ void wg0_bunch_0(
         float cur_sum = 0;
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rP0); i += 4) {
-            rP0(i) = exp2f(rP0(i)*scale_softmax_log2 - new_max);
-            rP0(i+1) = exp2f(rP0(i+1)*scale_softmax_log2 - new_max);
+            if constexpr (kPostScaleMask) {
+                rP0(i) = exp2f(rP0(i) - new_max);
+                rP0(i+1) = exp2f(rP0(i+1) - new_max);
+            } else {
+                rP0(i) = exp2f(rP0(i)*scale_softmax_log2 - new_max);
+                rP0(i+1) = exp2f(rP0(i+1)*scale_softmax_log2 - new_max);
+            }
             rPb(i) = (typename T::InputT)rP0(i);
             rPb(i+1) = (typename T::InputT)rP0(i+1);
             cur_sum += rP0(i) + rP0(i+1);
@@ -1610,6 +1658,7 @@ __forceinline__ __device__ auto wg1_bunch_0(
         }();
         const float scale_softmax_log2 = row_scale;
 
+        constexpr bool kPostScaleMask = kV32LazyScale<T>;
         float cur_max;
         if (r_cur_max_in) {
             cur_max = r_cur_max_in[local_row_idx];
@@ -1626,26 +1675,33 @@ __forceinline__ __device__ auto wg1_bunch_0(
                 }
             }
             // Mask, and get row-wise max
-            cur_max = MAX_INIT_VAL;
+            cur_max = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
             CUTLASS_PRAGMA_UNROLL
             for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
                 if constexpr (IS_BLK0_LAST) {
-                    rP1(i) = rP1(i+1) = MAX_INIT_VAL;
+                    rP1(i) = rP1(i+1) = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
                 } else {
                     int k_base = ((i/4) % 4) * 2;
-                    rP1(i)   = r_valid[k_base]     ? rP1(i)   : MAX_INIT_VAL;
-                    rP1(i+1) = r_valid[k_base + 1] ? rP1(i+1) : MAX_INIT_VAL;
+                    if constexpr (kPostScaleMask) {
+                        rP1(i)   = r_valid[k_base]     ? rP1(i) * scale_softmax_log2   : -INFINITY;
+                        rP1(i+1) = r_valid[k_base + 1] ? rP1(i+1) * scale_softmax_log2 : -INFINITY;
+                    } else {
+                        rP1(i)   = r_valid[k_base]     ? rP1(i)   : MAX_INIT_VAL;
+                        rP1(i+1) = r_valid[k_base + 1] ? rP1(i+1) : MAX_INIT_VAL;
+                    }
                 }
                 cur_max = max(cur_max, max(rP1(i), rP1(i+1)));
             }
 
             cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 1));
             cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
-            cur_max *= scale_softmax_log2;
+            if constexpr (!kPostScaleMask) {
+                cur_max *= scale_softmax_log2;
+            }
         }
 
         float old_max = sM(row_idx);
-        float new_max = max(old_max, cur_max);
+        float new_max = online_max<T>(old_max, cur_max);
         float scale_for_old = exp2f(old_max - new_max);
         __syncwarp();
         // Only primary warps write sM/sScale (prevents aliased warp double-write).
@@ -1659,8 +1715,13 @@ __forceinline__ __device__ auto wg1_bunch_0(
         if constexpr (!IS_BLK0_LAST) {
             CUTLASS_PRAGMA_UNROLL
             for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
-                rP1(i) = exp2f(rP1(i)*scale_softmax_log2 - new_max);
-                rP1(i+1) = exp2f(rP1(i+1)*scale_softmax_log2 - new_max);
+                if constexpr (kPostScaleMask) {
+                    rP1(i) = exp2f(rP1(i) - new_max);
+                    rP1(i+1) = exp2f(rP1(i+1) - new_max);
+                } else {
+                    rP1(i) = exp2f(rP1(i)*scale_softmax_log2 - new_max);
+                    rP1(i+1) = exp2f(rP1(i+1)*scale_softmax_log2 - new_max);
+                }
                 rP1b(i) = (typename T::InputT)rP1(i);
                 rP1b(i+1) = (typename T::InputT)rP1(i+1);
                 cur_sum += rP1(i) + rP1(i+1);
@@ -1733,13 +1794,30 @@ __forceinline__ __device__ void wg1_bunch_0_pre(
         r_valid[k*2+1] = smem_valid_indices(valid_indices_buf, (base + 1) % T::kBlockN);
     }
     }
+    constexpr bool kPostScaleMask = kV32LazyScale<T>;
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
-        float cur_max = MAX_INIT_VAL;
+        const float row_scale = [&]() {
+            if constexpr(T::kV41PairedPipeline) {
+                const int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
+                return T::score_scale(scale_softmax_log2, row_idx);
+            } else return scale_softmax_log2;
+        }();
+        const float scale_softmax_log2 = row_scale;
+        float cur_max = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
             if constexpr (IS_BLK0_LAST) {
-                rP1(i) = rP1(i+1) = MAX_INIT_VAL;
+                rP1(i) = rP1(i+1) = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
+            } else if constexpr (kPostScaleMask) {
+                if constexpr (!query_all_valid) {
+                    int k_base = ((i/4) % 4) * 2;
+                    rP1(i)   = r_valid[k_base]     ? rP1(i) * scale_softmax_log2   : -INFINITY;
+                    rP1(i+1) = r_valid[k_base + 1] ? rP1(i+1) * scale_softmax_log2 : -INFINITY;
+                } else {
+                    rP1(i)   *= scale_softmax_log2;
+                    rP1(i+1) *= scale_softmax_log2;
+                }
             } else if constexpr (!query_all_valid) {
                 int k_base = ((i/4) % 4) * 2;
                 rP1(i)   = r_valid[k_base]     ? rP1(i)   : MAX_INIT_VAL;
@@ -1749,14 +1827,7 @@ __forceinline__ __device__ void wg1_bunch_0_pre(
         }
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 1));
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
-        const float row_scale = [&]() {
-            if constexpr(T::kV41PairedPipeline) {
-                const int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
-                return T::score_scale(scale_softmax_log2, row_idx);
-            } else return scale_softmax_log2;
-        }();
-        const float scale_softmax_log2 = row_scale;
-        r_cur_max[local_row_idx] = cur_max * scale_softmax_log2;
+        r_cur_max[local_row_idx] = kPostScaleMask ? cur_max : cur_max * scale_softmax_log2;
     }
     }
 }
@@ -1885,7 +1956,7 @@ __forceinline__ __device__ void wg0_rescale_rO0(
     int idx_in_warpgroup
 ) {
     if constexpr (T::kUsePv4x2) {
-        pv_scale_one<T>(rO0, sScale1, idx_in_warpgroup);
+        pv_scale_one<T, true>(rO0, sScale1, idx_in_warpgroup);
         CUTLASS_PRAGMA_UNROLL
         for (int mi = 0; mi < 2; ++mi) {
             rL[mi] *= sScale1(get_AorC_row_idx<T::kAtomLayoutM>(mi, idx_in_warpgroup));
@@ -1933,6 +2004,10 @@ __forceinline__ __device__ void wg1_scale0_rO1(
     int idx_in_warpgroup
 ) {
     if constexpr (T::kUsePv4x2) {
+        if constexpr (kV32LazyScale<T>) {
+            if (!pv_needs_scale<T>(idx_in_warpgroup,
+                    [&](int row) { return sScale0(row) * sScale1(row); })) return;
+        }
         auto rc = make_tensor(rO1.data(), pv_rowcol_layout(rO1.layout()));
         CUTLASS_PRAGMA_UNROLL
         for (int mi = 0; mi < 4; ++mi) {
@@ -2192,27 +2267,6 @@ __forceinline__ __device__ void store_o(
     }
 }
 
-struct V32SingleTaskDecodeTraits : V32OptimizedDecodeTraits {};
-
-__forceinline__ __device__ bool resolve_v32_single_task(
-        const Flash_fwd_params &p, int ordinal, int &partition, int &batch) {
-    int64_t prefix = 0;
-    for (int candidate = 0; candidate < p.num_sm_parts; ++candidate) {
-        const int *metadata = p.tile_scheduler_metadata_ptr +
-            int64_t(candidate) * TileSchedulerMetaDataSize;
-        const int4 schedule = *reinterpret_cast<const int4*>(metadata);
-        if (schedule.x >= p.b) continue;
-        const int64_t count = int64_t(schedule.z) - schedule.x + 1;
-        if (ordinal >= prefix && int64_t(ordinal) - prefix < count) {
-            partition = candidate;
-            batch = schedule.x + int(int64_t(ordinal) - prefix);
-            return true;
-        }
-        prefix += count;
-    }
-    return false;
-}
-
 // Internal address representation for aligned, main-only cache spans below 64GiB.
 template<typename T>
 struct CompactKAddrTraits : T {
@@ -2260,8 +2314,9 @@ __forceinline__ __device__ WgKAddr<T> compute_K_addr_bf16(
         const int storage = USE_EXTRA ? params.extra_topk : params.topk;
         const int blocks = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
         const int token = tidx / 8;
+        int index;
         const int64_t position = int64_t(effective_block) * kBlockN + token;
-        const int index = position >= 0 && position < length && position < storage
+        index = position >= 0 && position < length && position < storage
             ? *pre_token_idx : -1;
         is_valid = index >= 0 && int64_t(index) < int64_t(blocks) * page_size;
         if constexpr (S == 0) {
@@ -2388,28 +2443,15 @@ __forceinline__ __device__ void finish_v32_optimized_k_tile(
     static_assert(T::kV32FP8 && Tile >= 0 && Tile < 9 && T::kBlockN == 32);
     static_assert(!Pair || (Tile < 8 && Tile % 2 == 0));
     const int row = tidx / 8, lane = tidx & 7;
-    const __ppu_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
     #pragma unroll
     for (int half = 0; half < (Pair ? 2 : 1); ++half) {
         uint4 output{};
         if constexpr (Tile == 8) {
             output = packed; // Raw BF16 RoPE, never scaled or converted.
         } else if (valid) {
-            const uint32_t words[2] = {half == 0 ? packed.x : packed.z,
-                                       half == 0 ? packed.y : packed.w};
-            uint32_t bits[4];
-            #pragma unroll
-            for (int word = 0; word < 2; ++word) {
-                const __hg_fp8x4_e4m3 fp8 = *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[word]);
-                const float4 values = (float4)fp8;
-                const __ppu_bfloat162 lo = __hmul2(
-                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
-                const __ppu_bfloat162 hi = __hmul2(
-                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
-                bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
-                bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
-            }
-            output = uint4{bits[0], bits[1], bits[2], bits[3]};
+            output = flash::fp8_e4m3x8_to_scaled_bf16x8_bits(
+                uint2{half == 0 ? packed.x : packed.z,
+                      half == 0 ? packed.y : packed.w}, scale);
         }
         const int dst_lane = Pair ? (lane & 3) * 2 + half : lane;
         const int col = (dst_lane ^ (row % 8)) * 8;
@@ -2427,43 +2469,15 @@ struct V32DecodedPair { uint4 halves[2]; };
 __forceinline__ __device__ V32DecodedPair decode_v32_preloaded_pair(
     const uint4 &packed, float scale, bool valid) {
     V32DecodedPair decoded{};
-    const __ppu_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         if (valid) {
-            const uint32_t words[2] = {half == 0 ? packed.x : packed.z,
-                                       half == 0 ? packed.y : packed.w};
-            uint32_t bits[4];
-            #pragma unroll
-            for (int word = 0; word < 2; ++word) {
-                const __hg_fp8x4_e4m3 fp8 = *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[word]);
-                const float4 values = (float4)fp8;
-                const __ppu_bfloat162 lo = __hmul2(
-                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
-                const __ppu_bfloat162 hi = __hmul2(
-                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
-                bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
-                bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
-            }
-            decoded.halves[half] = uint4{bits[0], bits[1], bits[2], bits[3]};
+            decoded.halves[half] = flash::fp8_e4m3x8_to_scaled_bf16x8_bits(
+                uint2{half == 0 ? packed.x : packed.z,
+                      half == 0 ? packed.y : packed.w}, scale);
         }
     }
     return decoded;
-}
-
-template<typename T, typename TensorSK>
-__forceinline__ __device__ void store_v32_predecoded_tiles45(
-    TensorSK &sK, const V32DecodedPair &decoded, int tidx) {
-    static_assert(std::is_same_v<T, V32SingleTaskDecodeTraits> && T::kBlockN == 32);
-    const int row = tidx / 8, lane = tidx & 7;
-    #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int dst_lane = (lane & 3) * 2 + half;
-        const int col = (dst_lane ^ (row % 8)) * 8;
-        const int offset = 4 * T::kBlockN * 64 + (row / 16) * 2048
-            + (lane / 4) * 1024 + (row % 16) * 64 + col;
-        *reinterpret_cast<uint4*>(sK.data().get() + offset) = decoded.halves[half];
-    }
 }
 
 template<int Tile, typename T, bool Pair = false, typename TensorSK>
@@ -2474,16 +2488,16 @@ __forceinline__ __device__ void store_v32_optimized_k_tile(
     float scale = 0.0f;
     if (valid) {
         if constexpr (Tile == 8) {
-            packed = __ldg(reinterpret_cast<const uint4*>(row_ptr + 528 + lane * 16));
+            packed = __ldca(reinterpret_cast<const uint4*>(row_ptr + 528 + lane * 16));
         } else {
             if constexpr (Pair) {
-                packed = __ldg(reinterpret_cast<const uint4*>(row_ptr + Tile * 64 + lane * 16));
+                packed = __ldca(reinterpret_cast<const uint4*>(row_ptr + Tile * 64 + lane * 16));
             } else {
-                const uint2 part = __ldg(reinterpret_cast<const uint2*>(row_ptr + Tile * 64 + lane * 8));
+                const uint2 part = __ldca(reinterpret_cast<const uint2*>(row_ptr + Tile * 64 + lane * 8));
                 packed.x = part.x;
                 packed.y = part.y;
             }
-            scale = __ldg(reinterpret_cast<const float*>(row_ptr + 512) + Tile / 2);
+            scale = __ldca(reinterpret_cast<const float*>(row_ptr + 512) + Tile / 2);
         }
     }
     finish_v32_optimized_k_tile<Tile, T, Pair>(sK, packed, scale, valid, tidx);
@@ -2523,9 +2537,9 @@ __forceinline__ __device__ V32LowRegisterPacket load_v32_low_register_packet(
     if (valid) {
         const auto *row = reinterpret_cast<const uint8_t*>(token_addr) - (tidx & 7) * 8;
         const int lane = tidx & 7;
-        packet.tiles01 = __ldg(reinterpret_cast<const uint4*>(row + lane * 16));
-        packet.tiles23 = __ldg(reinterpret_cast<const uint4*>(row + 128 + lane * 16));
-        const float2 scales = __ldg(reinterpret_cast<const float2*>(row + 512));
+        packet.tiles01 = __ldca(reinterpret_cast<const uint4*>(row + lane * 16));
+        packet.tiles23 = __ldca(reinterpret_cast<const uint4*>(row + 128 + lane * 16));
+        const float2 scales = __ldca(reinterpret_cast<const float2*>(row + 512));
         packet.scale01 = scales.x;
         packet.scale23 = scales.y;
     }
@@ -2540,12 +2554,12 @@ __forceinline__ __device__ V32HighRegisterPacket load_v32_high_register_packet(
     if (valid) {
         const auto *row = reinterpret_cast<const uint8_t*>(token_addr) - (tidx & 7) * 8;
         const int lane = tidx & 7;
-        packet.tiles45 = __ldg(reinterpret_cast<const uint4*>(row + 256 + lane * 16));
-        packet.tiles67 = __ldg(reinterpret_cast<const uint4*>(row + 384 + lane * 16));
-        const float2 scales = __ldg(reinterpret_cast<const float2*>(row + 520));
+        packet.tiles45 = __ldca(reinterpret_cast<const uint4*>(row + 256 + lane * 16));
+        packet.tiles67 = __ldca(reinterpret_cast<const uint4*>(row + 384 + lane * 16));
+        const float2 scales = __ldca(reinterpret_cast<const float2*>(row + 520));
         packet.scale45 = scales.x;
         packet.scale67 = scales.y;
-        packet.tile8 = __ldg(reinterpret_cast<const uint4*>(row + 528 + lane * 16));
+        packet.tile8 = __ldca(reinterpret_cast<const uint4*>(row + 528 + lane * 16));
     }
     return packet;
 }
@@ -2590,12 +2604,7 @@ __forceinline__ __device__ void issue_K_load_bf16(
                     finish_v32_optimized_k_tile<0, T, true>(sK_buf, packet->tiles01, packet->scale01, is_valid, tidx);
                     finish_v32_optimized_k_tile<2, T, true>(sK_buf, packet->tiles23, packet->scale23, is_valid, tidx);
                 } else {
-                    if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits>) {
-                        if (decoded45) store_v32_predecoded_tiles45<T>(sK_buf, *decoded45, tidx);
-                        else finish_v32_optimized_k_tile<4, T, true>(sK_buf, packet->tiles45, packet->scale45, is_valid, tidx);
-                    } else {
-                        finish_v32_optimized_k_tile<4, T, true>(sK_buf, packet->tiles45, packet->scale45, is_valid, tidx);
-                    }
+                    finish_v32_optimized_k_tile<4, T, true>(sK_buf, packet->tiles45, packet->scale45, is_valid, tidx);
                     finish_v32_optimized_k_tile<6, T, true>(sK_buf, packet->tiles67, packet->scale67, is_valid, tidx);
                     finish_v32_optimized_k_tile<8, T, false>(sK_buf, packet->tile8, 0.0f, is_valid, tidx);
                 }
@@ -3340,8 +3349,17 @@ __forceinline__ __device__ void wg0_subroutine(
         }
     }
 
-    wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
-    save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+    // Local PV already published P0. Each 4x2 PV warp covers two
+    // 16-row QK groups, including its own. If neither group changed,
+    // P0, the local output and its running denominator are all current.
+    bool rescale_even = true;
+    if constexpr (kV32LazyScale<T>) {
+        rescale_even = pv_needs_scale<T>(idx_in_warpgroup, [&](int row) { return sScale1(row); });
+    }
+    if (rescale_even) {
+        wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
+        save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+    }
 
     // Sync with WG1: ensures sP0 not overwritten before WG1 reads it.
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sP0Ready);
@@ -3365,7 +3383,9 @@ __forceinline__ __device__ void wg0_subroutine(
 
     // sP1 ready via sScale1Ready. remote PV can proceed after sP0Ready sync.
     if constexpr (!IS_BLK0_LAST) {
-        wg0_rescale_rO0<T>(rO0, sScale1, rL, idx_in_warpgroup);
+        if (rescale_even) {
+            wg0_rescale_rO0<T>(rO0, sScale1, rL, idx_in_warpgroup);
+        }
         warpgroup_cooperative_pv_gemm_remoteP<T>(sP1, sV1L, rO0, idx_in_warpgroup, wg_idx);
     }
 
@@ -3616,13 +3636,6 @@ __forceinline__ __device__ void wg1_subroutine(
             }
         }
 
-        std::conditional_t<std::is_same_v<T, V32SingleTaskDecodeTraits>,
-            V32DecodedPair, EmptyV32RegisterPacket> decoded45{};
-        if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits> && !IS_BLK0_LAST && !IS_BLK1_LAST) {
-            decoded45 = decode_v32_preloaded_pair(
-                even_register_packet.tiles45, even_register_packet.scale45, precomp_valid1);
-        }
-
         // Sync with WG0: ensures WG0 doesn't overwrite sP0 before we read it.
         NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
 
@@ -3637,15 +3650,9 @@ __forceinline__ __device__ void wg1_subroutine(
         if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
             constexpr int kNumTiles = T::kHeadDim / T::kBlockKSmem;
             if constexpr (!T::IsFP8) {
-                if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits>) {
-                    issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, true, true, true, true>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
-                        idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
-                        pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &even_register_packet, &decoded45);
-                } else {
-                    issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, true, true, true, T::kV32FP8>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
-                        idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
-                        pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &even_register_packet);
-                }
+                issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, true, true, true, T::kV32FP8>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
+                    idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
+                    pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &even_register_packet);
             } else {
                 load_and_dequant_sparse_K_staged<4, kNumTiles, T, T::kV41FP8>(
                     params, sK, batch_idx, nxt_block0, seqlen_k,
@@ -5387,14 +5394,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
     const int m_block_idx = blockIdx.x;
     const int k_head_idx = blockIdx.y;
     // Keep the parent's metadata identity; child parity changes only batch ownership.
-    constexpr bool single_task = std::is_same_v<T, V32SingleTaskDecodeTraits>;
-    int partition_idx = blockIdx.z / T::kMetadataStripeFactor;
-    int task_batch_idx = -1;
-    if constexpr (single_task) {
-        static_assert(T::kV32FP8 && T::kMetadataStripeFactor == 1);
-        // CTA-uniform resolution/exit before shared-memory barrier initialization.
-        if (!resolve_v32_single_task(params, blockIdx.z, partition_idx, task_batch_idx)) return;
-    }
+    constexpr bool single_task = false;
     const int metadata_stripe_idx = blockIdx.z % T::kMetadataStripeFactor;
     const int warpgroup_idx = __builtin_ppu_to_uniform_b32(threadIdx.x / 256);
     const int idx_in_warpgroup = threadIdx.x % 256;
@@ -5449,22 +5449,31 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
     // // Programmatic Dependent Launch: Wait for the previous kernel to finish
     // cudaGridDependencySynchronize();
 
-    int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
-    // We don't use __ldg here, otherwise NVCC (ptxas, in particular) will do instruction reorder and place __ldg (LDG.E.128.CONSTANT in SASS) in front of cudaGridDependencySynchronize() (ACQBULK in SASS), leading to data race.
-    int4 tile_scheduler_metadata = *(reinterpret_cast<int4 *>(tile_scheduler_metadata_ptr));
-    int begin_idx = tile_scheduler_metadata.x;
-    int begin_seqlen = tile_scheduler_metadata.y;
-    int end_idx = tile_scheduler_metadata.z;
-    int end_seqlen = tile_scheduler_metadata.w;
-
-    if (begin_idx >= params.b)
-        return;
-    int begin_n_split_idx = *(tile_scheduler_metadata_ptr + 4);
+    int begin_idx, begin_seqlen, end_idx, end_seqlen, begin_n_split_idx;
+    if constexpr (single_task) {
+        static_assert(T::kV32FP8 && T::kMetadataStripeFactor == 1);
+        begin_idx = end_idx = blockIdx.z;
+        begin_seqlen = 0;
+        end_seqlen = params.topk;
+        begin_n_split_idx = 0;
+    } else {
+        const int partition_idx = blockIdx.z / T::kMetadataStripeFactor;
+        int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
+        // We don't use __ldg here, otherwise NVCC (ptxas, in particular) will do instruction reorder and place __ldg (LDG.E.128.CONSTANT in SASS) in front of cudaGridDependencySynchronize() (ACQBULK in SASS), leading to data race.
+        int4 tile_scheduler_metadata = *(reinterpret_cast<int4 *>(tile_scheduler_metadata_ptr));
+        begin_idx = tile_scheduler_metadata.x;
+        begin_seqlen = tile_scheduler_metadata.y;
+        end_idx = tile_scheduler_metadata.z;
+        end_seqlen = tile_scheduler_metadata.w;
+        if (begin_idx >= params.b)
+            return;
+        begin_n_split_idx = *(tile_scheduler_metadata_ptr + 4);
+    }
 
     // Descriptor begin/end stay unchanged: they still identify partial K ranges
     // and the original begin_n_split_idx. Only the first owned batch is shifted.
-    const int first_batch_idx = single_task ? task_batch_idx : begin_idx + metadata_stripe_idx;
-    const int owned_end_idx = single_task ? task_batch_idx : end_idx;
+    const int first_batch_idx = begin_idx + metadata_stripe_idx;
+    const int owned_end_idx = end_idx;
     if constexpr (T::kMetadataStripeFactor > 1) {
         // CTA-uniform exit before any Q load for an empty child stripe.
         if (first_batch_idx > end_idx || first_batch_idx >= params.b) return;
@@ -5479,7 +5488,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
         constexpr int kBlockN = T::kBlockN;
         const int n_split_idx = batch_idx == begin_idx ? begin_n_split_idx : 0;
         int seqlen_k;
-        if (params.topk_len_ptr) {
+        if (!single_task && params.topk_len_ptr) {
             seqlen_k = __ldg(params.topk_len_ptr + batch_idx);
         } else {
             seqlen_k = params.topk;
@@ -5494,7 +5503,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
         seqlen_kpad = cute::round_up(seqlen_kpad, kBlockN * 2);
         int extra_seqlen_k = 0;
         int ori_block_max = -1;
-        if (params.extra_topk >= 0) {
+        if (!single_task && params.extra_topk >= 0) {
             if (params.extra_topk_len_ptr) {
                 extra_seqlen_k = __ldg(params.extra_topk_len_ptr + batch_idx);
             } else {
@@ -5507,7 +5516,19 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
         int end_block_idx = batch_idx == end_idx
             ? cute::round_up(end_seqlen, kBlockN * 2) / kBlockN
             : total_k / kBlockN;
-        const bool is_no_split = start_block_idx == 0 && end_block_idx == (total_k / kBlockN);
+        const bool is_no_split = single_task || (start_block_idx == 0 && end_block_idx == total_k / kBlockN);
+        if constexpr (T::kV32FP8) {
+            const int begin = start_block_idx * kBlockN;
+            const int length = (end_block_idx - start_block_idx) * kBlockN;
+            if (!params.topk_len_ptr && length > 64 && length <= flash::kV32MaxIndices &&
+                begin + length <= params.topk) {
+                const int* row = wg_query_indices_bf16<false, T>(params)
+                    + int64_t(batch_idx) * params.indices_batch_stride;
+                auto* scratch = reinterpret_cast<int*>(plan.smem_sK.data());
+                end_block_idx = start_block_idx + 2 * flash::v32_live_tiles<512>(
+                    row + begin, length, scratch, tidx);
+            }
+        }
 
         // Pre-fetch pipeline: each WG has TWO pre_token_idx values.
         // pre_token_idx0: for block0/nxt_block0 (even block)
@@ -5646,6 +5667,11 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
             }
         }
 
+        // The QK warps read rows initialized by other warps.
+        if (threadIdx.x < size(sM)) {
+            sM[threadIdx.x] = MAX_INIT_VAL_SM;
+        }
+
         // CTA-wide barrier after prolog loads.
         // Each warpgroup's load_and_dequant_sparse_K uses a warpgroup-internal
         // bar.sync (256 threads) which only ensures intra-wg SMEM visibility.
@@ -5662,9 +5688,6 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKer
 
         // Clear buffers
         cute::fill(rO, 0.);
-        if (threadIdx.x < size(sM)) {
-            sM[threadIdx.x] = MAX_INIT_VAL_SM;
-        }
 
         while(!cutlass::arch::test_wait(barrier_Q, cur_phase_Q, 1)) {
             kernel_sleep_ns();
