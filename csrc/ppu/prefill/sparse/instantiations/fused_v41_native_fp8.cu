@@ -63,9 +63,18 @@ __device__ __forceinline__ float2 rotate(float2 x, float c, float s) {
 
 // Each eight-lane group owns one head. The input is the same dim-16/head
 // permutation produced by permute_q_b_proj for the BF16 Mega kernel.
-template<bool Norm, class QTile>
+template<bool Norm, bool PackedQ = false, class QTile>
 __device__ __forceinline__ void prepare_q(const Params& p, int token, int group,
                                         QTile& sq, float* scale, int thread) {
+    if constexpr (PackedQ) {
+        const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(token) * p.stride_q_s_q;
+        CUTE_UNROLL
+        for (int i = thread; i < 64 * 32; i += Threads)
+            *reinterpret_cast<uint4*>(&sq(i % 64, i / 64 * 16)) =
+                reinterpret_cast<const uint4*>(row)[i];
+        if (thread < 64) scale[thread] = 1.f;
+        return;
+    }
     if constexpr (!Norm) {
         const auto* source = static_cast<const cutlass::bfloat16_t*>(p.q)
             + int64_t(token) * p.stride_q_s_q;
@@ -1302,7 +1311,7 @@ __device__ __forceinline__ void store_prepared_channelwise_output(
     }
 }
 
-template<int Heads, int CTAThreads, bool NativePack = false, bool Streaming = false, class QTile>
+template<int Heads, int CTAThreads, bool NativePack = false, bool Streaming = false, bool PackedQ = false, class QTile>
 __device__ __forceinline__ void prepare_q_unit_compact(const Params& p, int token, int group,
                                                 QTile& sq, int thread, E4M3* first_kv = nullptr,
                                                 int length = 0, const uint4* first_q = nullptr,
@@ -1320,6 +1329,18 @@ __device__ __forceinline__ void prepare_q_unit_compact(const Params& p, int toke
             const int id = i < length ? indices->first[r] : -1;
             ids[r] = unsigned(id) < unsigned(p.s_kv) ? id : -1;
         }
+    }
+    if constexpr (PackedQ) {
+        static_assert(Streaming && Heads == 64 && CTAThreads == 256);
+        publish_stream_indices(p, rows, checked, validity, thread);
+        PrefillTile128<64> tile{first_kv};
+        const bool full = __all_sync(0xffffffffu, (ids[0] | ids[1]) >= 0);
+        tile.gather_next(static_cast<const uint8_t*>(p.kv), ids, thread, full);
+        cute::cp_async_fence();
+        CUTE_UNROLL
+        for (int i = 0; i < 8; ++i)
+            *reinterpret_cast<uint4*>(&sq(thread & 63, (i * 4 + (thread >> 6)) * 16)) = first_q[i];
+        return;
     }
     const auto* source = static_cast<const cutlass::bfloat16_t*>(p.q)
         + int64_t(token) * p.stride_q_s_q;
@@ -1411,7 +1432,7 @@ struct SplitQueryTile {
 
 // Both selected 64-key tiles fit simultaneously. Complete their QK products
 // before allocating a live output accumulator, reusing the query operand.
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool Prefill = false, bool HalfPV = false, bool StreamingPrefill = false, bool K32Prefill = false>
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool Prefill = false, bool HalfPV = false, bool StreamingPrefill = false, bool K32Prefill = false, bool PackedQ = false>
 __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, int retry_token = -1) {
     static_assert(!HalfPV || (Prefill && Channelwise && FlatCache && !Norm && GuardMargin >= 0));
     static_assert(!StreamingPrefill || (HalfPV && !ThreeStage && !Prepared && !RotatedQuery && !Scheduled));
@@ -1420,6 +1441,7 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
     constexpr int LogicalHeads = 64, Prefix = StreamingPrefill ? 0 : ThreeStage ? ResidentQChunks : 4;
     constexpr int Stages = StreamingPrefill ? 1 : ThreeStage ? 3 : 2;
     constexpr bool EarlyKV = Scheduled && Prepared && RotatedQuery;
+    constexpr bool AsyncShortQ = K32Prefill && PackedQ;
     constexpr bool PrefillEarlyKV = Prefill && !K32Prefill && Channelwise && FlatCache && !Norm && !StreamingPrefill;
     static_assert(!(Prepared || RotatedQuery) || ThreeStage);
     static_assert(!ThreeStage || (Channelwise && FlatCache && !Norm));
@@ -1497,14 +1519,21 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
 
     StreamIndices indices;
     int metadata = 0;
-    uint4 first_q[2 * StreamingQueryBands];
+    uint4 first_q[PackedQ ? 8 : 2 * StreamingQueryBands];
     if constexpr (StreamingPrefill) {
-        const auto* row = static_cast<const cutlass::bfloat16_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
-        const auto* words = reinterpret_cast<const uint4*>(row + tid * 16);
-        CUTE_UNROLL
-        for (int i = 0; i < StreamingQueryBands; ++i) {
-            first_q[2 * i] = __ldg(words + 2 * i * Threads);
-            first_q[2 * i + 1] = __ldg(words + 2 * i * Threads + 1);
+        if constexpr (PackedQ) {
+            const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
+            CUTE_UNROLL
+            for (int i = 0; i < 8; ++i)
+                first_q[i] = __ldg(reinterpret_cast<const uint4*>(row) + tid + i * Threads);
+        } else {
+            const auto* row = static_cast<const cutlass::bfloat16_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
+            const auto* words = reinterpret_cast<const uint4*>(row + tid * 16);
+            CUTE_UNROLL
+            for (int i = 0; i < StreamingQueryBands; ++i) {
+                first_q[2 * i] = __ldg(words + 2 * i * Threads);
+                first_q[2 * i + 1] = __ldg(words + 2 * i * Threads + 1);
+            }
         }
         indices.load(p, q_token, tid);
         // Fetch the position and optional length in one warp instruction.
@@ -1572,7 +1601,7 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
         }
         static_assert(Prefix == 0 && BM == 64 && DQK == 512);
         PrefillTile128<BM> query{qTail};
-        prepare_q_unit_compact<BM, Threads, true, true>(
+        prepare_q_unit_compact<BM, Threads, true, true, PackedQ>(
             p, q_token, head_group, query, tid, pK, main_length, first_q, sIdx, validity, &indices,
             __shfl_sync(0xffffffffu, metadata, 0));
     } else if constexpr (ThreeStage) {
@@ -1591,8 +1620,22 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
         } else {
             prepare_q_unit_compact<BM, Threads, true>(p, q_token, head_group, query, tid);
         }
+    } else if constexpr (AsyncShortQ) {
+        // Q_B already produced rotated E4M3 [32, 64, 16]. Keep the trip
+        // count independent of tid so HGGC emits eight copies in one group.
+        // Index validation below can run while Q is in flight.
+        static_assert(Channelwise && FlatCache && !Norm && Threads == 256 && BM == 64 && DQK == 512);
+        const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
+        CUTE_UNROLL
+        for (int band = 0; band < 8; ++band) {
+            const int i = band * Threads + tid;
+            PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                reinterpret_cast<const cute::uint128_t*>(row)[i],
+                *reinterpret_cast<cute::uint128_t*>(&sQt(tid & 63, (band * 4 + (tid >> 6)) * 16)));
+        }
+        cute::cp_async_fence();
     } else if constexpr (!PrefillEarlyKV) {
-        prepare_q<Norm>(p, q_token, head_group, sQt, qscale, tid);
+        prepare_q<Norm, PackedQ>(p, q_token, head_group, sQt, qscale, tid);
     }
     if constexpr (!Prepared && !StreamingPrefill) {
         if constexpr (Channelwise) prepare_indices<FlatCache>(p, q_token, sIdx, topk_length, tid, validity);
@@ -1679,7 +1722,7 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
         read_tile_counts(sIdx);
         issue_K(0);
         cute::cp_async_fence();
-        prepare_q<false>(p, q_token, head_group, sQt, qscale, tid);
+        prepare_q<false, PackedQ>(p, q_token, head_group, sQt, qscale, tid);
         clear(acc_o);
     }
     if constexpr (EarlyKV) {
@@ -1715,7 +1758,7 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
     if constexpr (EarlyKV) {
         // The earlier row and Q-tail copies must finish before priming tile 1.
         cute::cp_async_wait<1>();
-    } else if constexpr (Prepared || RotatedQuery || StreamingPrefill) {
+    } else if constexpr (Prepared || RotatedQuery || StreamingPrefill || AsyncShortQ) {
         // Streaming also publishes the first KV tile at the Q-ready barrier.
         cute::cp_async_wait<0>();
     }
@@ -2331,9 +2374,10 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
             // depends on the scheduling order or consumes a hinted value.
             constexpr int QueryLead = 39 * 3;
             if (q_token < p.s_q - QueryLead) {
-                const auto* future = static_cast<const cutlass::bfloat16_t*>(p.q)
+                using QueryElement = std::conditional_t<PackedQ, uint8_t, cutlass::bfloat16_t>;
+                const auto* future = static_cast<const QueryElement*>(p.q)
                     + int64_t(q_token + QueryLead) * p.stride_q_s_q;
-                __ppu_prefetch_nonebulk_LLC(const_cast<cutlass::bfloat16_t*>(future + tid * 64));
+                __ppu_prefetch_nonebulk_LLC(const_cast<QueryElement*>(future + tid * (PackedQ ? 128 : 64)));
                 // Have the last warp hint the index list for the same row.
                 // Bound all addresses by the physical width, including short lists.
                 if (tid >= 224 && p.topk > 0) {
@@ -2451,21 +2495,22 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise, int GuardMargin = -1, bool HalfPV = false, bool K32Prefill = false>
+template<bool Norm, bool FlatCache, bool Channelwise, int GuardMargin = -1, bool HalfPV = false, bool K32Prefill = false, bool PackedQ = false>
 __global__ __launch_bounds__(Threads, 2)
 void mega_fp8_prefill_kernel(Params p, int n_tiles) {
-    mega_fp8_attention_body<Norm, FlatCache, Channelwise, false, false, false, false, GuardMargin, true, HalfPV, false, K32Prefill>(p, n_tiles);
+    mega_fp8_attention_body<Norm, FlatCache, Channelwise, false, false, false, false, GuardMargin, true, HalfPV, false, K32Prefill, PackedQ>(p, n_tiles);
 }
 
+template<bool PackedQ>
 __global__ __launch_bounds__(Threads, 3)
 void mega_fp8_stream_prefill_kernel(Params p, int n_tiles) {
     mega_fp8_attention_body<false, true, true, false, false, false, false,
-                           4, true, true, true>(p, n_tiles);
+                           4, true, true, true, false, PackedQ>(p, n_tiles);
 }
 
 // A warp scans eight scales per token. Interleave tokens across blocks
 // so adjacent overflows can be recovered in parallel.
-template<int Rows>
+template<int Rows, bool PackedQ>
 __global__ __launch_bounds__(Threads, 2)
 void retry_prefill_half_rows(Params p, int n_tiles) {
     extern __shared__ char smem[];
@@ -2504,7 +2549,7 @@ void retry_prefill_half_rows(Params p, int n_tiles) {
     do {
         const int row = (__ffs(static_cast<int>(bits)) - 1) / Lanes;
         const int token = token_of(row);
-        mega_fp8_attention_body<false, true, true, false, false, false, false, 4, true, false>(p, n_tiles, token);
+        mega_fp8_attention_body<false, true, true, false, false, false, false, 4, true, false, false, false, PackedQ>(p, n_tiles, token);
         bits &= ~(RowMask << (Lanes * row));
         if (bits) __syncthreads();
     } while (bits);
@@ -2512,7 +2557,7 @@ void retry_prefill_half_rows(Params p, int n_tiles) {
 
 } // namespace
 
-template<bool Channelwise>
+template<bool Channelwise, bool PackedQ = false>
 static void launch_prefill_fp8(const Params& p) {
     const bool flat = p.stride_kv_s_kv == int64_t(p.page_block_size) * 512;
     if constexpr (Channelwise) {
@@ -2521,15 +2566,15 @@ static void launch_prefill_fp8(const Params& p) {
         if (p.h_q == 64 && !p.enable_q_norm && flat && unit_q) {
             if (p.topk == 128 && p.extra_topk == 0) {
                 // The short window retains K32 partials and FP32 PV accumulation.
-                auto kernel = mega_fp8_prefill_kernel<false, true, true, -1, false, true>;
+                auto kernel = mega_fp8_prefill_kernel<false, true, true, -1, false, true, PackedQ>;
                 C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
                 kernel<<<p.s_q, Threads, Shared, p.stream>>>(p, (p.topk + 63) / 64);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
                 return;
             }
             const bool compact = p.topk <= ThreeStageMaxIndices;
-            auto kernel = compact ? mega_fp8_stream_prefill_kernel
-                                  : mega_fp8_prefill_kernel<false, true, true, 4, true>;
+            auto kernel = compact ? mega_fp8_stream_prefill_kernel<PackedQ>
+                                  : mega_fp8_prefill_kernel<false, true, true, 4, true, false, PackedQ>;
             const int shared = compact ? PipelineShared : Shared;
             C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
             kernel<<<p.s_q, Threads, shared, p.stream>>>(p, (p.topk + 63) / 64);
@@ -2538,7 +2583,7 @@ static void launch_prefill_fp8(const Params& p) {
             // for parallel recovery when an entire batch needs FP32.
             constexpr int Rows = 32;
             const bool batch = compact && p.s_q >= 4096;
-            auto retry = batch ? retry_prefill_half_rows<Rows> : retry_prefill_half_rows<4>;
+            auto retry = batch ? retry_prefill_half_rows<Rows, PackedQ> : retry_prefill_half_rows<4, PackedQ>;
             // Round up to full waves of two 128 KiB blocks per CU on M890P.
             constexpr int Wave = 39 * 2;
             const int blocks = batch ? ((p.s_q - 1) / (Rows * Wave) + 1) * Wave
@@ -2549,6 +2594,7 @@ static void launch_prefill_fp8(const Params& p) {
             return;
         }
     }
+    TORCH_CHECK(!PackedQ, "No matching rotated prefill kernel");
     auto kernel = p.enable_q_norm
         ? (flat ? mega_fp8_prefill_kernel<true, true, Channelwise>
                 : mega_fp8_prefill_kernel<true, false, Channelwise>)
@@ -2559,8 +2605,9 @@ static void launch_prefill_fp8(const Params& p) {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void run_fused_norm_rope_attn_rope_cast_prefill_fp8(const Params& p) {
-    if (p.per_token_scale) launch_prefill_fp8<true>(p);
+void run_fused_norm_rope_attn_rope_cast_prefill_fp8(const Params& p, bool rotated_query) {
+    if (rotated_query) launch_prefill_fp8<true, true>(p);
+    else if (p.per_token_scale) launch_prefill_fp8<true>(p);
     else launch_prefill_fp8<false>(p);
 }
 

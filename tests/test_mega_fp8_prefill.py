@@ -49,6 +49,66 @@ def make_case(tokens=17, heads=64, width=640, norm=False, channelwise=False,
     return q, args
 
 
+def _check_rotated_prefill(args, *, pad_row=False):
+    baseline = prefill(**args)
+    projected = args["q"]
+    # Independently rotate only the final 64 channels, including the BF16
+    # rounding before the E4M3 conversion used by both Q_B and the consumer.
+    x = projected.view(len(projected), 32, 64, 16).transpose(1, 2).contiguous()
+    tail = x[:, :, 28:].view(len(x), 64, 32, 2)
+    a, b = tail[..., 0].float(), tail[..., 1].float()
+    angles = args["cos_sin_cache"][args["token_positions"].long()]
+    c, s = angles[:, None, :32], angles[:, None, 32:]
+    tail[..., 0] = (a.double() * c.double() - (b * s).double()).float().bfloat16()
+    tail[..., 1] = (a.double() * s.double() + (b * c).double()).float().bfloat16()
+    packed = x.clamp(-448, 448).to(torch.float8_e4m3fn).transpose(1, 2).contiguous()
+    if pad_row:
+        storage = packed.new_empty((len(x), 32768 + 32))
+        view = storage[:, 16:-16].view_as(packed)
+        view.copy_(packed)
+        packed = view
+    actual = prefill(**dict(args, q=packed))
+    for ref, out in zip(baseline, actual):
+        assert torch.equal(ref.contiguous().view(torch.uint8), out.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("tokens,width", [(1, 128), (131, 128), (131, 640), (131, 769),
+                                           (131, 2176), (4097, 640)])
+def test_pre_rotated_q_prefill(tokens, width):
+    _, args = make_case(tokens=tokens, width=width, channelwise=True)
+    _check_rotated_prefill(args)
+
+
+def test_pre_rotated_q_contract():
+    _, args = make_case(channelwise=True)
+    q = args["q"].to(torch.float8_e4m3fn).view(-1, 32, 64, 16)
+    with pytest.raises(RuntimeError, match="Rotated Q prefill"):
+        prefill(**dict(args, q=q, use_fp8_compute=False))
+    with pytest.raises(RuntimeError, match="rotated Q"):
+        prefill(**dict(args, q=q.transpose(1, 2)))
+    for invalid in (dict(enable_q_norm=True), dict(q_scale=2.), dict(num_per_channels=32)):
+        with pytest.raises(RuntimeError, match="Rotated prefill requires"):
+            prefill(**dict(args, q=q, **invalid))
+    _, padded = make_case(channelwise=True, padded_kv=True)
+    with pytest.raises(RuntimeError, match="packed E4M3 KV"):
+        prefill(**dict(padded, q=q))
+
+
+@pytest.mark.parametrize("use_lengths", [False, True])
+def test_pre_rotated_short_padded_q(use_lengths):
+    # A 16-byte offset and non-dense token stride still permit async copies.
+    _, args = make_case(tokens=257, width=128, channelwise=True)
+    if use_lengths:
+        args["topk_length"][:9] = torch.tensor(
+            [-1, 0, 1, 63, 64, 65, 127, 128, 129], device="cuda", dtype=torch.int32
+        )
+    else:
+        args["topk_length"] = None
+    args["indices"][9].fill_(-1)
+    args["indices"][10, :, 1::2] = len(args["kv"])
+    _check_rotated_prefill(args, pad_row=True)
+
+
 def reference(q, args, selected=None):
     """Decode values independently; model FP8 operands, not the device MMA."""
     selected = torch.arange(len(q)) if selected is None else selected.cpu()
@@ -659,6 +719,7 @@ def test_prefill_batched_overflow_recovery():
     kv[-32:, 0, 0] = 1.
     kv[-32:, 0, 447] = 448.
     args['kv'].copy_(kv.to(args['kv'].dtype))
+    _check_rotated_prefill(args)
     actual = prefill(**args)
     for start in range(0, len(q), 257):
         block = dict(args)
