@@ -2545,9 +2545,7 @@ void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
 
 bool use_two_row_verify_recovery(int compute_units, const char* setting) {
     if (compute_units != 36 && compute_units != 39) return false;
-    // Keep two-row recovery as the default on 36-CU devices only.
-    if (!setting) return compute_units == 36;
-    return std::strcmp(setting, "1") == 0;
+    return setting != nullptr && std::strcmp(setting, "1") == 0;
 }
 
 template<bool WindowOnly = false, int ScanRows = 4, bool WideRecovery = false>
