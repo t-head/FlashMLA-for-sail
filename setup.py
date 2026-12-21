@@ -109,7 +109,7 @@ arch_flags = {
 }
 cc_flag = [arch_flags[arch] for arch in target_arches]
 
-cxx_args = ["-O3", "-std=c++17", "-DNDEBUG", "-Wno-deprecated-declarations"]
+cxx_args = ["-O3", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
 ext_modules = []
 ext_modules.append(
@@ -122,7 +122,6 @@ ext_modules.append(
             "nvcc": append_hgcc_threads(
                 [
                     "-O3",
-                    "-std=c++17",
                     "-DNDEBUG",
                     "-D_USE_MATH_DEFINES",
                     "-Wno-deprecated-declarations",
