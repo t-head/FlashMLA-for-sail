@@ -103,7 +103,11 @@ def get_target_arches():
 
 
 target_arches = get_target_arches()
-cc_flag = [f"-arch={arch}" for arch in target_arches]
+arch_flags = {
+    "ppu_10": "-arch=ppu_10",
+    "ppu_15": "-arch=ppu_15",
+}
+cc_flag = [arch_flags[arch] for arch in target_arches]
 
 cxx_args = ["-O3", "-std=c++17", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
