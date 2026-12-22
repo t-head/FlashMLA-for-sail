@@ -168,6 +168,54 @@ __device__ __forceinline__ void int8_to_bf16_fp32_scale(Tensor0 src, Tensor1 dst
     }
 }
 
+// Convert 8 packed E4M3FN bytes to 8 scaled BF16 values while preserving E4M3FN NaN
+// encodings (0x7f / 0xff) and full FP32 scale dynamic range.
+__device__ __forceinline__ uint4 fp8_e4m3x8_to_scaled_bf16x8_bits_with_scale2(
+        uint2 packed, __ppu_bfloat162 scale2) {
+#if defined(ACOMPUTE_VERSION) && (ACOMPUTE_VERSION >= 10500)
+    using Converter = cutlass::NumericArrayConverter<cutlass::bfloat16_t, cutlass::float_e4m3_t, 8>;
+    Converter::source_type input;
+    __builtin_memcpy(&input, &packed, sizeof(input));
+    const auto converted = Converter::convert(input);
+    __ppu_bfloat162 pairs[4];
+    __builtin_memcpy(pairs, &converted, sizeof(pairs));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        pairs[i] = __hmul2(pairs[i], scale2);
+    }
+    uint4 result;
+    __builtin_memcpy(&result, pairs, sizeof(result));
+    return result;
+#else
+    const uint32_t restore_bits = 0x7b807b80u;
+    const auto restore = *reinterpret_cast<const __ppu_bfloat162*>(&restore_bits);
+    const uint32_t words[2] = {packed.x, packed.y};
+    uint32_t out[4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t w = words[i];
+        const uint32_t lo_b = (w << 4) & 0xf0f0f0f0u;
+        const uint32_t nan_b = ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
+        const uint32_t hi_b = (w & 0x80808080u) | ((w >> 4) & 0x07070707u) | (nan_b - (nan_b >> 4));
+        const uint32_t u0 = __byte_perm(lo_b, hi_b, 0x5140u);
+        const uint32_t u1 = __byte_perm(lo_b, hi_b, 0x7362u);
+        const __ppu_bfloat162 r0 = __hmul2(
+            __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&u0), restore), scale2);
+        const __ppu_bfloat162 r1 = __hmul2(
+            __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&u1), restore), scale2);
+        out[i * 2] = *reinterpret_cast<const uint32_t*>(&r0);
+        out[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&r1);
+    }
+    return uint4{out[0], out[1], out[2], out[3]};
+#endif
+}
+
+__device__ __forceinline__ uint4 fp8_e4m3x8_to_scaled_bf16x8_bits(
+        uint2 packed, float scale) {
+    return fp8_e4m3x8_to_scaled_bf16x8_bits_with_scale2(
+        packed, FLASH_MLA_FLOAT22BF162_RN(make_float2(scale, scale)));
+}
+
 static constexpr int kFp4LutReplicas = 32;
 static constexpr int kFp4LutEntries = 256 * kFp4LutReplicas;
 
@@ -806,7 +854,13 @@ struct KVCacheG2SFP8 {
             }
             #pragma unroll
             for (int tile = kTiles - 1; tile >= 0; --tile) {
-                fp8_to_bf16(raw(_, _, tile), expanded(_, _, tile), scale[tile]);
+                auto src = recast<uint2>(raw(_, _, tile));
+                auto dst = recast<uint4>(expanded(_, _, tile));
+                static_assert(size(src) == 2 && size(dst) == 2);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    dst[i] = fp8_e4m3x8_to_scaled_bf16x8_bits(src[i], scale[tile]);
+                }
                 cute::copy(r2s_wide, expanded(_, _, tile), r2s(_, _, tile));
             }
         } else {

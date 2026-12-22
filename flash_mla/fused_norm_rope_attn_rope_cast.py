@@ -224,10 +224,11 @@ def decode(
             Q permutation, RoPE and requantization for this input.
         k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 accepts 656-byte
             legacy rows or contiguous 576-byte E4M3 rows with native FP8 compute.
-            V4 uses 584-byte rows. Both require SM89, 8 or 64 query heads, disabled Q norm,
-            and num_per_channels=4096. V3.2 also accepts 0 for H64 with post-RoPE E4M3 Q,
-            576-byte E4M3 rows and no sink. V4.1 uses 528-byte rows by default or 512-byte rows
-            for native FP8 compute.
+            V4 uses 584-byte rows. Both require SM89, disabled Q norm and num_per_channels=4096.
+            Both support 8 or 64 query heads. V3.2 also supports 128 heads with BF16 Q,
+            656-byte rows and use_fp8_compute=False. V3.2 accepts 0 for num_per_channels
+            for H64 with post-RoPE E4M3 Q, 576-byte E4M3 rows and no sink.
+            V4.1 uses 528-byte rows by default or 512-byte rows for native FP8 compute.
             The page size is read from this tensor's second dimension, independently of topk.
             On SM80, torch.int8 selects INT8/INT4 and torch.float8_e4m3fn selects FP8/FP4.
             A torch.uint8 main cache uses FP8/FP4 when extra_k_cache has dtype torch.float8_e4m3fn,
