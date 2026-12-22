@@ -999,6 +999,477 @@ def test_dspark_extra_combines_normalization(heads):
     )
 
 
+def _v32_packed_raw(rows=64, fill=None, scales=None):
+    # V3.2 packs 512 E4M3 values, four FP32 scales and 64 BF16 RoPE values.
+    raw = torch.zeros((rows, 656), dtype=torch.uint8)
+    if fill is not None:
+        raw[:, :512] = fill
+    if scales is None:
+        scales = torch.ones(4, dtype=torch.float32)
+    raw[:, 512:528] = scales.view(torch.uint8)
+    return raw
+
+
+def _v32_packed_cache(raw):
+    return raw.cuda().view(torch.float8_e4m3fn).view(1, 64, 1, 656)
+
+
+def _v32_fused_decode_kwargs(q, cache, ids, scale):
+    cos_sin = torch.zeros((2, 64), dtype=torch.float32, device="cuda")
+    cos_sin[:, :32] = 1.
+    return dict(
+        enable_q_norm=False, rms_norm_eps=1e-6,
+        token_positions=torch.zeros(ids.size(0), device="cuda", dtype=torch.int32),
+        is_rope_neox_style=False, rope_dim=64, cos_sin_cache=cos_sin,
+        n_wv_group=q.size(1) // 8, num_per_channels=4096,
+        use_tma_aligned_col_major_sf=False, round_sf=False, use_packed_ue8m0=False,
+        q=q, k_cache=cache, indices_in_kvcache=ids, sm_scale=scale)
+
+
+@pytest.mark.parametrize("heads,batch,width", [
+    (8, 4, 2048), (16, 4, 2048), (32, 4, 2048), (64, 4, 2048), (128, 4, 2048),
+    (128, 1, 2048), (128, 5, 2048),  # Short cache and a native H128 split tail.
+    # H64 Sq=4. Exercise KV splits for one batch, a full-wave prefix with
+    # a split tail (40 and 80 queries), and a large all-direct grid.
+    (64, 1, 2048), (64, 6, 2048), (64, 10, 2048), (64, 20, 2048),
+    (64, 80, 2048), (128, 80, 2048), (64, 32, 512), (128, 32, 512),
+    (64, 32, 640), (128, 32, 640), (128, 32, 1088), (128, 32, 2112),
+])
+def test_v32_packed_sparse_mtp(heads, batch, width):
+    # Zero logits give an exact mean and log(count). Exercise the whole finite
+    # E4M3 range, 128-channel scales, split tails and complete-query launches.
+    sq = 4
+    codes = torch.arange(256, dtype=torch.uint8)
+    codes[(codes & 127) == 127] = 0
+    scales = torch.tensor([0.125, 1., 2., 256.], dtype=torch.float32)
+    raw = _v32_packed_raw(fill=codes.repeat(2), scales=scales)
+    # Invalid indices must not bring data from row zero into the accumulators.
+    raw[0, 512:528] = torch.full((4,), math.nan, dtype=torch.float32).view(torch.uint8)
+    cache = _v32_packed_cache(raw)
+    value = raw[0, :512].view(torch.float8_e4m3fn).float() * scales.repeat_interleave(128)
+    q = torch.zeros((batch, sq, heads, 576), device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((batch, sq, width), -1, dtype=torch.int32, device="cuda")
+    metadata, splits = flash_mla.get_mla_metadata()
+    for counts in ((0, 1, 63, 65), (width, 32, 64, 0), (1, 1, 1, 1)):
+        indices.fill_(-1)
+        if (heads == 128 and batch == 32) or (heads == 64 and width == 2048):
+            # All query tiles must mask invalid IDs, including the first
+            # row beyond the cache and both signed extremes.
+            indices[..., 1::4] = 64
+            indices[..., 2::4] = torch.iinfo(torch.int32).min
+            indices[..., 3::4] = torch.iinfo(torch.int32).max
+        for i, count in enumerate(counts):
+            slots = (torch.arange(count, device="cuda") * 127 + 11) % width
+            if count == 1:
+                slots.fill_((32, 64, 128, width - 1)[i])
+            indices[:, i, slots] = i + 1
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, cache, None, None, 512, metadata, splits,
+            is_fp8_kvcache=True, indices=indices)
+        for i, count in enumerate(counts):
+            expected = value if count else torch.zeros_like(value)
+            torch.testing.assert_close(out[:, i].float(), expected.cuda().expand_as(out[:, i]),
+                                       rtol=0.005, atol=0)
+            log_count = math.log(count) if count else math.inf
+            torch.testing.assert_close(lse[:, :, i], torch.full_like(lse[:, :, i], log_count))
+
+
+@pytest.mark.parametrize("heads,batch", [
+    (128, 2), (128, 4), (128, 10), (128, 14), (128, 32),
+    (64, 30), (64, 39),
+])
+def test_v32_packed_online_max(heads, batch):
+    # Each 32-token block selects one basis vector. Place peaks in different
+    # even and odd blocks for each head and change their order across replays.
+    # H128 Q56 also uses two H64 tiles. H64 Q120 and Q156 exercise direct
+    # queries with a partial and a complete final wave, respectively.
+    sq = 4
+    raw = _v32_packed_raw()
+    raw[:, :64] = torch.eye(64).to(torch.float8_e4m3fn).view(torch.uint8)
+    cache = _v32_packed_cache(raw)
+    q = torch.zeros((batch, sq, heads, 576), device="cuda", dtype=torch.bfloat16)
+    h = torch.arange(heads)
+    logits = torch.zeros(heads, 64)
+    logits[h, h % 32] = 2.5
+    logits[h, 32 + (h * 7) % 32] = 3 + (h % 5).float()
+    scale = 0.25
+    q[..., :64] = (logits / scale).cuda()
+    ids = torch.empty((batch, sq, 2048), device="cuda", dtype=torch.int32)
+    blocks = torch.arange(64, dtype=torch.int32).repeat(sq, 1)
+    ids.copy_(blocks.repeat_interleave(32, dim=1).cuda())
+    meta = flash_mla.get_mla_metadata()[0]
+    graph, (out, lse) = capture(lambda: flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, meta, softmax_scale=scale, is_fp8_kvcache=True, indices=ids))
+    for step in range(4 if heads == 64 else 3):
+        if step == 3:
+            # Only the first warpgroup overflows the speculative exp2 in
+            # the last B tile. The other 32 heads must keep their own sum.
+            # Replay the same graph with empty leading pairs and an empty row.
+            logits.zero_()
+            logits[:32, 63] = 128.
+            q[..., :64] = (logits / scale).cuda()
+            blocks = torch.arange(64, dtype=torch.int32).repeat(sq, 1)
+            blocks[1, :60] = -1
+            blocks[2, :-1] = -1
+            blocks[3] = -1
+            ids.copy_(blocks.repeat_interleave(32, dim=1).cuda())
+        elif step:
+            blocks = blocks.roll(13, dims=1)
+            blocks[1, 1::3] = -1
+            blocks[2, ::4] = torch.iinfo(torch.int32).max
+            blocks[3] = -1
+            ids.copy_(blocks.repeat_interleave(32, dim=1).cuda())
+        graph.replay()
+        torch.cuda.synchronize()
+        valid = (blocks >= 0) & (blocks < 64)
+        counts = torch.zeros(sq, 64).scatter_add_(1, blocks.clamp(0, 63).long(), valid.float() * 32)
+        scores = logits[None] + counts[:, None].log()
+        ref = scores.softmax(-1).nan_to_num()
+        expected_lse = scores.logsumexp(-1).T.masked_fill(~valid.any(-1), math.inf)
+        torch.testing.assert_close(out[..., :64].float(), ref.cuda().expand_as(out[..., :64]),
+                                   rtol=0.012, atol=2e-5)
+        assert (out[..., 64:] == 0).all()
+        torch.testing.assert_close(lse, expected_lse.cuda().expand_as(lse), rtol=1e-5, atol=1e-5)
+
+
+def _make_v32_fused(q, raw, ids, scale=1.):
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    tokens, heads = ids.size(0), q.size(0)
+    cache = raw.cuda().view(-1, 65, 1, 656)[:, :64]
+    projected = q.view(heads, 36, 16).transpose(0, 1).reshape_as(q)
+    kwargs = _v32_fused_decode_kwargs(
+        projected.repeat(tokens, 1, 1).cuda(), cache, ids, scale)
+
+    def run():
+        out, sf, lse = decode(**kwargs)
+        # The fused output stores 32-channel strips interleaved across eight heads.
+        packed = (out.view(torch.float8_e4m3fn).float() * sf).view(tokens, heads // 8, 16, 8, 32)
+        return packed.transpose(2, 3).reshape(tokens, heads, 512), sf, lse
+
+    return run
+
+
+@pytest.mark.parametrize("heads,tokens", [(64, 128), (128, 128), (128, 3)])
+@pytest.mark.parametrize("q_exp,kv_exp,scale", [
+    (0, 36, 1. / 24), (36, 0, 1. / 24), (0, 32, (1. + 2. ** -23) * math.log(2.)),
+])
+def test_v32_packed_large_logits(heads, tokens, q_exp, kv_exp, scale):
+    # A fused multiply-subtract against a separately rounded maximum leaves
+    # +/-192 or +/-128. Test both signs, including ties across separate panels.
+    pages = 25 if tokens == 3 else 1  # Force the fused H128 split for three queries.
+    raw = _v32_packed_raw(65 * pages, scales=torch.tensor([2. ** kv_exp, 1., 1., 1.], dtype=torch.float32))
+    raw[:2, 0] = raw[1, 1] = 0x3a  # E4M3 1.25
+    q = torch.zeros((heads, 576), dtype=torch.bfloat16)
+    q[:, 0] = 2. ** q_exp
+    q[heads // 2:, 0] *= -1
+    ids = torch.full((tokens, 2048), -1, dtype=torch.int32, device="cuda")
+    ids[::2, 0] = ids[1::2, 1151] = 0
+    ids[2::4, -1] = 1
+    ids[3::4] = 0
+    ids[3::4, 1024:] = 1
+
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q.repeat(tokens, 1, 1, 1).cuda(), _v32_packed_cache(raw[:64]), None, None, 512,
+        *flash_mla.get_mla_metadata(), softmax_scale=scale, is_fp8_kvcache=True, indices=ids[:, None])
+    values, sf, fused_lse = _make_v32_fused(q, raw, ids, scale)()
+    value = 1.25 * 2. ** kv_exp
+    expected = torch.zeros_like(values)
+    expected[..., 0] = value
+    expected[2::4, :, 1] = expected[3::4, :, 1] = value / 2
+    # Equal scores give a uniform mean. log(count) is below one FP32 ULP here.
+    ref_lse = (q[:, 0].double() * value * scale).float().cuda().expand(tokens, heads)
+    for result, stats in ((out[:, 0].float(), lse), (values, fused_lse)):
+        torch.testing.assert_close(stats.reshape(tokens, heads), ref_lse, rtol=1e-6, atol=0)
+        torch.testing.assert_close(result, expected, rtol=2e-6, atol=0)
+    torch.testing.assert_close(sf, torch.full_like(sf, value / 448.), rtol=2e-6, atol=0)
+
+
+@pytest.mark.parametrize("width", [1152, 2048])
+def test_v32_packed_h128_complete_pairs(width):
+    # Only full pairs of K32 tiles can skip the mask. Empty pairs beyond the
+    # last key are irrelevant, but holes and a half-empty final pair matter.
+    tokens, heads = 117, 128
+    raw = _v32_packed_raw(65, fill=0x38)
+    q = torch.zeros((heads, 576), dtype=torch.bfloat16)
+    ids = torch.zeros((tokens, width), device="cuda", dtype=torch.int32)
+    ids[1::6, 1152:] = -1
+    ids[2::6, 1120:] = -1
+    ids[3::6, 512] = -1
+    ids[4::6, 64:128] = 64
+    ids[5::6, 1151:] = -1
+    counts = ((ids >= 0) & (ids < 64)).sum(1)
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q.repeat(tokens, 1, 1, 1).cuda(), _v32_packed_cache(raw[:64]), None, None, 512,
+        *flash_mla.get_mla_metadata(), softmax_scale=1. / 24, is_fp8_kvcache=True, indices=ids[:, None])
+    values, _, fused_lse = _make_v32_fused(q, raw, ids, 1. / 24)()
+    for result, stats in ((out, lse), (values, fused_lse)):
+        ref_lse = counts.float().log()[:, None].expand(tokens, heads)
+        torch.testing.assert_close(stats.reshape(tokens, heads), ref_lse, rtol=0, atol=3e-6)
+        torch.testing.assert_close(result, torch.ones_like(result), rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("heads,tokens", [(64, 117), (128, 3), (128, 19), (128, 20), (128, 117)])
+def test_v32_packed_fused_group_scales(heads, tokens):
+    # Select one key per WV group. Both the peak and 448 / peak are
+    # representable in E4M3, with distinct scales across the two H64 halves.
+    # H128 uses split-K for three queries and mixed scheduling for 20.
+    # The latter requires more than 512 cache rows per query.
+    pages = tokens * 8 + 1 if tokens in (3, 20) else 1
+    raw = _v32_packed_raw(pages * 65)
+    keys = raw[(pages - 1) * 65:]
+    num_groups = heads // 8
+    groups = torch.arange(num_groups)
+    keys[groups, groups] = 0x38
+    peaks = torch.where(groups < 8, 2., 1.75) * 2. ** (groups % 8)
+    keys[groups, (groups + 1) * (512 // num_groups) - 1] = peaks.to(torch.float8_e4m3fn).view(torch.uint8)
+    q = torch.zeros((heads, 576), dtype=torch.bfloat16)
+    logits = 128. + torch.arange(heads, dtype=torch.float32)
+    q[torch.arange(heads), torch.arange(heads) // 8] = logits.bfloat16()
+    repeats = 2048 // num_groups
+    ids = (groups + (pages - 1) * 64).int().cuda().repeat_interleave(repeats).repeat(tokens, 1)
+    values, sf, lse = _make_v32_fused(q, raw, ids)()
+    torch.testing.assert_close(sf, (peaks / 448).cuda()[None, :, None].expand_as(sf))
+    expected = keys[:num_groups, :512].view(torch.float8_e4m3fn).float().cuda()
+    torch.testing.assert_close(values, expected.repeat_interleave(8, dim=0).expand_as(values),
+                               rtol=0.01, atol=0)
+    torch.testing.assert_close(lse, (logits + math.log(repeats)).cuda().expand_as(lse))
+
+
+def test_v32_packed_fused_last_panel():
+    # Tile 15 lands in KV bank 0. Only WG1 raises its max there, while WG0
+    # can already be publishing FP8 peaks. Both still need the same V rows.
+    tokens, topk = 117, 1024
+    raw = _v32_packed_raw(65)
+    raw[0, :128] = 0x38  # 1.0
+    raw[1, :128] = 0x40  # 2.0
+    raw[0, 128] = raw[1, 129] = 0x38
+    q = torch.zeros((64, 576), dtype=torch.bfloat16)
+    q[:32, 128] = q[32:, 129] = 128.
+    ids = torch.zeros((tokens, topk), dtype=torch.int32, device="cuda")
+    ids[:, -64:-62] = 1
+    run = _make_v32_fused(q, raw, ids)
+    expected = raw[:2, :512].view(torch.float8_e4m3fn).float().repeat_interleave(32, dim=0).cuda()
+    expected_lse = 128. + torch.tensor([topk - 2, 2], dtype=torch.float32).log().repeat_interleave(32).cuda()
+    expected_sf = expected[::8].amax(dim=-1, keepdim=True) / 448.
+    for _ in range(32):
+        values, sf, lse = run()
+        torch.testing.assert_close(values, expected.expand_as(values), rtol=0, atol=0)
+        torch.testing.assert_close(sf, expected_sf.expand_as(sf))
+        torch.testing.assert_close(lse, expected_lse.expand_as(lse))
+
+
+@pytest.mark.parametrize("heads,tokens,page", [
+    (8, 48, 64), (8, 128, 64), (64, 16, 64), (64, 19, 128), (64, 20, 64),
+    (64, 40, 64), (64, 45, 128), (64, 48, 64), (64, 80, 64), (64, 85, 64),
+    (64, 320, 64), (64, 128, 128), (128, 117, 64),
+    (128, 20, 64), (128, 21, 64), (128, 22, 64), (128, 23, 64),
+])
+def test_v32_packed_fused_decode(heads, tokens, page):
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    # Padded pages, all-masked rows, and valid entries crossing a tile boundary.
+    # Reserve enough pages to exercise both H64 and H128 tail scheduling.
+    mixed = page == 64 and ((heads == 64 and tokens in (48, 85)) or (heads == 128 and 20 <= tokens <= 23))
+    pages = tokens * 8 + int(heads == 128) if mixed else 2
+    cache = torch.zeros((pages, page + 1, 1, 656), dtype=torch.uint8, device="cuda")
+    cache[..., :512] = 0x38  # E4M3 1.0
+    cache[..., 512:528] = torch.ones(4, device="cuda", dtype=torch.float32).view(torch.uint8)
+    ids = torch.full((tokens, 2048), -1, device="cuda", dtype=torch.int32)
+    ids[1::2, 3:3 + 65 * 31:31] = torch.arange(65, device="cuda", dtype=torch.int32)
+    # A single live key at and around each tile boundary must survive tail trimming.
+    for row, slot in enumerate((31, 32, 63, 64, 127, 128, 2047), start=1):
+        ids[2 * row, slot] = page
+    if mixed:
+        # Give each tail row a distinct denominator, including one empty row.
+        prefix = tokens - (39 - tokens) // 3 if heads == 128 else tokens // 39 * 39
+        ids[prefix:] = -1
+        for i in range(1, tokens - prefix):
+            ids[prefix + i, -i:] = pages * page - 1
+        if heads == 128:
+            # Mix long and short rows. The sampled index can be a hole and
+            # must not truncate valid keys in the final partition.
+            ids[1::3, 1023] = page
+            ids[2::3, 1023] = -1
+            ids[2::3, -1] = pages * page - 1
+    q = torch.zeros((tokens, heads, 576), device="cuda", dtype=torch.bfloat16)
+    raw, sf, lse = decode(**_v32_fused_decode_kwargs(
+        q, cache[:, :page], ids, 576 ** -0.5))
+    out = raw.view(torch.float8_e4m3fn).float() * sf
+    count = (ids >= 0).sum(dim=1).float()
+    expected = (count > 0).float()[:, None, None]
+    torch.testing.assert_close(out, expected.expand_as(out), rtol=0.01, atol=0)
+    log_count = torch.where(count > 0, count.log(), math.inf)
+    torch.testing.assert_close(lse, log_count[:, None].expand_as(lse))
+
+
+@pytest.mark.parametrize("heads,batch,width,scale", [
+    (64, 1, 2048, None), (64, 120, 2048, None), (64, 120, 640, None),
+    (64, 117, 1024, None), (128, 80, 2048, None),
+    (64, 117, 1024, 2.),  # Above the long kernel's scale limit, force H64 direct.
+])
+def test_v32_packed_preserves_fp8_nan(heads, batch, width, scale):
+    # E4M3FN NaN encodings (0x7f and 0xff) in a valid KV row must propagate.
+    raw = _v32_packed_raw(fill=0x38)
+    raw[1, 0] = 0x7f     # +NaN
+    raw[1, 5] = 0xff     # -NaN
+    raw[1, 256] = 0x7f   # +NaN in high half
+    cache = _v32_packed_cache(raw)
+    q = torch.zeros((batch, 1, heads, 576), device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((batch, 1, width), -1, dtype=torch.int32, device="cuda")
+    indices[:, 0, 0] = 1
+    if batch > 1:
+        indices[-1, 0, 0] = -1  # Empty row with the same LSE sentinel.
+    metadata, splits = flash_mla.get_mla_metadata()
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, metadata, splits,
+        softmax_scale=scale, is_fp8_kvcache=True, indices=indices)
+    assert torch.isposinf(lse).all()
+    if batch > 1:
+        assert (out[-1] == 0).all()
+        out = out[:-1]
+    for col in (0, 5, 256):
+        assert torch.isnan(out[..., col]).all()
+
+
+@pytest.mark.parametrize("heads,batch,scale", [
+    (64, 1, 1.), (128, 1, 2.),  # Generic split-K and packed H128 WG.
+    (128, 7, 1.), (128, 11, 1.),  # Native H128 split, including the last small grid.
+    (64, 40, 1.), (128, 20, 1.), (128, 23, 1.),  # Whole-query prefix and split tail.
+])
+def test_v32_packed_mixed_nan_splits(heads, batch, scale):
+    raw = _v32_packed_raw(fill=0x38)
+    raw[1, 0] = 0x7f
+    cache = _v32_packed_cache(raw)
+    q = torch.zeros((batch, 1, heads, 576), dtype=torch.bfloat16, device="cuda")
+    ids = torch.full((batch, 1, 2048), -1, dtype=torch.int32, device="cuda")
+    ids[..., 0] = 0
+    metadata, splits = flash_mla.get_mla_metadata()
+    # Move the NaN key from the same tile to a separate split. Both must
+    # invalidate the row, whereas a genuinely empty split contributes zero.
+    for pos in (63, 2047, None):
+        ids[..., 1:] = -1
+        if pos is not None:
+            ids[..., pos] = 1
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, cache, None, None, 512, metadata, splits,
+            softmax_scale=scale, is_fp8_kvcache=True, indices=ids)
+        if pos is None:
+            assert (out == 1).all()
+            torch.testing.assert_close(lse, torch.zeros_like(lse))
+        else:
+            assert torch.isnan(out).all()
+            assert torch.isposinf(lse).all()
+
+
+@pytest.mark.parametrize("offset", [1, 2, 4, 8])
+def test_v32_packed_output_alignment(offset):
+    # A contiguous view can still start on an unaligned BF16 element.
+    q = torch.zeros((7, 1, 128, 576), dtype=torch.bfloat16, device="cuda")
+    cache = _v32_packed_cache(_v32_packed_raw(fill=0x38))
+    ids = torch.zeros((7, 1, 2048), dtype=torch.int32, device="cuda")
+    buf = q.new_full((7 * 128 * 512 + 16,), -1.)
+    out = buf[offset:offset + 7 * 128 * 512].view(7, 1, 128, 512)
+
+    def decode():
+        return flash_mla.flash_mla_with_kvcache(
+            q, cache, None, None, 512, *flash_mla.get_mla_metadata(),
+            is_fp8_kvcache=True, indices=ids, out=out)
+
+    if out.data_ptr() % 16:
+        with pytest.raises(RuntimeError, match="16-byte-aligned"):
+            decode()
+        assert (buf == -1).all()
+    else:
+        actual, _ = decode()
+        assert actual.data_ptr() == out.data_ptr()
+        assert (out == 1).all()
+        assert (buf[:offset] == -1).all() and (buf[-8:] == -1).all()
+
+
+@pytest.mark.parametrize("scale", [0., -0.125])
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_v32_packed_nonpositive_scale(scale, with_sink):
+    # Two live keys, holes, a truncated row and an empty row. Large logits
+    # force the maximum to be taken after applying a negative scale.
+    raw = _v32_packed_raw()
+    raw[0, :512], raw[1, :512] = 0x38, 0x40
+    cache = _v32_packed_cache(raw)
+    q = torch.zeros((3, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = torch.tensor([1., -1., 1024., -1024.], device="cuda").repeat(16)
+    ids = torch.full((3, 1, 256), -1, dtype=torch.int32, device="cuda")
+    ids[..., 0], ids[..., -1] = 0, 1
+    lengths = torch.tensor([256, 1, 0], dtype=torch.int32, device="cuda")
+    sink = torch.zeros(64, dtype=torch.float32, device="cuda") if with_sink else None
+    metadata, splits = flash_mla.get_mla_metadata()
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, metadata, splits, softmax_scale=scale,
+        is_fp8_kvcache=True, indices=ids, topk_length=lengths, attn_sink=sink)
+    x = q[0, 0, :, 0].float() * scale
+    log_z = torch.stack((torch.logaddexp(x, 2 * x), x, torch.full_like(x, math.inf)))
+    expected = torch.stack((1 + x.sigmoid(), torch.ones_like(x), torch.zeros_like(x)))
+    if with_sink:
+        expected *= log_z.sigmoid()
+    torch.testing.assert_close(lse.squeeze(-1), log_z, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(out[:, 0].float(), expected[..., None].expand_as(out[:, 0]),
+                               rtol=0.005, atol=1e-6)
+
+
+@pytest.mark.parametrize("topk", [256, 2048])
+@pytest.mark.parametrize("heads", [64, 128])
+def test_v32_packed_fused_split_masking(topk, heads):
+    # Generic and head-split FP8 output both zero invalid rows.
+    raw = _v32_packed_raw(65)
+    raw[0, :512], raw[1, :512] = 0x38, 0x40
+    raw[2, 0] = 0xff
+    q = torch.zeros((heads, 576), dtype=torch.bfloat16)
+    q[:, 0] = 1.
+    ids = torch.full((3, topk), -1, dtype=torch.int32, device="cuda")
+    ids[:2, 0], ids[0, -1], ids[1, -1] = 0, 1, 2
+    for scale in (0., -0.125, 1.):
+        values, sf, lse = _make_v32_fused(q, raw, ids, scale)()
+        expected = 1. + 1. / (1. + math.exp(-scale))
+        torch.testing.assert_close(values[0], torch.full_like(values[0], expected), rtol=0.005, atol=0)
+        torch.testing.assert_close(lse[0], torch.full_like(lse[0], scale + math.log1p(math.exp(scale))))
+        assert torch.isfinite(sf).all()
+        assert (values[1:] == 0).all()
+        assert torch.isposinf(lse[1:]).all()
+
+
+@pytest.mark.parametrize("heads,tokens,topk", [
+    (64, 117, 1024), (64, 120, 640), (128, 117, 1024),
+])
+def test_v32_packed_tiny_scale_masking(heads, tokens, topk):
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    # With sm_scale = ln(2) / 8192, scaling a finite mask before comparing
+    # against MAX_INIT_VAL_SM (-1e30) would leak masked keys. Verify both
+    # all-masked rows (lse == +inf) and single-valid rows on unfused and fused.
+    sm_scale = math.log(2.0) / 8192.0
+    raw = _v32_packed_raw(65, fill=0x38)
+    cache_unfused = _v32_packed_cache(raw[:64])
+    q = torch.zeros((tokens, 1, heads, 576), device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((tokens, 1, topk), -1, dtype=torch.int32, device="cuda")
+    indices[1::2, 0, 7] = 1
+    metadata, splits = flash_mla.get_mla_metadata()
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache_unfused, None, None, 512, metadata, splits,
+        softmax_scale=sm_scale, is_fp8_kvcache=True, indices=indices)
+    assert torch.isposinf(lse[0::2]).all()
+    torch.testing.assert_close(out[0::2].float(), torch.zeros_like(out[0::2].float()))
+    torch.testing.assert_close(lse[1::2], torch.zeros_like(lse[1::2]))
+    torch.testing.assert_close(out[1::2].float(), torch.ones_like(out[1::2].float()), rtol=0.01, atol=0)
+
+    cache_fused = raw.cuda().view(1, 65, 1, 656)[:, :64]
+    out_fp8, sf, lse_f = decode(**_v32_fused_decode_kwargs(
+        q.squeeze(1), cache_fused, indices.squeeze(1), sm_scale))
+    assert torch.isposinf(lse_f[0::2]).all()
+    torch.testing.assert_close(lse_f[1::2], torch.zeros_like(lse_f[1::2]))
+    out_f = out_fp8.view(torch.float8_e4m3fn).float() * sf
+    torch.testing.assert_close(out_f[0::2], torch.zeros_like(out_f[0::2]))
+    torch.testing.assert_close(out_f[1::2], torch.ones_like(out_f[1::2]), rtol=0.01, atol=0)
+
+
 @pytest.mark.parametrize("dim", [512, 576])
 def test_packed_cache_preserves_legacy_dispatch(dim):
     # Packed caches expose E4M3 too, but include scales/rope beyond Q's dimension.

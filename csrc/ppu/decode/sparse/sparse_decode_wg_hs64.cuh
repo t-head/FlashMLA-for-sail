@@ -26,6 +26,7 @@
 #include <cutlass/numeric_types.h>
 
 #include "decode/sparse/sparse_decode_wg.h"
+#include "decode/sparse/v32_compact.cuh"
 #include "kerutils/host/hardware_info.h"
 #include "kerutils/common/common.h"
 #include "kerutils/common/api_compat.h"
@@ -229,7 +230,8 @@ inline constexpr Hs64V32OddPolicy kHs64V32OddPolicy<T, std::void_t<decltype(T::k
 
 template<typename T>
 inline constexpr bool kHs64FusedDirectQueries = [] {
-    if constexpr (Hs64HasFusedHooks<T>::value) return T::kFusedDirectQueries;
+    if constexpr (Hs64HasFusedHooks<T>::value || kHs64V32NativeSwa<T>)
+        return T::kFusedDirectQueries;
     return false;
 }();
 
@@ -381,7 +383,8 @@ inline constexpr bool kHs64LocalOddLow =
 template <typename T>
 inline constexpr bool kHs64DirectPeerMax =
     ((kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles) ||
-     (!Hs64HasFusedHooks<T>::value && !T::kIsPrefill && T::kArch == 89 && T::kHeadDim == 576));
+     ((!Hs64HasFusedHooks<T>::value || kHs64V32PackedEven<T>) &&
+      !T::kIsPrefill && T::kArch == 89 && T::kHeadDim == 576));
 
 enum class Hs64BarrierScope : unsigned { Rendezvous = 0, Shared = 15 };
 
@@ -943,7 +946,8 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
     const int cute_idx = idx_in_warpgroup % T::kMmaThreads;
     // Per-warp uniform index via read_firstlane (no register spill, unlike
     // __builtin_ppu_to_uniform_b32). Shared by the Q and K/V copy slices.
-    using QkCopyIndex = std::conditional_t<T::kArch == 80, unsigned, int>;
+    using QkCopyIndex = std::conditional_t<
+        T::kArch == 80 || kHs64V32PackedEven<T>, unsigned, int>;
     const QkCopyIndex warp_base = __ppu_read_firstlane(
         static_cast<QkCopyIndex>(idx_in_warpgroup) / QkCopyIndex(32));
     // Q is M-partitioned: fold the N-warp into kAtomLayoutM.
@@ -1268,7 +1272,8 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm_high4_tail(
     static_assert(T::kUseEvenHighBank);
     typename T::TiledMma tiled_mma;
     const int cute_idx = idx_in_warpgroup % T::kMmaThreads;
-    using QkCopyIndex = std::conditional_t<T::kArch == 80, unsigned, int>;
+    using QkCopyIndex = std::conditional_t<
+        T::kArch == 80 || kHs64V32PackedEven<T>, unsigned, int>;
     const QkCopyIndex warp_base = __ppu_read_firstlane(
         static_cast<QkCopyIndex>(idx_in_warpgroup) / QkCopyIndex(32));
     const QkCopyIndex cute_warp_Q =
@@ -1512,6 +1517,7 @@ __forceinline__ __device__ void warpgroup_cooperative_pv_gemm_remoteP(
         CUTE_STATIC_ASSERT_V(size<2>(cV0) == _1{});
 
         constexpr bool kLoadPFirst = T::kArch == 80 ||
+            (kHs64V32PackedEven<T> && !Hs64HasFusedHooks<T>::value) ||
             (kHs64PrefillGroupedQueries<T> && T::kHasExtraKTile);
         auto load0 = [&](auto k) {
             if constexpr (kLoadPFirst) {
@@ -1891,29 +1897,43 @@ __forceinline__ __device__ Wg0SoftmaxSums wg0_bunch_0_uniform_geometry(
                                   r_valid[k*2], r_valid[k*2+1]);
         }
     }
-    // For SM89 Prefill D576, both rows publish their independent partial
-    // maxima before one cross-N rendezvous. The row-wise exp/P math below is
-    // unchanged; D512 and all Decode instances retain their original path.
+    // SM89 D576 prefill and packed V3.2 decode can publish both rows
+    // before a single cross-N rendezvous. Keep the two softmax updates
+    // independent so score rounding and online rescaling stay unchanged.
     constexpr bool kFusedCrossNMax =
-        T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
+        (T::kIsPrefill || kHs64V32PackedEven<T>) && T::kArch == 89 && T::kHasExtraKTile &&
         T::kIsCrossCut;
+    // Apply masking after score scaling on packed V3.2 decode so arbitrarily
+    // small softmax scales cannot lift masked entries above MAX_INIT_VAL_SM.
+    constexpr bool kPostScaleMask = kHs64V32PackedEven<T>;
     float fused_cur_max[2];
     if constexpr (kFusedCrossNMax) {
         const int warp_n_idx = softmax_warp / T::kAtomLayoutM;
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
             const int row_idx = row_of(local_row_idx);
-            float cur_max = MAX_INIT_VAL;
+            float cur_max = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
+            // Two independent max chains hide part of the local reduction
+            // latency. Merge within this row before the existing shuffles.
+            float cur_max_alt = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
             CUTLASS_PRAGMA_UNROLL
             for (int i = local_row_idx ? 2 : 0; i < size(rP0); i += 4) {
                 const int rv_base = (i / 4) * 2;
-                hs64_acc<T>(rP0, i) = r_valid[rv_base]
-                    ? hs64_acc<T>(rP0, i) : MAX_INIT_VAL;
-                hs64_acc<T>(rP0, i + 1) = r_valid[rv_base + 1]
-                    ? hs64_acc<T>(rP0, i + 1) : MAX_INIT_VAL;
-                cur_max = max(cur_max, max(hs64_acc<T>(rP0, i),
-                                            hs64_acc<T>(rP0, i + 1)));
+                if constexpr (kPostScaleMask) {
+                    hs64_acc<T>(rP0, i) = r_valid[rv_base]
+                        ? hs64_acc<T>(rP0, i) * scale_softmax_log2 : -INFINITY;
+                    hs64_acc<T>(rP0, i + 1) = r_valid[rv_base + 1]
+                        ? hs64_acc<T>(rP0, i + 1) * scale_softmax_log2 : -INFINITY;
+                } else {
+                    hs64_acc<T>(rP0, i) = r_valid[rv_base]
+                        ? hs64_acc<T>(rP0, i) : MAX_INIT_VAL;
+                    hs64_acc<T>(rP0, i + 1) = r_valid[rv_base + 1]
+                        ? hs64_acc<T>(rP0, i + 1) : MAX_INIT_VAL;
+                }
+                float& acc = (kHs64V32PackedEven<T> && ((i / 4) & 1)) ? cur_max_alt : cur_max;
+                acc = max(acc, max(hs64_acc<T>(rP0, i), hs64_acc<T>(rP0, i + 1)));
             }
+            if constexpr (kHs64V32PackedEven<T>) cur_max = max(cur_max, cur_max_alt);
             cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 1));
             cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
             fused_cur_max[local_row_idx] = cur_max;
@@ -1994,7 +2014,9 @@ __forceinline__ __device__ Wg0SoftmaxSums wg0_bunch_0_uniform_geometry(
         }
 
         // Update sM and sL
-        cur_max *= scale_softmax_log2;
+        if constexpr (!kPostScaleMask) {
+            cur_max *= scale_softmax_log2;
+        }
         float new_max;
         float scale_for_old;
         if constexpr (T::kUsePv2x4) {
@@ -2014,8 +2036,13 @@ __forceinline__ __device__ Wg0SoftmaxSums wg0_bunch_0_uniform_geometry(
         float cur_sum = 0;
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rP0); i += 4) {
-            hs64_acc<T>(rP0, i) = exp2f(hs64_acc<T>(rP0, i)*scale_softmax_log2 - new_max);
-            hs64_acc<T>(rP0, i+1) = exp2f(hs64_acc<T>(rP0, i+1)*scale_softmax_log2 - new_max);
+            if constexpr (kPostScaleMask) {
+                hs64_acc<T>(rP0, i) = exp2f(hs64_acc<T>(rP0, i) - new_max);
+                hs64_acc<T>(rP0, i+1) = exp2f(hs64_acc<T>(rP0, i+1) - new_max);
+            } else {
+                hs64_acc<T>(rP0, i) = exp2f(hs64_acc<T>(rP0, i)*scale_softmax_log2 - new_max);
+                hs64_acc<T>(rP0, i+1) = exp2f(hs64_acc<T>(rP0, i+1)*scale_softmax_log2 - new_max);
+            }
             hs64_acc<T>(rPb, i) = (typename T::InputT)hs64_acc<T>(rP0, i);
             hs64_acc<T>(rPb, i+1) = (typename T::InputT)hs64_acc<T>(rP0, i+1);
             cur_sum += hs64_acc<T>(rP0, i) + hs64_acc<T>(rP0, i+1);
@@ -2036,15 +2063,12 @@ __forceinline__ __device__ Wg0SoftmaxSums wg0_bunch_0_uniform_geometry(
 template <
     typename T,
     bool IS_BLK0_LAST,
-    bool IS_BLK1_LAST,
-    bool IS_BLK2_LAST,
     typename Engine0, typename Layout0,
     typename Engine1, typename Layout1,
     typename Engine2, typename Layout2,
     typename Engine3, typename Layout3,
     typename Engine4, typename Layout4,
-    typename Engine5, typename Layout5,
-    typename EngineVI, typename LayoutVI>
+    typename Engine5, typename Layout5>
 __forceinline__ __device__ auto wg1_bunch_0(
     Tensor<Engine0, Layout0> &rP1b,	// ((2, 2, 8), 1, 1)
     Tensor<Engine1, Layout1> &sScale1, // (BLOCK_SIZE_M)
@@ -2054,12 +2078,8 @@ __forceinline__ __device__ auto wg1_bunch_0(
     Tensor<Engine4, Layout4> const &sScale0, // (BLOCK_SIZE_M)
     Tensor<Engine5, Layout5> &rP1,           // ((2, 2, 8), 1, 1)
     float scale_softmax_log2,
-    int start_token_idx,
     int idx_in_warpgroup,
-    Tensor<EngineVI, LayoutVI> &smem_valid_indices,
-    int valid_indices_buf,
-    float* smem_cross_n_reduction,
-    float r_cur_max_in[2] = nullptr)  // if non-null, skip mask+max (pre-computed)
+    const float (&r_cur_max)[2])
 {
     Wg1ScaleCache cache;
     const bool is_primary_n_warp =
@@ -2084,77 +2104,7 @@ __forceinline__ __device__ auto wg1_bunch_0(
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
 
-        float cur_max;
-        if (r_cur_max_in) {
-            cur_max = r_cur_max_in[local_row_idx];
-        } else {
-            // Preload smem_valid_indices into registers.
-            // Cross-cut: each N-warp only needs its own 16 cols -> 4 values.
-            int lane4 = idx_in_warpgroup % 4;
-            int r_valid[T::kIsCrossCut ? (T::kBlockN/16*2) : 8];
-            if constexpr (T::kIsCrossCut) {
-                int warp_n_idx = (idx_in_warpgroup / 32) / T::kAtomLayoutM;
-                constexpr int NCG = T::kBlockN / 16;   // column groups: 2 (N32) / 4 (N64)
-                #pragma unroll
-                for (int cg = 0; cg < NCG; cg++) {
-                    int base = (cg / 2) * 32 + warp_n_idx * 16 + (cg % 2) * 8 + lane4 * T::kScoreLaneStride;
-                    hs64_load_valid_pair<T>(smem_valid_indices, valid_indices_buf, base,
-                                          r_valid[cg*2], r_valid[cg*2+1]);
-                }
-            } else {
-                #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    int base = (k * 8 + lane4 * T::kScoreLaneStride) % T::kBlockN;
-                    hs64_load_valid_pair<T>(smem_valid_indices, valid_indices_buf, base,
-                                          r_valid[k*2], r_valid[k*2+1]);
-                }
-            }
-            // Mask, and get row-wise max
-            cur_max = MAX_INIT_VAL;
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
-                if constexpr (IS_BLK0_LAST) {
-                    hs64_acc<T>(rP1, i) = hs64_acc<T>(rP1, i+1) = MAX_INIT_VAL;
-                } else if constexpr (T::kIsCrossCut) {
-                    int g = i / 4;
-                    int rv_base = g * 2;
-                    hs64_acc<T>(rP1, i)   = r_valid[rv_base]     ? hs64_acc<T>(rP1, i)   : MAX_INIT_VAL;
-                    hs64_acc<T>(rP1, i+1) = r_valid[rv_base + 1] ? hs64_acc<T>(rP1, i+1) : MAX_INIT_VAL;
-                } else {
-                    int k_base = ((i/4) % 4) * 2;
-                    hs64_acc<T>(rP1, i)   = r_valid[k_base]     ? hs64_acc<T>(rP1, i)   : MAX_INIT_VAL;
-                    hs64_acc<T>(rP1, i+1) = r_valid[k_base + 1] ? hs64_acc<T>(rP1, i+1) : MAX_INIT_VAL;
-                }
-                cur_max = max(cur_max, max(hs64_acc<T>(rP1, i), hs64_acc<T>(rP1, i+1)));
-            }
-
-            cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 1));
-            cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
-
-            // Cross-N-warp max reduction (4,2): merge the two N-warps' partials.
-            if constexpr (T::kIsCrossCut) {
-                int warp_n_idx = (idx_in_warpgroup / 32) / T::kAtomLayoutM;
-                if (idx_in_warpgroup % 4 == 0) {
-                    smem_cross_n_reduction[((int)(threadIdx.x >> 8) * 2 + warp_n_idx) * T::kBlockM + row_idx] = cur_max;
-                }
-                {
-                    int _wm = (idx_in_warpgroup / 32) % T::kAtomLayoutM;
-                    int _bar_id = 7 + (int)(threadIdx.x >> 8) * 4 + _wm;
-                    cutlass::arch::NamedBarrier::sync(
-                        64, static_cast<cutlass::arch::ReservedNamedBarriers>(_bar_id));
-                }
-                if (idx_in_warpgroup % 4 == 0) {
-                    float partner_max = smem_cross_n_reduction[((int)(threadIdx.x >> 8) * 2 + (1 - warp_n_idx)) * T::kBlockM + row_idx];
-                    cur_max = max(cur_max, partner_max);
-                }
-                {
-                    int lane = threadIdx.x & 31;
-                    cur_max = __shfl_sync(0xffffffff, cur_max, (lane / 4) * 4);
-                }
-            }
-            cur_max *= scale_softmax_log2;
-        }
-
+        const float cur_max = r_cur_max[local_row_idx];
         float new_max;
         float scale_for_old;
         if constexpr (T::kUsePv2x4) {
@@ -2177,7 +2127,7 @@ __forceinline__ __device__ auto wg1_bunch_0(
         if constexpr (!IS_BLK0_LAST) {
             CUTLASS_PRAGMA_UNROLL
             for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
-                if constexpr (T::kUsePv2x4) {
+                if constexpr (T::kUsePv2x4 || kHs64V32PackedEven<T>) {
                     hs64_acc<T>(rP1, i) = exp2f(hs64_acc<T>(rP1, i) - new_max);
                     hs64_acc<T>(rP1, i + 1) = exp2f(hs64_acc<T>(rP1, i + 1) - new_max);
                 } else {
@@ -2318,18 +2268,24 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut(
     // Publish both rows before the caller's existing CTA bar1.
 
     int row_idx0 = get_AorC_row_idx<T::kAtomLayoutM>(0, idx_in_warpgroup);
+    constexpr bool kPostScaleMask = kHs64V32PackedEven<T>;
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = row_idx0 + local_row_idx * 8;
-        float cur_max = MAX_INIT_VAL;
+        float cur_max = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
             if constexpr (IS_BLK0_LAST) {
-                hs64_acc<T>(rP1, i) = hs64_acc<T>(rP1, i + 1) = MAX_INIT_VAL;
+                hs64_acc<T>(rP1, i) = hs64_acc<T>(rP1, i + 1) = kPostScaleMask ? -INFINITY : MAX_INIT_VAL;
             } else {
                 int rv_base = (i / 4) * 2;
-                hs64_acc<T>(rP1, i) = r_valid[rv_base] ? hs64_acc<T>(rP1, i) : MAX_INIT_VAL;
-                hs64_acc<T>(rP1, i + 1) = r_valid[rv_base + 1] ? hs64_acc<T>(rP1, i + 1) : MAX_INIT_VAL;
+                if constexpr (kPostScaleMask) {
+                    hs64_acc<T>(rP1, i) = r_valid[rv_base] ? hs64_acc<T>(rP1, i) * scale_softmax_log2 : -INFINITY;
+                    hs64_acc<T>(rP1, i + 1) = r_valid[rv_base + 1] ? hs64_acc<T>(rP1, i + 1) * scale_softmax_log2 : -INFINITY;
+                } else {
+                    hs64_acc<T>(rP1, i) = r_valid[rv_base] ? hs64_acc<T>(rP1, i) : MAX_INIT_VAL;
+                    hs64_acc<T>(rP1, i + 1) = r_valid[rv_base + 1] ? hs64_acc<T>(rP1, i + 1) : MAX_INIT_VAL;
+                }
             }
             cur_max = max(cur_max, max(hs64_acc<T>(rP1, i), hs64_acc<T>(rP1, i + 1)));
         }
@@ -2337,7 +2293,7 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut(
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
         // D512: move the existing score-scale multiplies ahead of CTA bar1 so
         // independent register work overlaps WG0's scale publication latency.
-        if constexpr (T::kUsePv2x4 && !IS_BLK0_LAST) {
+        if constexpr (T::kUsePv2x4 && !IS_BLK0_LAST && !kPostScaleMask) {
             CUTLASS_PRAGMA_UNROLL
             for (int i = local_row_idx ? 2 : 0; i < size(rP1); i += 4) {
                 hs64_acc<T>(rP1, i) *= scale_softmax_log2;
@@ -2384,7 +2340,7 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut_finish(
         int lane = threadIdx.x & 31;
         if constexpr (!kHs64DirectPeerMax<T>)
             cur_max = __shfl_sync(0xffffffff, cur_max, (lane / 4) * 4);
-        r_cur_max[local_row_idx] = cur_max * scale_softmax_log2;
+        r_cur_max[local_row_idx] = kHs64V32PackedEven<T> ? cur_max : cur_max * scale_softmax_log2;
     }
 }
 
@@ -3121,8 +3077,14 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     bool meta_valid;
     if constexpr (kHs64V32NativeSwa<T>) {
         static_assert(!USE_EXTRA && kBytesPerToken == 656 && kRowUnitBytes == 16);
-        meta_valid = static_cast<uint32_t>(t_idx) <
-            (static_cast<uint32_t>(params.num_blocks) << kHs64V32PaddedPageShift<T>);
+        if constexpr (!Hs64HasFusedHooks<T>::value) {
+            meta_valid = static_cast<uint32_t>(t_idx) <
+                static_cast<uint32_t>(params.num_blocks) *
+                    static_cast<uint32_t>(params.page_block_size);
+        } else {
+            meta_valid = static_cast<uint32_t>(t_idx) <
+                (static_cast<uint32_t>(params.num_blocks) << kHs64V32PaddedPageShift<T>);
+        }
     } else if constexpr (kV40PackedStaging<T>) {
         constexpr int kPageShift = kV40PackedPageShift<T, USE_EXTRA>;
         const unsigned int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
@@ -3172,9 +3134,17 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     AtomOffset meta_atom = kInvalidAtom;
     if constexpr (kHs64V32NativeSwa<T>) {
         const auto index = static_cast<uint32_t>(t_idx);
-        // Every page has one 656-byte padding row. Offsets use 16-byte atoms.
-        const AtomOffset row_atom = (index + (index >> kHs64V32PaddedPageShift<T>)) * (656 / 16);
-        meta_atom = row_atom | (AtomOffset{0} - static_cast<AtomOffset>(!meta_valid));
+        if constexpr (!Hs64HasFusedHooks<T>::value) {
+            meta_atom = static_cast<AtomOffset>(index) * 41u;
+        } else {
+            // Every page has one 656-byte padding row. Offsets use 16-byte atoms.
+            meta_atom = (index + (index >> kHs64V32PaddedPageShift<T>)) * (656 / 16);
+        }
+        // Packed V3.2 consumes the owning lane's validity directly. The
+        // pointer selection below still maps masked lanes to the safe base.
+        if constexpr (!kHs64V32PackedEven<T>) {
+            meta_atom |= AtomOffset{0} - static_cast<AtomOffset>(!meta_valid);
+        }
     } else if constexpr (T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
                   !T::kMultiPrefillHeadTiles) {
         // Unsigned arithmetic is safe for invalid indices; select the sentinel
@@ -3269,8 +3239,9 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     }
     const AtomOffset atom0 = owns_pass1 ? peer_atom : meta_atom;
     const AtomOffset atom1 = owns_pass1 ? meta_atom : peer_atom;
-    is_valid[0] = (atom0 != kInvalidAtom);
-    is_valid[1] = (atom1 != kInvalidAtom);
+    static_assert(!kHs64V32PackedEven<T> || kHs64V32NativeSwa<T>);
+    is_valid[0] = kHs64V32PackedEven<T> ? meta_valid : atom0 != kInvalidAtom;
+    is_valid[1] = kHs64V32PackedEven<T> ? meta_valid : atom1 != kInvalidAtom;
     const size_t lane_atom = static_cast<size_t>(lane & 7);
     constexpr size_t kAtomScale = kRowUnitBytes / kAddressUnitBytes;
     token_ptr[0] = k_base_ptr
@@ -4273,7 +4244,9 @@ __forceinline__ __device__ uint8_t* hs64_even_fp8_scales(TensorQ &sQ) {
         static_assert(kHs64V32NativeSwa<T> && T::kFusedDirectQueries && T::kHasExtraKTile);
         static_assert(sizeof(Plan) == 253952 && bytes == 1024 && offset % 16 == 0);
         static_assert(offsetof(Plan, smem_sQ) == 0);
-        static_assert(T::kPrefillSinkOffset + 64 * sizeof(float) <= offset);
+        if constexpr (Hs64HasFusedHooks<T>::value) {
+            static_assert(T::kPrefillSinkOffset + 64 * sizeof(float) <= offset);
+        }
         static_assert(offsetof(Plan, smem_valid_indices) >= offset + bytes);
         static_assert(offsetof(Plan, barrier_Q) >= offset + bytes);
         return reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(sQ.data())) + offset;
@@ -4285,18 +4258,18 @@ __forceinline__ __device__ uint8_t* hs64_even_fp8_scales(TensorQ &sQ) {
 
 template<int DstTile>
 __forceinline__ __device__ void hs64_finish_v32_fp8_tile(
-    uint32_t base, int tidx, const uint4 &packed, float scale, bool valid);
+    uint32_t base, int tidx, const uint4 &packed, float scale);
 
 template<typename Tensor>
 __forceinline__ __device__ void hs64_finish_v32_even_tiles(
-    Tensor &dst, int tidx, const uint4 (&packed)[4], uint64_t scales, bool valid) {
+    Tensor &dst, int tidx, const uint4 (&packed)[4], uint64_t scales) {
     const uint32_t base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(dst.data()));
     const float2 pair = {__uint_as_float(static_cast<uint32_t>(scales)),
                          __uint_as_float(static_cast<uint32_t>(scales >> 32))};
     for_each(make_int_sequence<4>{}, [&](auto i) {
         constexpr int Tile = decltype(i)::value;
         hs64_finish_v32_fp8_tile<Tile>(base, tidx, packed[Tile],
-            Tile < 2 ? pair.x : pair.y, valid);
+            Tile < 2 ? pair.x : pair.y);
     });
 }
 
@@ -4382,7 +4355,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp8_even_low(
     const uint64_t scales = hs64_load_quant_shared_u64(scale_stage + pass * 512 + row * 16);
     if constexpr (InPlace) hs64_shared_exchange_sync<T>(Barrier, 256);
     if constexpr (kHs64V32PackedEven<T>) {
-        hs64_finish_v32_even_tiles(low, tidx, packed, scales, valid[pass]);
+        hs64_finish_v32_even_tiles(low, tidx, packed, scales);
     } else {
         #pragma unroll
         for (int tile = 0; tile < 4; ++tile) {
@@ -4422,7 +4395,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp8_even_high(
     // All owners (both passes) drain high input before in-place expansion.
     hs64_shared_exchange_sync<T>(Barrier, 256);
     if constexpr (kHs64V32PackedEven<T>) {
-        hs64_finish_v32_even_tiles(high, tidx, packed_high, scales, valid[pass]);
+        hs64_finish_v32_even_tiles(high, tidx, packed_high, scales);
     } else {
         #pragma unroll
         for (int tile = 4; tile < last_packed_tile; ++tile) {
@@ -4549,39 +4522,23 @@ __forceinline__ __device__ void hs64_store_v32_pair(
     uint32_t base, int tidx, const uint4 &lo, const uint4 &hi) {
     static_assert(Tile >= 0 && Tile <= 8);
     const int tid = (tidx & ~7) + (tidx & 3) * 2;
-    const bool pass1 = (tidx & 4) != 0;
-    const uint32_t dst0 = pass1 ? hs64_pair_k_dst<Tile, 1>(base, tid)
-                               : hs64_pair_k_dst<Tile, 0>(base, tid);
-    const uint32_t dst1 = pass1 ? hs64_pair_k_dst<Tile, 1>(base, tid + 1)
-                               : hs64_pair_k_dst<Tile, 0>(base, tid + 1);
+    // The second pass advances by 8 KiB per paired cube (4 KiB for K8).
+    // Adjacent even/odd copy lanes differ only in the swizzled column bit.
+    const uint32_t dst0 = hs64_pair_k_dst<Tile, 0>(base, tid) +
+        (uint32_t(tidx & 4) << (Tile == 8 ? 10 : 11));
+    const uint32_t dst1 = dst0 ^ 16u;
     cutlass::arch::shared_store<16>(dst0, &lo);
     cutlass::arch::shared_store<16>(dst1, &hi);
 }
 
 template<int DstTile>
 __forceinline__ __device__ void hs64_finish_v32_fp8_tile(
-    uint32_t base, int tidx, const uint4 &packed, float scale, bool valid) {
-    uint4 output[2]{};
-    if (valid) {
-        // Round scales to BF16 before the BF16x2 product, not after an FP32 product.
-        const __nv_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
-        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-        uint32_t bits[8];
-        #pragma unroll
-        for (int word = 0; word < 4; ++word) {
-            const __nv_fp8x4_e4m3 fp8 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
-            const float4 values = (float4)fp8;
-            const __nv_bfloat162 lo = __hmul2(
-                FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
-            const __nv_bfloat162 hi = __hmul2(
-                FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
-            bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
-            bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
-        }
-        output[0] = uint4{bits[0], bits[1], bits[2], bits[3]};
-        output[1] = uint4{bits[4], bits[5], bits[6], bits[7]};
-    }
-    hs64_store_v32_pair<DstTile>(base, tidx, output[0], output[1]);
+    uint32_t base, int tidx, const uint4 &packed, float scale) {
+    // Both loaders zero masked data and scales before conversion. Keep the
+    // entire warp on the same path for partially populated tiles.
+    const uint4 lo = flash::fp8_e4m3x8_to_scaled_bf16x8_bits(uint2{packed.x, packed.y}, scale);
+    const uint4 hi = flash::fp8_e4m3x8_to_scaled_bf16x8_bits(uint2{packed.z, packed.w}, scale);
+    hs64_store_v32_pair<DstTile>(base, tidx, lo, hi);
 }
 
 template<bool CacheAll, typename Value>
@@ -4634,9 +4591,9 @@ __forceinline__ __device__ void hs64_store_v32_preloaded(
         const float2 pair = scales[(Tile - kFirst) / 4];
         const float scale = Tile % 4 < 2 ? pair.x : pair.y;
         if constexpr (MergeEvenHigh && Tile >= 4) {
-            hs64_finish_v32_fp8_tile<Tile - 4>(high_base, tidx, packed[Tile - kFirst], scale, valid);
+            hs64_finish_v32_fp8_tile<Tile - 4>(high_base, tidx, packed[Tile - kFirst], scale);
         } else {
-            hs64_finish_v32_fp8_tile<Tile>(base, tidx, packed[Tile - kFirst], scale, valid);
+            hs64_finish_v32_fp8_tile<Tile>(base, tidx, packed[Tile - kFirst], scale);
         }
     });
     if constexpr (kRope) {
@@ -4653,11 +4610,8 @@ __forceinline__ __device__ void hs64_issue_v32_late_even_k8_zfill(
                   T::kUsePairedCubes && T::kNumKTiles == 9);
     const int owner = tidx & 3;
     const int copy_tid = (tidx & ~7) + owner * 2;
-    const bool pass1 = (tidx & 4) != 0;
-    const uint32_t first = pass1 ? hs64_pair_k_dst<8, 1>(base, copy_tid)
-                                 : hs64_pair_k_dst<8, 0>(base, copy_tid);
-    const uint32_t second = pass1 ? hs64_pair_k_dst<8, 1>(base, copy_tid + 1)
-                                  : hs64_pair_k_dst<8, 0>(base, copy_tid + 1);
+    const uint32_t first = hs64_pair_k_dst<8, 0>(base, copy_tid) + (uint32_t(tidx & 4) << 10);
+    const uint32_t second = first ^ 16u;
     const auto* token = reinterpret_cast<const uint8_t*>(token_ptr);
     const int offset = owner * 32 - (tidx & 7) * 16;
     const auto* src0 = valid ? token + 528 + offset : zero_source;
@@ -5317,7 +5271,10 @@ __forceinline__ __device__ void wg0_subroutine(
     constexpr bool kAltLow = kD512K0LowFirst && T::kParkQ5Fragment;
     constexpr bool kV32PackedEven = kHs64V32PackedEven<T>;
     static_assert(!kV32PackedEven || !NEXT_EXTRA);
-    constexpr bool kV32Page64 = kV32PackedEven && kHs64V32PaddedPageShift<T> == 6;
+    // Continuous rows need no page arithmetic. Keep their next index load
+    // out of the live range of the high-bank conversion, as for padded P64.
+    constexpr bool kV32LatePrefetch = kV32PackedEven &&
+        (!Hs64HasFusedHooks<T>::value || kHs64V32PaddedPageShift<T> == 6);
     constexpr bool kFp8EvenPipeline = kV32PackedEven ||
         ((T::kV41FP8 || kV40PackedStaging<T>) && !T::kExtraFP4 && !T::kHasExtraKTile);
     int start_token_idx = block_idx * T::kBlockN;
@@ -5516,7 +5473,7 @@ __forceinline__ __device__ void wg0_subroutine(
             pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k);
     }
     if constexpr (kV32PackedEven && !IS_BLK0_LAST && !IS_BLK1_LAST) {
-        if constexpr (!kV32Page64) {
+        if constexpr (!kV32LatePrefetch) {
             hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
                 idx_in_warpgroup, ori_block_max, pre_token_idx, nxt_block0 + 2, end_block_idx);
         }
@@ -5708,7 +5665,7 @@ __forceinline__ __device__ void wg0_subroutine(
                         const int pass = (idx_in_warpgroup & 4) != 0;
                         const auto base = cast_smem_ptr_to_uint(cute::raw_pointer_cast(cur_sK0.data()));
                         if constexpr (kHs64V32SyncEvenK8<T>) {
-                            static_assert(kV32Page64);
+                            static_assert(kV32LatePrefetch && kHs64V32PaddedPageShift<T> == 6);
                             uint4 rope[2]{};
                             if (precomp_valid0[pass]) {
                                 const auto* row = reinterpret_cast<const uint8_t*>(precomp_ptr0[pass])
@@ -5727,7 +5684,7 @@ __forceinline__ __device__ void wg0_subroutine(
                         reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
                         hs64_even_fp8_scales<T>(sQ),
                         cur_sK0, next_sK0_high4, idx_in_warpgroup, precomp_valid0);
-                    if constexpr (!kV32PackedEven || kV32Page64) {
+                    if constexpr (!kV32PackedEven || kV32LatePrefetch) {
                         hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
                             idx_in_warpgroup, ori_block_max, pre_token_idx,
                             nxt_block0 + 2, end_block_idx);
@@ -5943,7 +5900,6 @@ __forceinline__ __device__ void wg1_subroutine(
     [[maybe_unused]] uint8_t *odd_scale_stage = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(
         local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, Int<4>>{}).data()))
         + (kV40PackedStaging<T> ? 5120 : 1024);
-    int start_token_idx = block_idx * T::kBlockN;
     int nxt_block0 = block_idx+2;
     int nxt_block1 = block_idx+3;
 
@@ -6001,8 +5957,8 @@ __forceinline__ __device__ void wg1_subroutine(
     // Same C-fragment layout requirement as rPb (see wg0 above).
     Tensor rP1b = make_tensor<typename T::InputT>(
         partition_fragment_C(typename T::TiledMma{}, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{}).layout());
-    Wg1ScaleCache wg1_scale_cache =
-        wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST, false>(rP1b, sScale1, rO1, sM, rL, sScale0, rP1, params.scale_softmax_log2, start_token_idx + T::kBlockN, idx_in_warpgroup, smem_valid_indices, vi_softmax_wg1, smem_cross_n_reduction, r_cur_max);
+    Wg1ScaleCache wg1_scale_cache = wg1_bunch_0<T, IS_BLK0_LAST>(
+        rP1b, sScale1, rO1, sM, rL, sScale0, rP1, params.scale_softmax_log2, idx_in_warpgroup, r_cur_max);
 
     // Save sP1 early (before sScale1Ready) so WG0 can read it without extra barrier
     if constexpr (!IS_BLK0_LAST) {
@@ -6493,7 +6449,7 @@ __forceinline__ __device__ void hs64_attention(
         }
         begin_seqlen = end_seqlen = 0;
     } else if constexpr (kHs64FusedDirectQueries<T>) {
-        // Each fused-only task owns complete queries, using the generic KV
+        // Each direct task owns complete queries, using the generic KV
         // loader. No split metadata or accumulation buffers are needed.
         const int grid = static_cast<int>(gridDim.z);
         const int block = static_cast<int>(blockIdx.z);
@@ -6618,6 +6574,13 @@ __forceinline__ __device__ void hs64_attention(
                 seqlen_k = min(max(seqlen_k, 0), params.topk);
         } else {
             seqlen_k = params.topk;
+        }
+        if constexpr (kHs64V32NativeSwa<T> && kHs64V32PackedEven<T>) {
+            if (seqlen_k >= 1024 && seqlen_k <= flash::kV32MaxIndices) {
+                const int* row = hs64_query_indices<false>(params) + int64_t(batch_idx) * params.indices_batch_stride;
+                seqlen_k = min(seqlen_k, 64 * flash::v32_live_tiles<512>(
+                    row, seqlen_k, reinterpret_cast<int*>(smem_cross_n_reduction), tidx));
+            }
         }
         // A short SWA row leaves the odd K stage and barrier phase untouched.
         const bool with_odd = !kSwaAllShort && (!kHs64SkipEmptyOddPrefill<T> || seqlen_k > kBlockN);
@@ -7831,8 +7794,10 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
 
-            // The deferred epilogue prunes after applying its scale, with or without a sink.
-            if (!defer_prefill_sink) {
+            // Packed V3.2 zero-fills masked KV. Preserve NaNs from valid KV
+            // in the unfused BF16 result, as in the head-split kernels.
+            constexpr bool kPreserveV32Nan = kHs64V32PackedEven<T> && !Hs64HasFusedHooks<T>::value;
+            if (!defer_prefill_sink && !kPreserveV32Nan) {
                 CUTLASS_PRAGMA_UNROLL
                 for (int idx = 0; idx < size(rO); ++idx) {
                     if (rO(idx) != rO(idx)) rO(idx) = 0.0f;
@@ -8016,7 +7981,7 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                   "HS64 instances use the shared PV 2x4 layout");
 
     auto mla_kernel = &flash_sparse_decode_wg_kernel_hs64<Hs64KvOffsetTraits<T, uint32_t>, AllowExtra>;
-    if constexpr (!kHs64LegacyInt8<T>) {
+    if constexpr (!kHs64LegacyInt8<T> && !kHs64V32NativeSwa<T>) {
         // Keep the original narrow encoding while it still fits, including padded pages.
         const bool narrow = T::kV40FP8
             ? sparse_decode_hs64_v40_kv_offsets_fit_u32(params)
@@ -8104,7 +8069,7 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
     hggcLaunchKernelEx(&kernel_config, mla_kernel, params);
     CHECK_CUDA_KERNEL_LAUNCH();
 
-    if constexpr (kPackedMain<T> == 0 && !kV40CompleteQueries<T>)
+    if constexpr (kPackedMain<T> == 0 && !kV40CompleteQueries<T> && !kHs64FusedDirectQueries<T>)
         ::run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
 }
 

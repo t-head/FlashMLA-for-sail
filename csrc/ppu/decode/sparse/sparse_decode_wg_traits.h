@@ -383,6 +383,11 @@ struct Traits_v2 : public Traits<InputT_, !IsFP8_ && BlockM_ == 128 && (ACOMPUTE
 // Keep BF16 paired operands and PV4x2 while changing only the KV codec.
 struct V32OptimizedDecodeTraits : Traits_v2<cutlass::bfloat16_t, 576, false, 128> {
     static constexpr bool kV32FP8 = true;
+#if ACOMPUTE_VERSION >= 10500
+    using SmemCopyAtomQ = Copy_Atom<SparsePairedTsmUnit16<InputT, kBlockM, false, false, 8>, InputT>;
+    using SmemCopyAtomK = Copy_Atom<SparsePairedTsmUnit16<InputT, kBlockN, true, false, 8>, InputT>;
+    using SmemCopyAtomVt = Copy_Atom<SparsePairedTsmUnit16<InputT, kBlockN, true, true, -1>, InputT>;
+#endif
     static constexpr int kBytesPerToken = 656;
     static_assert(!IsFP8 && !kV41PairedPipeline && kHasExtraRopeTile &&
                   kBlockN == 32 && kHeadDimV == 512 && kMetadataStripeFactor == 1);

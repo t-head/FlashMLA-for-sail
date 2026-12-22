@@ -119,7 +119,11 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
     #pragma unroll
     for (int i = 0; i < kLsePerLane; ++i) {
         const int split = i * 32 + lane;
-        if (split < num_splits) lse_scale[warp][split] = exp2f(local_lse[i] - global_lse);
+        if (split < num_splits) {
+            // V3.2 quantizes an empty or NaN row as zero, like unsplit decode.
+            lse_scale[warp][split] = !OutputRoPE && global_lse == INFINITY
+                ? 0.f : exp2f(local_lse[i] - global_lse);
+        }
     }
     __syncwarp();
 
