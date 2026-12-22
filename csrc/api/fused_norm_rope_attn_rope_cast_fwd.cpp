@@ -1,5 +1,6 @@
 #include "common.h"
 #include <cmath>
+#include <ATen/MemoryOverlap.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include "fused_norm_rope_attn_rope_cast_fwd.h"
@@ -58,7 +59,20 @@ at::Tensor allocate_output_scale_factor(const Params& p, const at::Tensor& like)
         {1, aligned_rows * words, aligned_rows}, like.options().dtype(torch::kInt32));
 }
 
-std::pair<at::Tensor, at::Tensor> allocate_fused_output(Params& p, const at::Tensor& q) {
+using FusedOutput = std::pair<at::Tensor, at::Tensor>;
+
+FusedOutput bind_fused_output(Params& p, const at::Tensor& out, const at::Tensor& out_sf) {
+    p.out_fp8 = static_cast<uint8_t*>(out.data_ptr());
+    if (p.output_format != OutputFormat::BF16) {
+        p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr());
+        p.stride_out_sf_token = out_sf.stride(0);
+        p.stride_out_sf_group = out_sf.stride(1);
+        p.stride_out_sf_word = out_sf.stride(2);
+    }
+    return {out, out_sf};
+}
+
+FusedOutput allocate_fused_output(Params& p, const at::Tensor& q) {
     const bool bf16_output = p.output_format == OutputFormat::BF16;
     const auto dtype = bf16_output ? torch::kBFloat16 : p.output_format == OutputFormat::INT8
         ? torch::kInt8 : torch::kFloat8_e4m3fn;
@@ -66,14 +80,7 @@ std::pair<at::Tensor, at::Tensor> allocate_fused_output(Params& p, const at::Ten
     if (bf16_output && p.d_qk == 576) out = out.view({p.s_q, p.h_q, 512});
     auto out_sf = bf16_output ? torch::empty({0}, q.options().dtype(torch::kFloat32))
                              : allocate_output_scale_factor(p, q);
-    p.out_fp8 = static_cast<uint8_t*>(out.data_ptr());
-    if (!bf16_output) {
-        p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr());
-        p.stride_out_sf_token = out_sf.stride(0);
-        p.stride_out_sf_group = out_sf.stride(1);
-        p.stride_out_sf_word = out_sf.stride(2);
-    }
-    return {out, out_sf};
+    return bind_fused_output(p, out, out_sf);
 }
 
 Params make_fused_params(
@@ -761,6 +768,54 @@ void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
     }
 }
 
+void check_prefill_output(const Params& p, const at::Tensor& q, const at::Tensor& kv,
+                          const at::Tensor& indices, const std::optional<at::Tensor>& attn_sink,
+                          const std::optional<at::Tensor>& topk_length, const at::Tensor& token_positions,
+                          const at::Tensor& cos_sin_cache, const at::Tensor& out_data,
+                          const at::Tensor& out_scale) {
+    TORCH_CHECK(p.d_qk == 512 && p.output_format == OutputFormat::FP8,
+                "caller-owned prefill outputs require D512 and FP8 output");
+    TORCH_CHECK(out_data.device() == q.device() && out_scale.device() == q.device(),
+                "prefill outputs must be on the Q device");
+    KU_CHECK_DTYPE(out_data, torch::kFloat8_e4m3fn);
+    KU_CHECK_SHAPE(out_data, p.s_q, p.n_wv_group, p.wv_group_size * 512);
+    KU_CHECK_CONTIGUOUS(out_data);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(out_data.data_ptr()) % 16 == 0,
+                "out_data must be 16-byte aligned");
+    if (p.per_token_scale) {
+        KU_CHECK_DTYPE(out_scale, torch::kFloat32);
+        KU_CHECK_SHAPE(out_scale, p.s_q, p.n_wv_group, 1);
+        KU_CHECK_CONTIGUOUS(out_scale);
+    } else {
+        KU_CHECK_DTYPE(out_scale, torch::kInt32);
+        KU_CHECK_SHAPE(out_scale, p.s_q, p.n_wv_group, 32);
+        // A token slice keeps the padded row stride of the full MN-major buffer.
+        TORCH_CHECK(out_scale.stride(0) == 1 && out_scale.stride(2) >= p.s_q &&
+                    out_scale.stride(1) == 32 * out_scale.stride(2),
+                    "packed out_scale must have non-overlapping MN-major strides");
+    }
+
+    // A non-dense packed slice can yield TooHard even when it aliases an input.
+    const auto check_disjoint = [](const at::Tensor& a, const at::Tensor& b) {
+        const auto status = at::get_overlap_status(a, b);
+        TORCH_CHECK(status == at::MemOverlapStatus::No ||
+                    (status == at::MemOverlapStatus::TooHard && !a.is_alias_of(b)),
+                    "prefill outputs must not overlap each other or inputs");
+    };
+    check_disjoint(out_data, out_scale);
+    const auto check_input = [&](const at::Tensor& input) {
+        check_disjoint(out_data, input);
+        check_disjoint(out_scale, input);
+    };
+    check_input(q);
+    check_input(kv);
+    check_input(indices);
+    check_input(token_positions);
+    check_input(cos_sin_cache);
+    if (attn_sink) check_input(*attn_sink);
+    if (topk_length) check_input(*topk_length);
+}
+
 std::vector<at::Tensor> fused_prefill_impl(
     const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
     double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
@@ -768,7 +823,8 @@ std::vector<at::Tensor> fused_prefill_impl(
     double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
     int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
-    bool round_sf, bool use_packed_ue8m0, bool native_fp8, double q_scale, double kv_scale) {
+    bool round_sf, bool use_packed_ue8m0, bool native_fp8, double q_scale, double kv_scale,
+    const std::optional<FusedOutput>& outputs = std::nullopt) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
     auto p = make_fused_params(FwdMode::Prefill, q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
@@ -818,7 +874,12 @@ std::vector<at::Tensor> fused_prefill_impl(
         }
     }
 
-    auto [out, out_sf] = allocate_fused_output(p, q);
+    if (outputs) {
+        check_prefill_output(p, q, kv, indices, attn_sink, topk_length, token_positions,
+                             cos_sin_cache, outputs->first, outputs->second);
+    }
+    auto [out, out_sf] = outputs ? bind_fused_output(p, outputs->first, outputs->second)
+                                 : allocate_fused_output(p, q);
     auto max_logits = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
     auto lse = torch::empty_like(max_logits);
     p.max_logits = max_logits.data_ptr<float>();
@@ -890,6 +951,21 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     return fused_prefill_impl(q, kv, indices, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
         rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache, n_wv_group,
         num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, false, 1., 1.);
+}
+
+std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd_out(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
+    const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
+    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
+    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
+    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
+    bool round_sf, bool use_packed_ue8m0,
+    const at::Tensor& out_data, const at::Tensor& out_scale) {
+    return fused_prefill_impl(q, kv, indices, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
+        rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache, n_wv_group,
+        num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, false, 1., 1.,
+        FusedOutput{out_data, out_scale});
 }
 
 std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd_fp8(

@@ -51,6 +51,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
+    m.def("fused_norm_rope_attn_rope_cast_fwd_out", &fused_norm_rope_attn_rope_cast_fwd_out);
     m.def("fused_norm_rope_attn_rope_cast_fwd_fp8", &fused_norm_rope_attn_rope_cast_fwd_fp8);
     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);
     m.def("fused_norm_rope_attn_rope_cast_decode_fp8", &fused_norm_rope_attn_rope_cast_decode_fp8);
@@ -80,6 +81,14 @@ TORCH_LIBRARY(_flashmla_C, m) {
 
     m.def("fused_norm_rope_attn_rope_cast_fwd", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
+    m.def("fused_norm_rope_attn_rope_cast_fwd_out(Tensor q, Tensor kv, Tensor indices, "
+          "float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, "
+          "bool enable_q_norm, float rms_norm_eps, Tensor token_positions, "
+          "bool is_rope_neox_style, int rope_dim, Tensor cos_sin_cache, int n_wv_group, "
+          "int num_per_channels, bool use_tma_aligned_col_major_sf, bool round_sf, "
+          "bool use_packed_ue8m0, Tensor(a!) out_data, Tensor(a!) out_scale) -> Tensor(a)[]");
+    m.impl("fused_norm_rope_attn_rope_cast_fwd_out", torch::kCUDA,
+           make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_out));
     m.def("fused_norm_rope_attn_rope_cast_fwd_fp8", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8));
     m.impl("fused_norm_rope_attn_rope_cast_fwd_fp8", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd_fp8));
     m.def("fused_norm_rope_attn_rope_cast_decode", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));

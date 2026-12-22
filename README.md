@@ -112,6 +112,29 @@ aggregate output relative L2 below 4%; adversarial cancellation/shift inputs
 can exceed this bound. This is an operator-level contract, not a claim about
 full-model quality or speculative acceptance rate.
 
+### D512 fused prefill with caller-owned FP8 outputs
+
+Rebuild both the Python package and native extension. Check
+`getattr(fused_api, "PREFILL_OUTPUT_ABI", 0) == 1` before passing output buffers.
+Omit both keywords to keep the allocating path on any wheel.
+
+```python
+from flash_mla import fused_norm_rope_attn_rope_cast as fused_api
+
+out, scales, max_logits, lse = fused_api.prefill(
+    **prefill_args, out_data=data[start:end], out_scale=scale[start:end]
+)
+```
+
+Each slice covers the query tokens in this call. Data must be contiguous,
+16-byte-aligned E4M3 with shape `[tokens, groups, 4096]`. For
+`num_per_channels=4096`, use contiguous FP32 scales shaped `[tokens, groups, 1]`.
+For `32`, use packed int32 scales shaped `[tokens, groups, 32]` with strides
+`(1, 32 * padded_rows, padded_rows)`. Slices keep the parent row stride.
+Outputs must be disjoint from each other and all inputs. The returned data and
+scales alias the supplied slices. Run `pytest -q tests/test_fused_prefill_output.py`
+to check both layouts on M890.
+
 ### V3.2 fused FP8 prefill and decode
 
 On PPU0015 (SM89), `flash_mla.fused_norm_rope_attn_rope_cast` supports
