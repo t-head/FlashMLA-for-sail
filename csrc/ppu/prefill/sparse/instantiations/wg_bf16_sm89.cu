@@ -33,9 +33,10 @@ template void launch_d512_wipc<128>(int, int, hggcStream_t, const WipcParams&, b
 
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {
-    using Plan = WipcSmemPlan<HEAD_DIM, false, false, false, H_Q_STATIC>;
+    constexpr int scheduled_heads = (H_Q_STATIC + 63) / 64 * 64;
+    using Plan = WipcSmemPlan<HEAD_DIM, false, false, false, scheduled_heads>;
     const int device = get_current_device();
-    const int num_h_tiles = (H_Q_STATIC > 0) ? (H_Q_STATIC / 64) : (params.h_q / 64);
+    const int num_h_tiles = (H_Q_STATIC > 0) ? (scheduled_heads / 64) : (params.h_q / 64);
     const int grid_q = int(std::min<int64_t>(int64_t(params.s_q) * num_h_tiles, get_num_sm(device)));
     if constexpr (HEAD_DIM == 512 && (H_Q_STATIC == 64 || H_Q_STATIC == 128)) {
         launch_d512_wipc<H_Q_STATIC>(grid_q, device, params.stream, make_wipc_sparse_params(params), KV_I64);
@@ -50,6 +51,21 @@ bool try_run_flash_sparse_prefill_fwd_wipc(SparsePrefillParams &params) {
     if (params.s_q == 0) return true;
     if (!can_launch_wipc_sparse<HEAD_DIM>(params)) return false;
     const bool kv_i64 = wipc_kv_needs_i64<HEAD_DIM>(params.s_kv, params.stride_kv_s_kv);
+    if constexpr (HEAD_DIM == 576) {
+        if (is_v32_partial_head_count(params.h_q)) {
+            if (kv_i64) return false;
+            switch (params.h_q) {
+                // Both counts fit the same 16-row PV tile.
+                case  6:
+                case 12: launch_wipc_sparse<576, 12>(params); break;
+                case 24: launch_wipc_sparse<576, 24>(params); break;
+                case 48: launch_wipc_sparse<576, 48>(params); break;
+                case 96: launch_wipc_sparse<576, 96>(params); break;
+                default: return false;
+            }
+            return true;
+        }
+    }
     if (kv_i64) {
         if (params.h_q == 64)       launch_wipc_sparse<HEAD_DIM, 64, true>(params);
         else if (params.h_q == 128) launch_wipc_sparse<HEAD_DIM, 128, true>(params);

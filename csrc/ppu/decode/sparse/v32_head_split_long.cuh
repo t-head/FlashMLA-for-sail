@@ -246,14 +246,15 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
     const int first_head = wg * 32 + m * 16;
     const int head = first_head + lane / 4 + side * 8;
     const int head_group = blockIdx.x, query = blockIdx.y;
-    const int slice_idx = query * gridDim.x + head_group;
+    const int first_row = query * p.ngroups + head_group * 64;
+    const int live_heads = p.ngroups - head_group * 64;
     const int* index = p.indices_ptr + int64_t(batch) * p.indices_batch_stride + int64_t(query) * p.indices_row_stride;
 
     const int length = slot < 0 ? p.topk : p.topk / kV32TailParts;
     if (slot >= 0)
         index += (slot % kV32TailParts) * length;
     const auto* q_base =
-        static_cast<const Element*>(p.q_ptr) + int64_t(batch) * p.q_batch_stride + int64_t(slice_idx * 64) * p.q_row_stride;
+        static_cast<const Element*>(p.q_ptr) + int64_t(batch) * p.q_batch_stride + int64_t(first_row) * p.q_row_stride;
     const bool fused = p.out_fp8 != nullptr;
     auto panel_base = [&](int i) { return matrix_base(plan.banks + (i % 3) * 64 * 512); };
     auto rope_base = [&](int i) { return matrix_base(plan.rope + (i & 1) * 64 * 64); };
@@ -278,7 +279,7 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
     if (fused)
         load_fused_q(p, batch, qtmp, tid, nullptr, head_group, p.h_q);
     else
-        stage_v32_bf16_q_async(q_base, p.q_row_stride, qtmp, tid);
+        stage_v32_bf16_q_async(q_base, p.q_row_stride, qtmp, tid, live_heads);
 
     // Offsets are in 16-byte units (656 / 16 = 41). Fused inserts a 656-byte pad after
     // each page of 64 rows. Fused single-pass mask + offset + last_tile computation.
@@ -515,7 +516,8 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
                 // Match split-K and native H128. A NaN sum gives +inf LSE
                 // while the normalizer still propagates NaN to the BF16 output.
                 const float lse = total > 0.f ? logf(total) + maximum * float(M_LN2) : INFINITY;
-                static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + 64 * slice_idx + head] = lse;
+                if (head < live_heads)
+                    static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + first_row + head] = lse;
                 plan.factors[head] = !(total <= 0.f) ? 1.f / total : 0.f;
             }
         };
@@ -575,7 +577,7 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
         wi::FusedHs64V32SwaK128Traits::store_fused_output<Output>(dst, 0, nullptr, out, normalizers,
                                                                   plan.reduction, pv_warp, lane, wg);
     } else {
-        SharedHs64Decode<false>::store_plain_output(p, batch, out, normalizers, pv_warp, lane, wg, slice_idx);
+        SharedHs64Decode<false>::store_plain_output(p, batch, out, normalizers, pv_warp, lane, wg, first_row, live_heads);
     }
 }
 #endif
@@ -591,7 +593,7 @@ void launch(const View& p, hggcStream_t stream) {
     auto kernel = &v32_h64_head_split_long_kernel;
     constexpr size_t bytes = 256 * 1024;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    const int head_groups = p.ngroups == 128 ? 2 : 1;
+    const int head_groups = p.ngroups > 64 ? 2 : 1;
     kernel<<<dim3(head_groups, p.q_orig, p.b), 512, bytes, stream>>>(p);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
@@ -689,12 +691,17 @@ struct Storage {
     alignas(16) unsigned char votes[16]; //      16 B
 };
 
+template <bool H96>
 __device__ __forceinline__ void stage_h128_q_async(const Element* q_base, int64_t q_row_stride,
-                                                   Element* sQ, Element* tmp_t8, int tid) {
+                                                   Element* sQ, Element* tmp_t8, int tid, int live_heads) {
     const int head = tid >> 2;
     const int sub4 = tid & 3;
     const int row_swz = (head & 7) << 3;
-    const Element* src = q_base + int64_t(head) * q_row_stride;
+    // Keep the 64-head shared-memory stride used by QK. For H96, map 48
+    // consecutive heads into each warpgroup and skip its last PV M tile.
+    const int src_head = H96 ? head - 16 * (head >> 6) : head;
+    const bool live = H96 ? (head & 63) < 48 : head < live_heads;
+    const Element* src = q_base + int64_t(live ? src_head : 0) * q_row_stride;
 #pragma unroll
     for (int tile = 0; tile < 8; ++tile) {
 #pragma unroll
@@ -703,7 +710,7 @@ __device__ __forceinline__ void stage_h128_q_async(const Element* q_base, int64_
             const int soff = tile * 128 * 64 + head * 64 + (col ^ row_swz);
             PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(src + tile * 64 + col),
-                *reinterpret_cast<cute::uint128_t*>(sQ + soff), true);
+                *reinterpret_cast<cute::uint128_t*>(sQ + soff), live);
         }
     }
 #pragma unroll
@@ -712,7 +719,7 @@ __device__ __forceinline__ void stage_h128_q_async(const Element* q_base, int64_
         const int soff = head * 64 + (col ^ row_swz);
         PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(src + 8 * 64 + col),
-            *reinterpret_cast<cute::uint128_t*>(tmp_t8 + soff), true);
+            *reinterpret_cast<cute::uint128_t*>(tmp_t8 + soff), live);
     }
     FLASH_MLA_PIPE_COMMIT();
 }
@@ -879,7 +886,7 @@ __device__ __forceinline__ void preload_pv_values(uint32_t vb, uint4 (&values)[k
     });
 }
 
-template <int kDepth, int kTailMode, typename Hook>
+template <int kDepth, int kTailMode, bool H96, typename Hook>
 __device__ __forceinline__ void pv_panel_ovl(uint32_t vb, uint32_t nvb, uint32_t pb, uint32_t npb,
                                              float (&out)[4][4][8], uint4 (&values)[kDepth],
                                              uint4 (&pcur)[4], Hook&& hook) {
@@ -891,20 +898,20 @@ __device__ __forceinline__ void pv_panel_ovl(uint32_t vb, uint32_t nvb, uint32_t
     uint4 p0 = pcur[0], p1 = pcur[1], p2 = pcur[2], p3 = pcur[3];
     cute::for_each(cute::make_seq<2>{}, [&](auto kc) {
         constexpr int k = decltype(kc)::value;
-        uint4 np[4];
+        uint4 np[4]{};
         cute::for_each(cute::make_seq<4>{}, [&](auto jc) {
             constexpr int j = decltype(jc)::value;
             constexpr int t = 4 * k + j;
             bf16_mma(out[0][j], p0, values[j]);
             bf16_mma(out[1][j], p1, values[j]);
             bf16_mma(out[2][j], p2, values[j]);
-            bf16_mma(out[3][j], p3, values[j]);
+            if constexpr (!H96) bf16_mma(out[3][j], p3, values[j]);
             if constexpr (k == 0) {
                 values[j] = value(vb, t + 4);
-                np[j] = read_prob32_matrix(pb + uint32_t(j) * 64u + 2u);
+                if constexpr (!H96 || j < 3) np[j] = read_prob32_matrix(pb + uint32_t(j) * 64u + 2u);
             } else if constexpr (kTailMode == 1) {
                 values[j] = value(nvb, j);
-                np[j] = read_prob32_matrix(npb + uint32_t(j) * 64u);
+                if constexpr (!H96 || j < 3) np[j] = read_prob32_matrix(npb + uint32_t(j) * 64u);
             }
             if constexpr (k == 0 && j == 1)
                 hook(cute::Int<0>{});
@@ -921,18 +928,20 @@ __device__ __forceinline__ void pv_panel_ovl(uint32_t vb, uint32_t nvb, uint32_t
     });
 }
 
+template <bool H96>
 __device__ __forceinline__ void store_h128_plain_output(
     const Flash_fwd_params& p, int batch, int query, float (&acc)[4][4][8],
     const float (&normalizers)[8], int pv_warp, int lane, int wg) {
     auto* row = static_cast<cutlass::bfloat16_t*>(p.o_ptr) +
-                int64_t(batch) * p.o_batch_stride + int64_t(query) * 128 * p.o_row_stride;
+                int64_t(batch) * p.o_batch_stride + int64_t(query) * p.ngroups * p.o_row_stride;
     const int pv_base = (pv_warp >> 1) * 64 + (pv_warp & 1) * 4;
     const int lane_q = lane & 3;
     const int head_lane = lane >> 2;
 
 #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        const int head = wg * 64 + g * 8 + head_lane;
+    for (int g = 0; g < (H96 ? 6 : 8); ++g) {
+        const int head = wg * (H96 ? 48 : 64) + g * 8 + head_lane;
+        if (head >= p.ngroups) continue;
         auto* dst = reinterpret_cast<__ppu_bfloat162*>(row + int64_t(head) * p.o_row_stride);
         const float inv = normalizers[g];
 #pragma unroll
@@ -958,8 +967,10 @@ __device__ __forceinline__ const uint8_t* kv_ptr_branchless(const View& p, int i
     return reinterpret_cast<const uint8_t*>(id >= 0 ? valid_addr : zero_addr);
 }
 
-template <bool Split, bool Fused = false>
+template <bool Split, bool Fused = false, bool H96 = false, bool Staggered = false>
 __device__ __forceinline__ void run(const View& p, char* storage) {
+    static_assert(!H96 || (!Split && !Fused));
+    static_assert(!Staggered || (Split && !Fused));
     static_assert(sizeof(Storage) <= 256 * 1024);
     auto& plan = *reinterpret_cast<Storage*>(storage);
     const int tid = threadIdx.x;
@@ -972,20 +983,25 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
     const int first_head_0 = wg * 64 + m_pair * 32;
     const int head_0 = first_head_0 + (lane >> 2) + side * 8;
     const int head_1 = head_0 + 16;
-    const int batch = blockIdx.z, query = blockIdx.x;
+    // Dispatch all long partitions first and the shorter partitions last.
+    // The API has flattened these packed queries to one query per batch.
+    const int batch = Staggered ? blockIdx.x : blockIdx.z;
+    const int query = Staggered ? 0 : blockIdx.x;
 
     const int* index = p.indices_ptr + int64_t(batch) * p.indices_batch_stride + int64_t(query) * p.indices_row_stride;
     int length = p.topk;
     if constexpr (Split) {
         // Distribute whole pairs of 32-key panels so every split starts on a tile boundary.
         const int blocks = p.topk >> 6;
-        const int begin = (blockIdx.y * blocks) / gridDim.y;
-        const int end = ((blockIdx.y + 1) * blocks) / gridDim.y;
+        // Two 10-tile CTAs have an extra prologue relative to one 22-tile CTA.
+        constexpr int pivot = 22;
+        const int begin = Staggered ? (blockIdx.y ? pivot : 0) : (blockIdx.y * blocks) / gridDim.y;
+        const int end = Staggered ? (blockIdx.y ? blocks : pivot) : ((blockIdx.y + 1) * blocks) / gridDim.y;
         index += 64 * begin;
         length = 64 * (end - begin);
     }
     const auto* q_base =
-        static_cast<const Element*>(p.q_ptr) + int64_t(batch) * p.q_batch_stride + int64_t(query) * 128 * p.q_row_stride;
+        static_cast<const Element*>(p.q_ptr) + int64_t(batch) * p.q_batch_stride + int64_t(query) * p.ngroups * p.q_row_stride;
 
     const uint32_t side_kb_off = uint32_t(side) * 1024u;
     const uint32_t side_rb_off = uint32_t(side) * 4u;
@@ -1006,8 +1022,8 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
     float sum[2] = {0.f, 0.f};
 
     static_assert(flash::kV32MaxIndices == 4 * 512);
-    // Split grids have at least two partitions, hence at most 1024 keys per CTA.
-    constexpr int rounds = Split ? 2 : 4;
+    // The long partition has 1,408 keys and fits the 1,536 staged slots.
+    constexpr int rounds = Staggered ? 3 : (Split ? 2 : 4);
     int indices[rounds];
 #pragma unroll
     for (int i = 0; i < rounds; ++i)
@@ -1017,7 +1033,7 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
         v32_split::load_fused_q<128>(p, batch, plan.sQ, tid, plan.banks);
         v32_split::load_fused_q<128>(p, batch, plan.sQ, tid + 512, plan.banks);
     } else {
-        stage_h128_q_async(q_base, p.q_row_stride, plan.sQ, plan.banks, tid);
+        stage_h128_q_async<H96>(q_base, p.q_row_stride, plan.sQ, plan.banks, tid, p.ngroups);
     }
     // Fused V3.2 stores one padding row after each 64-row page.
     auto physical_row = [](int id) {
@@ -1072,7 +1088,8 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
         full += __shfl_xor_sync(0xffffffffu, full, s);
     }
     const int ntiles = (1 + __builtin_ppu_to_uniform_b32(__shfl_sync(0xffffffffu, live_t, 0))) & ~1;
-    const bool all_valid = !Split && __builtin_ppu_to_uniform_b32(__shfl_sync(0xffffffffu, full, 0)) == ntiles;
+    const bool all_valid = (!Split || Staggered) &&
+        __builtin_ppu_to_uniform_b32(__shfl_sync(0xffffffffu, full, 0)) == ntiles;
 
     const int slot = ((batch * p.q_orig + query) * 2 + wg) * gridDim.y + blockIdx.y;
     auto* scratch = static_cast<float*>(p.oaccum_ptr);
@@ -1123,6 +1140,13 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
     uint4* ptr_c = p2_ptr;
 
     constexpr int kValueLead = 4;
+#ifdef W8_PRELOAD_V
+    constexpr bool kPreloadV = true;
+#else
+    // The three live PV tiles leave room to overlap V loads with the
+    // softmax vote. Keep the existing schedule on other specializations.
+    constexpr bool kPreloadV = H96;
+#endif
     uint4 shared_frags[kValueLead];
 
     const int ex_bar = 4 + 4 * wg + 2 * n_group + m_pair;
@@ -1229,7 +1253,7 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
 
         float cur0 = 0.f, cur1 = 0.f;
         bool redo = kIsFirst;
-        uint4 pcur[4];
+        uint4 pcur[4]{};
         if constexpr (!kIsFirst) {
             pack_two(maximum[0] == -INFINITY ? 0.f : maximum[0],
                      maximum[1] == -INFINITY ? 0.f : maximum[1], cur0, cur1);
@@ -1238,9 +1262,8 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
             const bool exceed = __any_sync(0xffffffffu, ex_i);
             if (!lane)
                 plan.votes[warp] = exceed;
-#ifdef W8_PRELOAD_V
-            preload_pv_values<kValueLead>(vb_a, shared_frags);
-#endif
+            if constexpr (kPreloadV)
+                preload_pv_values<kValueLead>(vb_a, shared_frags);
             hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
             uint2 vote;
             cutlass::arch::shared_load<8>(&vote, cute::cast_smem_ptr_to_uint(plan.votes + wg * 8));
@@ -1285,13 +1308,13 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
                 float scale[8];
                 bool changed = false;
 #pragma unroll
-                for (int g = 0; g < 8; ++g) {
+                for (int g = 0; g < (H96 ? 6 : 8); ++g) {
                     scale[g] = plan.factors[64 * wg + 8 * g + lane / 4];
                     changed |= scale[g] != 1.f;
                 }
                 if (__ballot_sync(0xffffffffu, changed)) {
 #pragma unroll
-                    for (int r = 0; r < 4; ++r)
+                    for (int r = 0; r < (H96 ? 3 : 4); ++r)
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -1303,18 +1326,13 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
         sum[0] += cur0;
         sum[1] += cur1;
 
-#ifdef W8_PRELOAD_V
-        if constexpr (kIsFirst) {
+        if constexpr (kIsFirst || !kPreloadV)
             preload_pv_values<kValueLead>(vb_a, shared_frags);
-        }
-#else
-        preload_pv_values<kValueLead>(vb_a, shared_frags);
-#endif
 #pragma unroll
-        for (int r = 0; r < 4; ++r)
+        for (int r = 0; r < (H96 ? 3 : 4); ++r)
             pcur[r] = read_prob32_matrix(pb_a + uint32_t(r) * 64u);
 
-        pv_panel_ovl<kValueLead, 1>(vb_a, vb_b, pb_a, pb_b, out, shared_frags, pcur, [&](auto chunk) {
+        pv_panel_ovl<kValueLead, 1, H96>(vb_a, vb_b, pb_a, pb_b, out, shared_frags, pcur, [&](auto chunk) {
             constexpr int c = decltype(chunk)::value;
             if constexpr (kHasNext) {
                 if constexpr (c == 0) {
@@ -1339,7 +1357,7 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
             hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
         }
 
-        pv_panel_ovl<kValueLead, 0>(vb_b, 0u, pb_b, 0u, out, shared_frags, pcur, [&](auto chunk) {
+        pv_panel_ovl<kValueLead, 0, H96>(vb_b, 0u, pb_b, 0u, out, shared_frags, pcur, [&](auto chunk) {
             constexpr int c = decltype(chunk)::value;
             if constexpr (kHasNext) {
                 if constexpr (c == 0) {
@@ -1354,12 +1372,14 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
                 if (n_group == 0 && !(lane & 3)) {
                     const float t0 = sum[0] + plan.reduction[128 + head_0];
                     const float lse0 = t0 > 0.f ? logf(t0) + maximum[0] * float(M_LN2) : INFINITY;
-                    static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + 128 * query + head_0] = lse0;
+                    if (H96 ? (head_0 & 63) < 48 : head_0 < p.ngroups)
+                        static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + p.ngroups * query + head_0 - (H96 ? wg * 16 : 0)] = lse0;
                     plan.factors[head_0] = t0 > 0.f ? 1.f / t0 : 0.f;
 
                     const float t1 = sum[1] + plan.reduction[128 + head_1];
                     const float lse1 = t1 > 0.f ? logf(t1) + maximum[1] * float(M_LN2) : INFINITY;
-                    static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + 128 * query + head_1] = lse1;
+                    if (H96 ? (head_1 & 63) < 48 : head_1 < p.ngroups)
+                        static_cast<float*>(p.softmax_lse_ptr)[int64_t(batch) * p.seqlen_q + p.ngroups * query + head_1 - (H96 ? wg * 16 : 0)] = lse1;
                     plan.factors[head_1] = t1 > 0.f ? 1.f / t1 : 0.f;
                 }
             }
@@ -1421,7 +1441,7 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
     hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(2 + wg, 256);
     float normalizers[8];
 #pragma unroll
-    for (int g = 0; g < 8; ++g)
+    for (int g = 0; g < (H96 ? 6 : 8); ++g)
         normalizers[g] = plan.factors[64 * wg + 8 * g + lane / 4];
     if constexpr (Fused) {
         // Each warpgroup owns eight WV groups. Reuse the four-group FP8
@@ -1439,39 +1459,49 @@ __device__ __forceinline__ void run(const View& p, char* storage) {
                 dst, 0, nullptr, tile, scale, plan.reduction + (wg + i) * 32, pv_warp, lane, wg);
         }
     } else {
-        store_h128_plain_output(p, batch, query, out, normalizers, pv_warp, lane, wg);
+        store_h128_plain_output<H96>(p, batch, query, out, normalizers, pv_warp, lane, wg);
     }
 }
 #endif
 
-template <bool Split, bool Fused = false>
+template <bool Split, bool Fused = false, bool H96 = false, bool Staggered = false>
 __global__ void __launch_bounds__(512, 1, 1) v32_h128_head_split_long_w8_kernel(__grid_constant__ const View p) {
 #if ACOMPUTE_VERSION >= 10500
     extern __shared__ char buffer[];
-    run<Split, Fused>(p, buffer);
+    run<Split, Fused, H96, Staggered>(p, buffer);
 #endif
 }
 
-template <bool Split, bool Fused = false>
+template <bool Split, bool Fused = false, bool H96 = false, bool Staggered = false>
 void launch(const View& p, hggcStream_t stream, int parts) {
-    auto kernel = &v32_h128_head_split_long_w8_kernel<Split, Fused>;
+    auto kernel = &v32_h128_head_split_long_w8_kernel<Split, Fused, H96, Staggered>;
     constexpr size_t bytes = 256 * 1024;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    kernel<<<dim3(p.q_orig, parts, p.b), 512, bytes, stream>>>(p);
+    const dim3 grid = Staggered ? dim3(p.b, parts, 1) : dim3(p.q_orig, parts, p.b);
+    kernel<<<grid, 512, bytes, stream>>>(p);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 } // namespace flashmla::dsa::hs64::v32_h128_w8
 
 namespace flashmla::dsa::hs64 {
 inline void v32_split::launch_h128_split(const View& p, hggcStream_t stream, int parts) {
-    v32_h128_w8::launch<true>(p, stream, parts);
+    if (p.ngroups == 96 && p.q_orig == 1 && p.topk == 2048 && parts == 2 &&
+        v32_staggered_tail(p.b))
+        v32_h128_w8::launch<true, false, false, true>(p, stream, parts);
+    else
+        v32_h128_w8::launch<true>(p, stream, parts);
 }
 
 void run_v32_head_split_long(const Flash_fwd_params& p, hggcStream_t stream) {
     v32_split::View view{};
     static_cast<Flash_fwd_params&>(view) = p;
-    if (p.ngroups == 128 && flashmla::dsa::v32_h128_native_long(int64_t(p.b) * p.q_orig)) {
-        v32_h128_w8::launch<false>(view, stream, 1);
+    const int64_t queries = int64_t(p.b) * p.q_orig;
+    if (p.ngroups > 64 && (flashmla::dsa::v32_h128_native_long(queries) ||
+                            (p.ngroups == 96 && queries == 39))) {
+        if (p.ngroups == 96)
+            v32_h128_w8::launch<false, false, true>(view, stream, 1);
+        else
+            v32_h128_w8::launch<false>(view, stream, 1);
         return;
     }
     v32_split::whole::launch(view, stream);

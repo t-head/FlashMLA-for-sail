@@ -14,6 +14,7 @@
 #include "kernel_traits.h"
 #include "utils.h"
 #include "kerutils/host/host.h"
+#include "prefill/sparse/config.h"
 #include "prefill/sparse/sparse_prefill_wg.cuh"
 #include "kerutils/device/ppu/softmax.cuh"
 #include "kerutils/device/ppu/mask.cuh"
@@ -312,7 +313,10 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
         }
     }
     if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
-        if (is_sm89_or_newer() && params.h_q >= 64 && params.h_q % 64 == 0 &&
+        const bool partial_v32 = params.d_qk == 576 && params.topk == 2048 &&
+            flashmla::sparse_prefill::wipc::is_v32_partial_head_count(params.h_q) &&
+            !params.attn_sink && !params.topk_length;
+        if (is_sm89_or_newer() && (partial_v32 || (params.h_q >= 64 && params.h_q % 64 == 0)) &&
             params.h_kv == 1 && params.d_v == 512 &&
             (params.d_qk == 512 || params.d_qk == 576)) {
             bool launched = false;
