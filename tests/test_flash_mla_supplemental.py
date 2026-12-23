@@ -21,6 +21,7 @@ import torch
 import flash_mla
 import kernelkit as kk
 import lib as _lib
+import quant
 import ref as _ref
 import test_flash_mla_dense_decoding as _dense
 
@@ -1040,3 +1041,179 @@ def test_v32_fused_prefill_fixed256(with_sink):
         expected = 1.0 if with_sink else 2.0
         torch.testing.assert_close(out.float() * sf, torch.full_like(out, expected, dtype=torch.float32),
                                    atol=0., rtol=8e-3)
+
+
+@pytest.mark.parametrize("heads", [24, 12, 6])
+@pytest.mark.parametrize("sk", [0, 1, 2049])
+@torch.inference_mode()
+def test_v32_small_heads_prefill_bounds(heads, sk):
+    """The final query has no following storage to absorb padded head stores."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    with _cuda_case(torch.bfloat16):
+        sq = 1 if sk <= 1 else 81
+        q = torch.ones(sq, heads, 576)
+        kv = torch.ones(sk, 1, 576)
+        ids = torch.full((sq, 1, 2048), -1, dtype=torch.int32)
+        if sk:
+            ids[::2, 0, -1] = sk - 1
+        storage = torch.full((sq * heads + 128, 512), -123.)
+        out = storage[64:-64].view(sq, heads, 512)
+        value, maximum, lse = flash_mla.flash_mla_sparse_fwd(q, kv, ids, 1., out=out)
+        assert value.data_ptr() == out.data_ptr()
+        assert (storage[:64] == -123.).all() and (storage[-64:] == -123.).all()
+        expected = torch.zeros_like(out)
+        expected_max = torch.full_like(maximum, -math.inf)
+        expected_lse = torch.full_like(lse, math.inf)
+        if sk:
+            expected[::2] = 1
+            expected_max[::2] = expected_lse[::2] = 576
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        torch.testing.assert_close(maximum, expected_max, atol=1e-4, rtol=0)
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("heads", [96, 48, 24, 12, 6])
+@pytest.mark.parametrize("sq,sk", [(24, 194), (81, 2081), (121, 8744)])
+@torch.inference_mode()
+def test_v32_partial_heads_sparse_prefill(heads, sq, sk):
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    with _cuda_case(torch.bfloat16):
+        p = _lib.TestParam(sq, sk, 2048, h_q=heads, d_qk=576, is_fp8=False, num_runs=0)
+        q = torch.randn(sq, heads, p.d_qk) / 10
+        kv = torch.randn(sk, 1, p.d_qk) / 10
+        # The short case has 171..194 live keys. Longer cases include
+        # an empty row and a lone key in the last tile.
+        ends = torch.arange(sk - sq + 1, sk + 1, dtype=torch.int32)[:, None]
+        ids = (ends - p.topk).clamp_min(0) + torch.arange(p.topk, dtype=torch.int32)
+        ids.masked_fill_(ids >= ends, -1)
+        if sk > 2 * p.topk:
+            # On 39 SMs, consecutive waves alternate between full rows and
+            # partial rows near KV bank boundaries. H96 also changes head tile.
+            ids = torch.randint(sk, ids.shape, dtype=torch.int32)
+            ids[::3, 3::17] = -1
+            for row, length in enumerate((63, 64, 65, 127, 128, 129, 191, 192, 193)):
+                ids[39 + row::39, length:] = -1
+        if sk > p.topk:
+            ids[0].fill_(-1)
+            ids[1, :-1] = -1
+            ids[1, -1] = sk - sq + 1
+        t = _lib.Testcase(p, torch.empty(0), q, kv, ids[:, None], p.d_qk**-0.5, None, None)
+        out, maximum, lse = _lib.run_flash_mla_sparse_fwd(p, t, False)
+        _, expected, expected_max, expected_lse = _ref.ref_sparse_attn_fwd(p, t)
+        assert out.dtype == torch.bfloat16
+        assert kk.check_is_allclose(
+            "out", out.float(), expected, abs_tol=8e-4, rel_tol=3.01 / 128, cos_diff_tol=7e-6,
+        )
+        for name, actual, target in [("max_logits", maximum, expected_max), ("lse", lse, expected_lse)]:
+            assert kk.check_is_allclose(name, actual, target, abs_tol=1e-6, rel_tol=2.01 / 65536)
+
+
+@pytest.mark.parametrize("heads", [96, 48, 24, 12, 6])
+@pytest.mark.parametrize("sk", [24575, 24576, 31009])
+@torch.inference_mode()
+def test_v32_partial_heads_prefill_pv_layout_and_rescale(heads, sk):
+    """Exercise all V columns and force a new maximum in different KV tiles."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    with _cuda_case(torch.bfloat16):
+        sq = 81
+        q = torch.zeros(sq, heads, 576)
+        kv = torch.zeros(sk, 1, 576)
+        ids = torch.full((sq, 1, 2048), -1, dtype=torch.int32)
+        # A logit gap of 64 makes the selected positive values exact in BF16.
+        # Different head groups rescale at different stages of the PV pipeline.
+        cols = torch.arange(512, dtype=torch.int32)
+        for group, slot in enumerate((0, 4 * 64, 2047)):
+            q[:, group::3, 512 + group] = 24
+            kv[group, 0, 512 + group] = 64
+            kv[group, 0, :512] = (cols * (group + 1) + group * 17) % 127 + 1
+            ids[:, 0, slot] = group
+        out, maximum, lse = flash_mla.flash_mla_sparse_fwd(q, kv, ids, 1.0 / 24)
+        expected = kv[torch.arange(heads) % 3, 0, :512].expand(sq, -1, -1)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        for stat in (maximum, lse):
+            torch.testing.assert_close(stat, torch.full_like(stat, 64), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("heads", [96, 48])
+@pytest.mark.parametrize("sq", [1, 3, 4, 5, 6, 8])
+@torch.inference_mode()
+def test_v32_partial_heads_sparse_decode(heads, sq):
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    with _cuda_case(torch.bfloat16):
+        p = _lib.RawTestParamForDecode(
+            b=2, h_q=heads, s_q=sq, h_kv=1, s_kv=4097, is_varlen=True,
+            topk=2048, is_fp8=True, enable_attn_sink=False, num_runs=0,
+        ).to_test_param()
+        page = p.decode.block_size
+        lengths = torch.tensor([2000, p.s_kv], dtype=torch.int32)
+        table = torch.randperm(2 * kk.cdiv(p.s_kv, page), dtype=torch.int32).view(2, -1)
+        kv = torch.randn(table.numel(), page, 1, p.d_qk) / 10
+        q = torch.randn(2, sq, heads, p.d_qk).clamp_(-1, 1)
+        # Sparse decode encodes causality in the indices. Mix -1 padding
+        # and a full 2048-token window across shuffled physical pages.
+        ends = lengths[:, None, None] - sq + torch.arange(1, sq + 1, dtype=torch.int32)[None, :, None]
+        ids = (ends - p.topk).clamp_min(0) + torch.arange(p.topk, dtype=torch.int32)
+        ids.masked_fill_(ids >= ends, -1)
+        slots = quant.abs_indices2indices_in_kvcache(ids, table, page)
+        scope = _lib.KVScope(p, lengths, table, kv, ids, slots, None)
+        scope.quant_and_dequant_()
+        packed = scope.get_kvcache_for_flash_mla().contiguous()
+        t = _lib.TestcaseForDecode(p, q, None, p.d_qk**-0.5, scope, None)
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, packed, table, lengths, p.d_v, *flash_mla.get_mla_metadata(),
+            is_fp8_kvcache=True, indices=slots,
+        )
+        expected, expected_lse = _ref.ref_sparse_attn_decode(p, t)
+        assert kk.check_is_allclose(
+            "out", out, expected, abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
+        )
+        assert kk.check_is_allclose("lse", lse, expected_lse, abs_tol=1e-6, rel_tol=8.01 / 65536)
+
+
+@pytest.mark.parametrize("heads", [96, 48])
+@pytest.mark.parametrize("b,sq", [
+    (1, 1), (20, 5), (4, 5), (7, 6), (8, 5), (13, 4),
+    (13, 3), (9, 6), (59, 1), (10, 6), (8, 8), (13, 5), (11, 6),
+    (13, 6), (16, 8), (97, 1), (66, 3), (65, 6),
+])
+@torch.inference_mode()
+def test_v32_partial_heads_sparse_decode_waves(heads, b, sq):
+    """Exercise a single query, a full wave, and H96 and H48 split tails on 39 SMs."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    with _cuda_case(torch.bfloat16):
+        layout = quant.FP8KVCacheLayout.V32_FP8Sparse
+        packed = quant.quantize_k_cache(torch.randn(2, 64, 1, 576) / 10, layout).contiguous()
+        # Keep the first two pages live. A larger arena exercises the long
+        # cache schedule even when a wave boundary cuts through a batch.
+        if b * sq >= 39 and b != 7:
+            packed = packed.repeat((b * 32, 1, 1, 1))
+        # Share two KV pages and put one live key in each 64-token tile.
+        # The reference only needs to gather the 32 live keys per query.
+        rows = torch.arange(b * sq, dtype=torch.int32)[:, None]
+        keys = (rows + torch.arange(32, dtype=torch.int32)) % 128
+        slots = torch.full((b * sq, 2048), -1, dtype=torch.int32)
+        slots[:, ::65] = keys
+        live = quant.dequantize_k_cache(packed[:2], layout).view(-1, 576)[keys.long()].float()
+
+        guarded = torch.full((b * sq * heads + 128, 512), -123.0)
+        out = guarded[64:-64].view(b, sq, heads, 512)
+        metadata = flash_mla.get_mla_metadata()
+        for _ in range(2):
+            q = torch.randn(b, sq, heads, 576).clamp_(-1, 1)
+            out.fill_(float("nan"))
+            actual, lse = flash_mla.flash_mla_with_kvcache(
+                q, packed, None, None, 512, *metadata, is_fp8_kvcache=True,
+                indices=slots.view(b, sq, 2048), out=out,
+            )
+            assert actual.data_ptr() == out.data_ptr()
+            assert (guarded[:64] == -123).all() and (guarded[-64:] == -123).all()
+            scores = q.flatten(0, 1).float() @ live.transpose(1, 2) / 24
+            expected = (scores.softmax(-1) @ live[..., :512]).view_as(out).bfloat16()
+            expected_lse = scores.logsumexp(-1).view(b, sq, heads).transpose(1, 2)
+            torch.testing.assert_close(actual, expected, atol=1e-3, rtol=2.01 / 128)
+            torch.testing.assert_close(lse, expected_lse, atol=1e-6, rtol=8.01 / 65536)

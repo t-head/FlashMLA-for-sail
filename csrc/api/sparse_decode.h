@@ -24,7 +24,8 @@ void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, hggcStr
 static bool use_v32_packed_wg(const Flash_fwd_params &p) {
     constexpr int64_t max_int = std::numeric_limits<int>::max();
     constexpr int64_t max_offset = std::numeric_limits<int64_t>::max();
-    if (p.d != 576 || p.d_v != 512 || (p.ngroups != 128 && p.ngroups != 64) ||
+    if (p.d != 576 || p.d_v != 512 ||
+        (p.ngroups != 128 && p.ngroups != 64 && p.ngroups != 96 && p.ngroups != 48) ||
         p.h != 1 || p.h_h_k_ratio != 1 || p.b <= 0 || p.q_orig <= 0 ||
         int64_t(p.seqlen_q) != int64_t(p.q_orig) * p.ngroups ||
         p.num_sm_parts <= 0 || p.num_sm_parts > 65535 ||
@@ -62,6 +63,37 @@ static bool use_v32_packed_wg(const Flash_fwd_params &p) {
            span_fits(p.b, p.seqlen_q, p.q_batch_stride, p.q_row_stride, 576, max_offset / 2) &&
            span_fits(p.b, p.seqlen_q, p.o_batch_stride, p.o_row_stride, 512, max_offset / 2) &&
            span_fits(p.b, p.q_orig, p.indices_batch_stride, p.indices_row_stride, p.topk, max_offset / 4);
+}
+
+// The partial-head kernels consume absolute KV slots. With packed query
+// strides, a full wave can end inside a multi-token batch. Reshape only
+// the local launch descriptor so the caller's metadata stays reusable.
+static int v32_partial_query_tail(Flash_fwd_params& p, int sm_count) {
+    const int64_t queries = int64_t(p.b) * p.q_orig;
+    if (queries <= sm_count || queries > 65535) return 0;
+    const int tail = queries % sm_count;
+    // H96 can run even a single full wave with its 48+48 head layout.
+    // A wider tail can fit one long and two short K partitions on each
+    // remaining CU. Limit the extra merge to grids with a material tail.
+    const bool staggered = p.ngroups == 96 && queries <= 10 * sm_count &&
+        flashmla::dsa::v32_staggered_tail(tail);
+    const int min_parts = p.ngroups == 96 ? 2 : 3;
+    if (!tail || (!staggered && tail * min_parts > sm_count)) return 0;
+    // Capacity is a scheduling hint only. Short caches rarely repay
+    // the extra launch, even when the final wave is nearly empty.
+    if (int64_t(p.num_blocks) * p.page_block_size < int64_t(p.b) * (p.topk + p.topk / 2))
+        return 0;
+    if (p.q_batch_stride != int64_t(p.seqlen_q) * p.q_row_stride ||
+        p.o_batch_stride != int64_t(p.seqlen_q) * p.o_row_stride ||
+        p.indices_batch_stride != int64_t(p.q_orig) * p.indices_row_stride)
+        return 0;
+    p.q_batch_stride /= p.q_orig;
+    p.o_batch_stride /= p.q_orig;
+    p.indices_batch_stride = p.indices_row_stride;
+    p.b = static_cast<int>(queries);
+    p.q_orig = 1;
+    p.seqlen_q = p.ngroups;
+    return tail;
 }
 
 namespace flashmla::dsa::v41 {
@@ -845,6 +877,18 @@ sparse_attn_decode_interface(
         kv.size(3) == 656 && !extra_kv && !extra_indices && !extra_topk_length;
     const bool packed_v32 = v32 && packed_inputs_supported() && use_v32_packed_wg(params);
     const bool use_v32_wg = packed_v32 && ngroups == 128;
+    // Partial head tiles use the plain V3.2 split/whole kernels only. Keep
+    // metadata and user buffers at the logical width even for multi-token Q.
+    // One query caps the split at 16 parts per half. The compact scheduled
+    // kernel avoids its partial-head scratch and reduction overhead.
+    const bool partial_v32 = packed_v32 && (ngroups == 48 || ngroups == 96) && queries > 1 &&
+        sm_count == 39 && params.topk == 2048 && !enable_batch_invariant && !topk_length &&
+        params.b <= 65535 && params.q_orig <= 65535 && !params.attn_sink_ptr &&
+        params.scale_softmax > 0.f && params.scale_softmax <= 1.f &&
+        params.k_batch_stride == int64_t(params.page_block_size) * 656 &&
+        flashmla::dsa::sparse_decode_hs64_addressing_supported(params) &&
+        flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
+            params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride);
     const bool direct_wg = use_v32_wg &&
         params.k_batch_stride == int64_t(params.page_block_size) * 656 &&
         uint64_t(params.num_blocks) <= (uint64_t{1} << 32) / params.k_batch_stride;
@@ -854,22 +898,28 @@ sparse_attn_decode_interface(
         flashmla::dsa::sparse_decode_hs64_addressing_supported(params) &&
         flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
             params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride);
-    const int split_rows = flashmla::dsa::v32_head_split_rows(params.b, params.q_orig, sm_count, false);
-    const bool v32_split = h64_tiles && params.topk == 2048 &&
-        params.k_batch_stride > 0 && uint64_t(params.num_blocks) <= (uint64_t{1} << 32) / params.k_batch_stride &&
-        split_rows > 0;
+    const bool partial_h64 = partial_v32 && ngroups == 48;
+    const int query_tail = partial_v32 ? v32_partial_query_tail(params, sm_count) : 0;
+    const int split_rows = partial_h64 && query_tail ? query_tail :
+        partial_h64 && queries <= sm_count / 2 ? params.b :
+        flashmla::dsa::v32_head_split_rows(params.b, params.q_orig, sm_count, false);
+    const bool v32_split = split_rows > 0 && (partial_h64 ||
+        (h64_tiles && params.topk == 2048 && params.k_batch_stride > 0 &&
+         uint64_t(params.num_blocks) <= (uint64_t{1} << 32) / params.k_batch_stride));
     const bool direct_v32 = v32 && !enable_batch_invariant && !topk_length &&
         params.b > 0 && params.b <= 65535 && ngroups <= 64 &&
-        (v32_split || flashmla::dsa::v32_use_complete_queries(queries, params.topk, sm_count, ngroups == 64));
-    const bool direct_v32_h64 = direct_v32 && h64_tiles;
-    const bool direct_v32_h128 = direct_wg && !enable_batch_invariant && !topk_length &&
+        (partial_h64 || v32_split || flashmla::dsa::v32_use_complete_queries(queries, params.topk, sm_count, ngroups == 64));
+    const bool direct_v32_h64 = direct_v32 && (h64_tiles || partial_h64);
+    const bool direct_v32_h128 = (partial_v32 && ngroups == 96) ||
+        (direct_wg && !enable_batch_invariant && !topk_length &&
         sm_count == 39 && params.topk >= 256 && params.topk <= 2048 && params.topk % 128 == 0 &&
         params.scale_softmax > 0.f && params.scale_softmax <= 1.f &&
         params.b > 0 && params.b <= 65535 && !params.attn_sink_ptr &&
         flashmla::dsa::sparse_decode_hs64_addressing_supported(params) &&
         flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-            params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride);
-    const int h128_split_tail = direct_v32_h128 ? flashmla::dsa::v32_h128_split_tail_batches(params) : 0;
+            params.num_blocks, params.page_block_size, 656, 16, params.k_batch_stride));
+    const int h128_split_tail = direct_v32_h128 ?
+        (query_tail ? query_tail : flashmla::dsa::v32_h128_split_tail_batches(params)) : 0;
 
     // The cached metadata remains valid for layers that still split K. Only
     // override the local descriptor for launches that schedule their own work.
@@ -936,8 +986,8 @@ sparse_attn_decode_interface(
                 auto scratch = torch::empty({words}, opts.dtype(at::kFloat));
                 flashmla::dsa::hs64::run_v32_head_split(tail_params, stream, scratch.data_ptr<float>());
             } else if (direct_v32_h64) {
-                if (ngroups == 64 && !v32_split && flashmla::dsa::v32_head_split_long(
-                        queries, params.topk, sm_count, params.scale_softmax)) {
+                if (!v32_split && (partial_h64 || flashmla::dsa::v32_head_split_long(
+                        queries, params.topk, sm_count, params.scale_softmax))) {
                     flashmla::dsa::hs64::run_v32_head_split_long(params, stream);
                 } else if (v32_split) {
                     const int words = flashmla::dsa::v32_head_split_floats(split_rows * params.q_orig);
@@ -947,7 +997,7 @@ sparse_attn_decode_interface(
                     if (prefix) {
                         auto bulk = params;
                         bulk.b = bulk.num_sm_parts = prefix;
-                        if (flashmla::dsa::v32_head_split_long(
+                        if (partial_h64 || flashmla::dsa::v32_head_split_long(
                                 int64_t(prefix) * params.q_orig, params.topk, sm_count, params.scale_softmax)) {
                             flashmla::dsa::hs64::run_v32_head_split_long(bulk, stream);
                         } else {

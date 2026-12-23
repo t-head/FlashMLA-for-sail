@@ -52,6 +52,7 @@
 
 #include "kerutils/common/common.h"
 #include "kerutils/host/hardware_info.h"
+#include "prefill/sparse/config.h"
 #include "sparse/fused_v41_hs64.cuh"
 #if __has_include("kerutils/common/api_compat.h")
 #include "kerutils/common/api_compat.h"
@@ -351,8 +352,10 @@ inline bool can_launch_wipc_sparse(const SparsePrefillParams& p) {
         || ((reinterpret_cast<uintptr_t>(p.kv) & 15u) == 0
             && (p.s_kv == 1 || (p.stride_kv_s_kv >= 0 && (p.stride_kv_s_kv % 8) == 0)));
     const bool aligned_out = (reinterpret_cast<uintptr_t>(p.out) & 15u) == 0;
-    const bool tasks_ok = p.s_q >= 1 && p.h_q >= 64 && (p.h_q % 64) == 0
-        && int64_t(p.s_q) * (p.h_q / 64) <= std::numeric_limits<int>::max();
+    const bool partial_v32 = HEAD_DIM == 576 && p.topk == 2048 &&
+        is_v32_partial_head_count(p.h_q) && !p.attn_sink && !p.topk_length;
+    const bool tasks_ok = p.s_q >= 1 && (partial_v32 || (p.h_q >= 64 && p.h_q % 64 == 0))
+        && int64_t(p.s_q) * ((int64_t(p.h_q) + 63) / 64) <= std::numeric_limits<int>::max();
     return tasks_ok
         && p.h_kv == 1
         && p.s_kv >= 0
@@ -407,6 +410,12 @@ using BaseT = flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64
 using Base512 = BaseT<512>;
 using TiledMmaQK         = typename Base512::TiledMma;
 using TiledMmaPV         = typename Base512::TiledMmaPV;
+// A single partial head tile splits columns across all eight PV warps.
+// Keep the 64-row QK layout, but round the PV work up only to the MMA height.
+template <int Heads>
+inline constexpr int kPvRowsFor = Heads > 0 && Heads <= 48 ? (Heads + 15) / 16 * 16 : 64;
+using TiledMmaPV1x8      = TiledMMA<typename Base512::MMA_Atom_Arch,
+    Layout<Shape<_1, _8, _1>>, Tile<_16, _128, _16>>;
 using SmemCopyAtomQU16   = Copy_Atom<WipcTsmPairedUnit16<false, false, 8>, InputT>;
 using SmemCopyAtomKU16   = Copy_Atom<WipcTsmPairedUnit16<true,  false, 8>, InputT>;
 using SmemCopyAtomKTail  = Copy_Atom<WipcTsmPairedUnit16<true,  false, 0>, InputT>;
@@ -590,7 +599,14 @@ __forceinline__ __device__ void issue_load_q_fused_tiles(
     }
 }
 
-template <int HEAD_DIM>
+// H6 and H12 share one 16-row PV tile. H12 is the compile-time upper
+// bound for this pair. Tensor addresses and masks use the actual count.
+template <int Heads>
+__forceinline__ __device__ int logical_heads(const WipcParams& params) {
+    return (Heads == 0 || Heads == 12) ? params.h_q : Heads;
+}
+
+template <int HEAD_DIM, int LOGICAL_HEADS = 0>
 __forceinline__ __device__ void issue_load_q_unfused(
     const WipcParams& params, int batch_idx, int h_offset, uint32_t bank_off, int tid_wg)
 {
@@ -601,22 +617,29 @@ __forceinline__ __device__ void issue_load_q_unfused(
     const int r1 = r0 + 32;
     const int col = (tid_wg & 7) * 8;
 
-    const auto* src0 = src_base + int64_t(h_offset + r0) * params.stride_q_h_q + col;
-    const auto* src1 = src_base + int64_t(h_offset + r1) * params.stride_q_h_q + col;
+    // Both halves may contain padding. Even a zero-fill copy needs an
+    // in-bounds source, including the RoPE columns of the last query.
+    const int heads = logical_heads<LOGICAL_HEADS>(params);
+    constexpr bool full_first_half = LOGICAL_HEADS % 64 == 0 || LOGICAL_HEADS % 64 >= 32;
+    const bool valid0 = full_first_half || h_offset + r0 < heads;
+    const bool valid1 = LOGICAL_HEADS % 64 == 0 || (kPvRowsFor<LOGICAL_HEADS> != 16 && h_offset + r1 < heads);
+    const int safe_r0 = valid0 ? r0 : 0;
+    const auto* src0 = src_base + int64_t(h_offset + safe_r0) * params.stride_q_h_q + col;
+    const auto* src1 = src_base + int64_t(h_offset + (valid1 ? r1 : safe_r0)) * params.stride_q_h_q + col;
     auto* dst0 = dst + flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::paired_q_offset<64>(r0, col);
     auto* dst1 = dst + flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::paired_q_offset<64>(r1, col);
 
     cute::for_each(cute::make_int_sequence<8>{}, [&](auto t_slot) {
         constexpr int tile = decltype(t_slot)::value;
         constexpr int d_tile_off = (tile & ~1) * 4096 + (tile & 1) * 512;
-        __ppu_pipeline_memcpy_async_zfill(dst0 + d_tile_off, src0 + tile * 64, 16, 0, 4);
-        __ppu_pipeline_memcpy_async_zfill(dst1 + d_tile_off, src1 + tile * 64, 16, 0, 4);
+        __ppu_pipeline_memcpy_async_zfill(dst0 + d_tile_off, src0 + tile * 64, 16, valid0 ? 0 : 16, 4);
+        __ppu_pipeline_memcpy_async_zfill(dst1 + d_tile_off, src1 + tile * 64, 16, valid1 ? 0 : 16, 4);
     });
     if constexpr (HEAD_DIM == 576) {
         auto* dst_t8_0 = dst + flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::native_offset<64>(r0, 512 + col);
         auto* dst_t8_1 = dst + flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::native_offset<64>(r1, 512 + col);
-        __ppu_pipeline_memcpy_async_zfill(dst_t8_0, src0 + 512, 16, 0, 4);
-        __ppu_pipeline_memcpy_async_zfill(dst_t8_1, src1 + 512, 16, 0, 4);
+        __ppu_pipeline_memcpy_async_zfill(dst_t8_0, src0 + 512, 16, valid0 ? 0 : 16, 4);
+        __ppu_pipeline_memcpy_async_zfill(dst_t8_1, src1 + 512, 16, valid1 ? 0 : 16, 4);
     }
 }
 
@@ -1207,6 +1230,10 @@ __forceinline__ __device__ void wg0_finalize_stats_direct(
         const float2 peer = smem.sCrossN_L[1 - warp_n][row_pair];
         const bool has_sink = (params.attn_sink_ptr != nullptr);
         const int r = row0 + mr * 8;
+        const int h_stride = logical_heads<H_Q_STATIC>(params);
+        if constexpr (H_Q_STATIC % 64 != 0) {
+            if (h_offset + r >= h_stride) return;
+        }
         const float sum = (mr == 0) ? (rL[0] + peer.x) : (rL[1] + peer.y);
         const float m_val = (mr == 0) ? rM[0] : rM[1];
         const float m_true = (mr == 0) ? rM_true[0] : rM_true[1];
@@ -1222,7 +1249,6 @@ __forceinline__ __device__ void wg0_finalize_stats_direct(
             denom += expf(sink_v - m_val * (float)M_LN2);
         }
         smem.sSinkScale[q_ring][r] = empty ? __uint_as_float(0x7fc00000u) : __fdividef(1.0f, denom);
-        const int64_t h_stride = (H_Q_STATIC > 0) ? int64_t(H_Q_STATIC) : int64_t(params.h_q);
         const int64_t gidx = int64_t(batch_idx) * h_stride + h_offset + r;
         const float lse_v = empty ? INFINITY : fmaf(m_val, (float)M_LN2, logf(sum));
         const float max_v = (no_valid || m_nan) ? -INFINITY : m_true * (float)M_LN2;
@@ -1235,7 +1261,7 @@ template <bool FUSED, OutputFormat OUT_FMT, bool PER_TOKEN_SCALE, int H_Q_STATIC
 __forceinline__ __device__ void write_empty_row(
     const WipcParams& params, int batch_idx, int h_offset, int tid_wg)
 {
-    const int64_t h_stride = (H_Q_STATIC > 0) ? int64_t(H_Q_STATIC) : int64_t(params.h_q);
+    const int h_stride = logical_heads<H_Q_STATIC>(params);
     const int h_group_base = h_offset >> 3;
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
 
@@ -1243,7 +1269,10 @@ __forceinline__ __device__ void write_empty_row(
         auto* out_vec = reinterpret_cast<uint4*>(
             params.out_ptr + (int64_t(batch_idx) * h_stride + h_offset) * 512 * sizeof(InputT));
         #pragma unroll
-        for (int i = 0; i < 16; ++i) out_vec[i * 256 + tid_wg] = zero;
+        for (int i = 0; i < 16; ++i) {
+            if (H_Q_STATIC % 64 == 0 || h_offset + i * 4 + tid_wg / 64 < h_stride)
+                out_vec[i * 256 + tid_wg] = zero;
+        }
     } else {
         auto* out_vec = reinterpret_cast<uint4*>(
             params.out_ptr + (int64_t(batch_idx) * h_stride + h_offset) * 512);
@@ -1267,21 +1296,24 @@ __forceinline__ __device__ void write_empty_row(
                         + int64_t(word) * params.stride_out_sf_word] = empty_sf;
         }
     }
-    if (tid_wg < 64) {
+    if (tid_wg < 64 && (H_Q_STATIC % 64 == 0 || h_offset + tid_wg < h_stride)) {
         const int64_t idx = int64_t(batch_idx) * h_stride + h_offset + tid_wg;
         params.lse[idx]        = INFINITY;
         params.max_logits[idx] = -INFINITY;
     }
 }
 
-template <bool DO_SCALE, bool DEEP_V_PIPE = false, bool EARLY_V_SYNC = false, typename FragO>
+template <bool DO_SCALE, bool DEEP_V_PIPE = false, bool EARLY_V_SYNC = false,
+          int PV_ROWS = 64, typename FragO>
 __forceinline__ __device__ void wg1_pv_full_512(
     uint32_t sP_off, uint32_t bank_off, const float* sScale_stage, uint32_t need_scale_mask,
     FragO& rO_lo, FragO& rO_hi, int tid_wg, int prefetched_bank = -1)
 {
-    TiledMmaPV mma;
+    static_assert(decltype(size(rO_lo))::value == PV_ROWS);
+    constexpr bool kNarrowPv = PV_ROWS < 64;
+    std::conditional_t<kNarrowPv, TiledMmaPV1x8, TiledMmaPV> mma;
     const int warp_P = __builtin_ppu_to_uniform_b32(tid_wg / 32);
-    const int cute_warp_P = (warp_P & 1) * 32;
+    const int cute_warp_P = kNarrowPv ? 0 : (warp_P & 1) * 32;
     const int cute_warp_V = __ppu_read_firstlane(tid_wg / 32) * 32;
 
     auto copy_P  = make_tiled_copy_A(SmemCopyAtomPU16{}, mma);
@@ -1297,7 +1329,7 @@ __forceinline__ __device__ void wg1_pv_full_512(
     auto tVhi = thr_Vt.partition_S(make_mix_tensor_like(sVhi));
 
     auto thr_mma = mma.get_slice(tid_wg);
-    auto sP_seed = local_tile(sP, Shape<_64, _16>{}, Coord<_0, _0>{});
+    auto sP_seed = local_tile(sP, Shape<Int<PV_ROWS>, _16>{}, Coord<_0, _0>{});
     auto sV_seed = local_tile(sVlo, Shape<_256, _16>{}, Coord<_0, _0>{});
     using FragP1 = decltype(thr_mma.partition_fragment_A(sP_seed));
     using FragV1 = decltype(thr_mma.partition_fragment_B(sV_seed));
@@ -1309,7 +1341,13 @@ __forceinline__ __device__ void wg1_pv_full_512(
     auto load_p = [&](auto k) {
         constexpr int ki = decltype(k)::value;
         auto dst = thr_P.retile_D(prob[ki & 1]);
-        cute::copy(copy_P, tP(_, _, Int<ki>{}), dst(_, _, _0{}));
+        if constexpr (kNarrowPv) {
+            cute::for_each(cute::make_int_sequence<PV_ROWS / 16>{}, [&](auto m) {
+                cute::copy(copy_P, tP(_, m, Int<ki>{}), dst(_, m, _0{}));
+            });
+        } else {
+            cute::copy(copy_P, tP(_, _, Int<ki>{}), dst(_, _, _0{}));
+        }
     };
     auto load_v = [&](auto s) {
         constexpr int si = decltype(s)::value;
@@ -1325,30 +1363,43 @@ __forceinline__ __device__ void wg1_pv_full_512(
 
     if constexpr (DO_SCALE) {
         if (__ppu_read_firstlane(need_scale_mask) != 0u) {
-            const uint32_t wm_lo = __ppu_read_firstlane((tid_wg >> 5) & 1);
-            const uint32_t pair_mask = __ppu_read_firstlane((need_scale_mask >> (wm_lo * 8)) & 0x00ff00ffu);
-            const int r0 = wm_lo * 16 + ((tid_wg & 31) >> 2);
             auto rc_lo = make_tensor(rO_lo.data(), flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO_lo.layout()));
             auto rc_hi = make_tensor(rO_hi.data(), flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO_hi.layout()));
             auto scale_row_pk2 = [&](auto& rc, auto m_c, float2 s2) {
                 constexpr int m = decltype(m_c)::value;
                 #pragma unroll
-                for (int n = 0; n < 16; n += 2) {
+                for (int n = 0; n < (kNarrowPv ? 8 : 16); n += 2) {
                     const float2 v = __fmul2_rn(float2{rc(m, n), rc(m, n + 1)}, s2);
                     rc(m, n) = v.x; rc(m, n + 1) = v.y;
                 }
             };
-            if (__ppu_read_firstlane((pair_mask & 0xffu) != 0u)) {
-                const float2 s0 = {sScale_stage[r0],     sScale_stage[r0]};
-                const float2 s1 = {sScale_stage[r0 + 8], sScale_stage[r0 + 8]};
-                scale_row_pk2(rc_lo, Int<0>{}, s0); scale_row_pk2(rc_hi, Int<0>{}, s0);
-                scale_row_pk2(rc_lo, Int<1>{}, s1); scale_row_pk2(rc_hi, Int<1>{}, s1);
-            }
-            if (__ppu_read_firstlane((pair_mask >> 16) != 0u)) {
-                const float2 s2 = {sScale_stage[r0 + 32], sScale_stage[r0 + 32]};
-                const float2 s3 = {sScale_stage[r0 + 40], sScale_stage[r0 + 40]};
-                scale_row_pk2(rc_lo, Int<2>{}, s2); scale_row_pk2(rc_hi, Int<2>{}, s2);
-                scale_row_pk2(rc_lo, Int<3>{}, s3); scale_row_pk2(rc_hi, Int<3>{}, s3);
+            if constexpr (kNarrowPv) {
+                cute::for_each(cute::make_int_sequence<PV_ROWS / 16>{}, [&](auto tile) {
+                    constexpr int t = decltype(tile)::value;
+                    if (__ppu_read_firstlane((need_scale_mask >> (t * 8)) & 0xffu)) {
+                        const int row = t * 16 + ((tid_wg & 31) >> 2);
+                        const float2 x = {sScale_stage[row], sScale_stage[row]};
+                        const float2 y = {sScale_stage[row + 8], sScale_stage[row + 8]};
+                        scale_row_pk2(rc_lo, Int<2 * t>{}, x); scale_row_pk2(rc_hi, Int<2 * t>{}, x);
+                        scale_row_pk2(rc_lo, Int<2 * t + 1>{}, y); scale_row_pk2(rc_hi, Int<2 * t + 1>{}, y);
+                    }
+                });
+            } else {
+                const uint32_t wm_lo = __ppu_read_firstlane((tid_wg >> 5) & 1);
+                const uint32_t pair_mask = __ppu_read_firstlane((need_scale_mask >> (wm_lo * 8)) & 0x00ff00ffu);
+                const int r0 = wm_lo * 16 + ((tid_wg & 31) >> 2);
+                if (__ppu_read_firstlane((pair_mask & 0xffu) != 0u)) {
+                    const float2 s0 = {sScale_stage[r0],     sScale_stage[r0]};
+                    const float2 s1 = {sScale_stage[r0 + 8], sScale_stage[r0 + 8]};
+                    scale_row_pk2(rc_lo, Int<0>{}, s0); scale_row_pk2(rc_hi, Int<0>{}, s0);
+                    scale_row_pk2(rc_lo, Int<1>{}, s1); scale_row_pk2(rc_hi, Int<1>{}, s1);
+                }
+                if (__ppu_read_firstlane((pair_mask >> 16) != 0u)) {
+                    const float2 s2 = {sScale_stage[r0 + 32], sScale_stage[r0 + 32]};
+                    const float2 s3 = {sScale_stage[r0 + 40], sScale_stage[r0 + 40]};
+                    scale_row_pk2(rc_lo, Int<2>{}, s2); scale_row_pk2(rc_hi, Int<2>{}, s2);
+                    scale_row_pk2(rc_lo, Int<3>{}, s3); scale_row_pk2(rc_hi, Int<3>{}, s3);
+                }
             }
         }
     }
@@ -1358,6 +1409,14 @@ __forceinline__ __device__ void wg1_pv_full_512(
         cute::for_each(cute::make_int_sequence<4>{}, [&](auto k) {
             constexpr int ki = decltype(k)::value;
             if constexpr (2 * ki + 2 < 8) load_v(Int<2 * ki + 2>{});
+            if constexpr (kNarrowPv && !EARLY_V_SYNC && ki == 3) {
+                // A pending refill targets a different bank. Let QK consume it
+                // while this warp finishes the two register-only MMAs.
+                if (prefetched_bank >= 0) {
+                    FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                    __ppu_barrier_arrive(__ppu_read_firstlane(3 + prefetched_bank), 512, kTsmBarFc);
+                }
+            }
             // All V loads are complete before the final pair of register MMAs.
             if constexpr (EARLY_V_SYNC && ki == 3) __ppu_barrier_sync(7, 256, kConsBarFc);
             cute::gemm(mma, prob[ki & 1](_, _, _0{}), val[(2 * ki) & 3](_, _, _0{}), rO_lo);
@@ -1589,20 +1648,29 @@ __forceinline__ __device__ void wg1_store_bf16_half(
 {
     auto rc = make_tensor(rO.data(),
         flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO.layout()));
-    const int st_row = ((tid_wg >> 5) & 1) * 16 + ((tid_wg & 31) >> 2);
-    const int st_col = (tid_wg >> 6) * 16 + (tid_wg & 3) * 2 + col_offset;
-    cute::for_each(cute::make_int_sequence<4>{}, [&](auto m_slot) {
+    constexpr bool kNarrowPv = kPvRowsFor<H_Q_STATIC> < 64;
+    const int heads = logical_heads<H_Q_STATIC>(params);
+    const int warp = tid_wg >> 5;
+    const int st_row = (kNarrowPv ? 0 : (warp & 1) * 16) + ((tid_wg & 31) >> 2);
+    // The paired V layout interleaves 8-column groups. With 1x8 PV,
+    // warps 4..7 write the upper eight columns of each 16-column group.
+    const int warp_col = kNarrowPv ? (warp & 3) * 16 + (warp >> 2) * 8 : (warp >> 1) * 16;
+    const int st_col = warp_col + (tid_wg & 3) * 2 + col_offset;
+    cute::for_each(cute::make_int_sequence<kNarrowPv ? (H_Q_STATIC + 7) / 8 : 4>{}, [&](auto m_slot) {
         constexpr int m = decltype(m_slot)::value;
-        const int head = st_row + (m & 1) * 8 + (m >> 1) * 32;
+        const int head = st_row + (m & 1) * 8 + (m >> 1) * (kNarrowPv ? 16 : 32);
+        if constexpr (H_Q_STATIC % 64 != 0) {
+            if (h_offset + head >= heads) return;
+        }
         const float raw_sf = smem.sSinkScale[q_ring][head];
         const float sf = (__float_as_uint(raw_sf) < 0x7f800000u) ? raw_sf : 0.0f;
         InputT* dst = reinterpret_cast<InputT*>(params.out_ptr)
-                    + (int64_t(batch_idx) * H_Q_STATIC + h_offset + head) * 512 + st_col;
-        cute::for_each(cute::make_int_sequence<8>{}, [&](auto pair) {
+                    + (int64_t(batch_idx) * heads + h_offset + head) * 512 + st_col;
+        cute::for_each(cute::make_int_sequence<kNarrowPv ? 4 : 8>{}, [&](auto pair) {
             constexpr int t = decltype(pair)::value;
             constexpr int n = (t >> 2) * 8 + (t & 1) * 4 + (t & 2);
             const float2 p = __fmul2_rn(float2{rc(m, n), rc(m, n + 1)}, float2{sf, sf});
-            *reinterpret_cast<__ppu_bfloat162*>(dst + (t >> 1) * 64 + (t & 1) * 8) =
+            *reinterpret_cast<__ppu_bfloat162*>(dst + (t >> 1) * 64 + (t & 1) * (kNarrowPv ? 128 : 8)) =
                 FLASH_MLA_FLOAT22BF162_RN({(p.x == p.x) ? p.x : 0.0f, (p.y == p.y) ? p.y : 0.0f});
         });
     });
@@ -1965,7 +2033,8 @@ __forceinline__ __device__ void wg1_preload_kv1(
 enum class WipcSchedule { Default, SingleWave, Short, Peeled };
 
 template <int HEAD_DIM, bool FUSED, bool ENABLE_NORM, OutputFormat OUT_FMT, bool PER_TOKEN_SCALE,
-          int H_Q_STATIC, bool KV_I64 = false, WipcSchedule SCHEDULE = WipcSchedule::Default>
+          int H_Q_STATIC, bool KV_I64 = false, WipcSchedule SCHEDULE = WipcSchedule::Default,
+          int LOGICAL_HEADS = H_Q_STATIC>
 __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
 {
     using SmemPlan = WipcSmemPlan<HEAD_DIM, FUSED, ENABLE_NORM, PER_TOKEN_SCALE, H_Q_STATIC>;
@@ -1986,7 +2055,19 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr bool     kV32H128 = kV32Narrow && H_Q_STATIC == 128;
     constexpr bool     kLongH64 = kV32Narrow && H_Q_STATIC == 64 && SCHEDULE == WipcSchedule::Peeled;
     constexpr bool     kLongV32 = kLongH64 || kV32H128;
+    // Decide once per CTA. The H48 hot loop needs a different V fence
+    // for large KV buffers with a substantial prefix.
+    const bool long_h48 = LOGICAL_HEADS == 48 && params.s_kv >= 12 * params.topk &&
+                          params.s_kv - params.s_q >= params.topk + params.topk / 2;
     constexpr bool     kDirectBf16 = kSparseV4 || (kLongV32 && !FUSED);
+    static_assert(LOGICAL_HEADS == H_Q_STATIC ||
+                  (kLongV32 && !FUSED && is_v32_partial_head_count(LOGICAL_HEADS) &&
+                   (LOGICAL_HEADS + 63) / 64 * 64 == H_Q_STATIC));
+    constexpr bool     kPartialHeads = LOGICAL_HEADS != H_Q_STATIC;
+    constexpr int      kPvRows = kPvRowsFor<LOGICAL_HEADS>;
+    constexpr bool     kNarrowPv = kPvRows < 64;
+    // Partial tiles overlap the final PV with row statistics like H128.
+    constexpr bool     kOverlapPv = kV32H128 || kPartialHeads;
     constexpr bool     kDirectOutput = kDirectBf16 || kUseRegDirectCh4k;
     constexpr bool     kShort = SCHEDULE == WipcSchedule::Short;
     constexpr bool     kPeeled = kV32H128 || SCHEDULE == WipcSchedule::Peeled
@@ -2001,7 +2082,8 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr bool     kNarrowH64 = kSparseV4H64 && !KV_I64;
     constexpr bool     kVoteIndex = kGroupQueryRuns && !KV_I64 && !PER_TOKEN_SCALE;
     constexpr int      kQueriesPerCu = kNarrowH64 ? 4 : 2;
-    constexpr int      kKvCopyPolicy = kV4Pipeline ? 1 : 4;
+    // The 16- and 32-row PV tiles leave less work to hide KV latency.
+    constexpr int      kKvCopyPolicy = (kV4Pipeline || kPvRows <= 32) ? 1 : 4;
     constexpr int      kStartupPolicy = kShort ? 1 : kKvCopyPolicy;
     constexpr auto issue_startup_kv = issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>;
 
@@ -2123,7 +2205,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
         }
     };
 
-    if (params.attn_sink_ptr != nullptr) {
+    if (params.attn_sink_ptr != nullptr && LOGICAL_HEADS == H_Q_STATIC) {
         if constexpr (H_Q_STATIC == 64) {
             if (tidx < 64) smem.sSink[tidx] = __ldg(params.attn_sink_ptr + tidx);
         } else if constexpr (H_Q_STATIC == 128) {
@@ -2151,7 +2233,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             if (!params.topk_len_ptr && length >= 1024) {
                 const int* base = params.indices_ptr + int64_t(row) * params.stride_indices_s_q;
                 if (__ldg(base + length - 1) != -1) return length;
-                if constexpr (kV32H128 || (kLongH64 && FUSED)) {
+                if constexpr (kOverlapPv || (kLongH64 && FUSED)) {
                     // Each lane tests two indices per 64-key PV block. The
                     // warp keeps through the last nonempty block and falls
                     // back to the smaller chunks below for a short prefix.
@@ -2172,7 +2254,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     // Preserve the masked path for an all-padding row.
                     if (length == 0) return 1;
                 }
-                constexpr int kChunk = kLongH64 ? 128 : 64;
+                constexpr int kChunk = kLongH64 && !kPartialHeads ? 128 : 64;
                 #pragma unroll 1
                 while (length > kChunk) {
                     int bits = -1;
@@ -2232,7 +2314,6 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             batch_idx = __ppu_read_firstlane(batch_idx);
             h_offset  = __ppu_read_firstlane(h_offset);
             next_b    = __ppu_read_firstlane(next_b);
-            (void)next_h_off;
 
             const int seqlen_k = carried_sk;
             const int cur_tok_pos = carried_pos;
@@ -2316,9 +2397,11 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 }
             } else {
                 if (was_pref) {
-                    __ppu_barrier_sync(3 + b1, 512, kConsBarFc);
-                    issue_load_q_unfused<HEAD_DIM>(params, batch_idx, h_offset, b1_off, tid_wg);
-                    FLASH_MLA_PIPE_COMMIT();
+                    if constexpr (!kPartialHeads) {
+                        __ppu_barrier_sync(3 + b1, 512, kConsBarFc);
+                        issue_load_q_unfused<HEAD_DIM, LOGICAL_HEADS>(params, batch_idx, h_offset, b1_off, tid_wg);
+                        FLASH_MLA_PIPE_COMMIT();
+                    }
                     if (has_next) hoisted_next_sk = row_length(next_b);
                     if (num_blocks > 1) prefetch_idx_row(idx_row, 1, seqlen_k, tid_wg, pre_idx1);
                     if (num_blocks > 2) prefetch_idx_row(idx_row, 2, seqlen_k, tid_wg, pre_idx2);
@@ -2332,7 +2415,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     issue_startup_kv(params, k_dst_lane, k_dst_t8_lane, b0_off,
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                     acquire_bank(b1);
-                    issue_load_q_unfused<HEAD_DIM>(params, batch_idx, h_offset, b1_off, tid_wg);
+                    issue_load_q_unfused<HEAD_DIM, LOGICAL_HEADS>(params, batch_idx, h_offset, b1_off, tid_wg);
                     FLASH_MLA_PIPE_COMMIT();
                     if (has_next) hoisted_next_sk = row_length(next_b);
                     if (num_blocks > 2) prefetch_idx_row(idx_row, 2, seqlen_k, tid_wg, pre_idx2);
@@ -2473,14 +2556,14 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     // Publish P[t-1] before the last QK steps. WG1 reads a different
                     // bank, and the next KV wait depends on WG1 finishing PV[t-1],
                     // so WG0 cannot arrive twice on barrier 13 before WG1 joins.
-                    constexpr int kPvLead = kV32H128 ? 4 : 0;
+                    constexpr int kPvLead = LOGICAL_HEADS == 24 ? 2 : (kOverlapPv ? 4 : 0);
                     wg0_qk_full_regQ<HEAD_DIM, kPvLead>(rQ, s_off, rP, tid_wg);
                     // The bank barrier above already published the validity mask.
                     uint64_t bad_mask;
                     if constexpr (kLongV32) bad_mask = smem.sHasInvalid[s];
-                    if constexpr (!kV32H128) __ppu_barrier_sync(13, 512, kPeeled ? kTsmBarFc : kConsBarFc);
+                    if constexpr (!kOverlapPv) __ppu_barrier_sync(13, 512, kPeeled ? kTsmBarFc : kConsBarFc);
                     if constexpr (!kLongV32) bad_mask = smem.sHasInvalid[s];
-                    wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM, kV32H128>(
+                    wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM, kOverlapPv>(
                         rP, smem.sValid[s], bad_mask, smem, s, scale_log2, tid_wg,
                         rM, rM_true, rL, exact_mode, rSc0, rSc1);
                     if (!kPeeled && t + 1 < num_blocks) __ppu_barrier_arrive(s, 512, kTsmBarFc);
@@ -2492,20 +2575,20 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             // statistics. Join on barrier 12 before reading the output scale.
             // For wide H64, overlap as soon as all three KV banks are used,
             // including the final row or a row followed by an empty query.
-            const bool overlap_stats = kV32H128 || (kSparseV4H64 && (KV_I64 ? num_blocks >= 3 : do_xquery));
+            const bool overlap_stats = kOverlapPv || (kSparseV4H64 && (KV_I64 ? num_blocks >= 3 : do_xquery));
             if (overlap_stats) __ppu_barrier_arrive(last_s, 512, kTsmBarFc);
-            if constexpr (kSparseV4H64) {
+            if constexpr (kSparseV4H64 || kPartialHeads) {
                 // The penultimate PV frees the next Q bank before waiting for last_s.
-                // Start that copy across finalization and drain it in the next prologue.
+                // The next H96 tile can start at head 64. Drain the copy in the next prologue.
                 if (do_xquery) {
                     const int next_q_bank = adv_stage(stage, 1);
                     __ppu_barrier_sync(3 + next_q_bank, 512, kConsBarFc);
-                    issue_load_q_unfused<HEAD_DIM>(
-                        params, next_b, 0, __ppu_read_firstlane(next_q_bank * kBankStride), tid_wg);
+                    issue_load_q_unfused<HEAD_DIM, LOGICAL_HEADS>(
+                        params, next_b, next_h_off, __ppu_read_firstlane(next_q_bank * kBankStride), tid_wg);
                     FLASH_MLA_PIPE_COMMIT();
                 }
             }
-            wg0_finalize_stats_direct<H_Q_STATIC>(params, batch_idx, h_offset, q_ring, smem, tid_wg, rM, rM_true, rL);
+            wg0_finalize_stats_direct<LOGICAL_HEADS>(params, batch_idx, h_offset, q_ring, smem, tid_wg, rM, rM_true, rL);
             __ppu_barrier_arrive(overlap_stats ? 12 : last_s, 512, kTsmBarFc);
             bank_in_use |= (1u << last_s);
             if (!do_xquery) {
@@ -2520,14 +2603,14 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     };
 
     auto run_wg1 = [&]() __attribute__((always_inline)) {
-        TiledMmaPV mma_pv;
-        Tensor rO_lo = partition_fragment_C(mma_pv, Shape<_64, _256>{});
-        Tensor rO_hi = partition_fragment_C(mma_pv, Shape<_64, _256>{});
+        std::conditional_t<kNarrowPv, TiledMmaPV1x8, TiledMmaPV> mma_pv;
+        Tensor rO_lo = partition_fragment_C(mma_pv, Shape<Int<kPvRows>, _256>{});
+        Tensor rO_hi = partition_fragment_C(mma_pv, Shape<Int<kPvRows>, _256>{});
 
         int base_stage = 0, q_ring_iter = 0;
         // Carry the length already checked for the cross-query prefetch.
         // Empty rows skip prefetch, so invalidate the cached length on consumption.
-        constexpr bool kCarryLength = (kLongH64 && FUSED) || kNarrowH64;
+        constexpr bool kCarryLength = (kLongH64 && FUSED) || kNarrowH64 || kPartialHeads;
         int cached_sk = -1;
 
         #pragma unroll 1
@@ -2548,7 +2631,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             cached_sk = -1;
             const int num_blocks = __ppu_read_firstlane((seqlen_k + 63) >> 6);
             if (__builtin_expect(num_blocks == 0, 0)) {
-                write_empty_row<FUSED, OUT_FMT, PER_TOKEN_SCALE, H_Q_STATIC>(params, batch_idx, h_offset, tid_wg);
+                write_empty_row<FUSED, OUT_FMT, PER_TOKEN_SCALE, LOGICAL_HEADS>(params, batch_idx, h_offset, tid_wg);
                 continue;
             }
 
@@ -2641,7 +2724,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     else if (do_xquery) prefetch_idx_row(next_idx_row, 0, next_sk, tid_wg, pre_kv);
                     if (!kPeeled || num_blocks == 1) __ppu_barrier_sync(s, 512, kConsBarFc);
                     if (num_blocks > 1) __ppu_barrier_sync(13, 512, kConsBarFc);
-                    wg1_pv_full_512<false, true>(p_off, s_off, smem.sScale[s], 0u, rO_lo, rO_hi, tid_wg);
+                    wg1_pv_full_512<false, true, false, kPvRows>(p_off, s_off, smem.sScale[s], 0u, rO_lo, rO_hi, tid_wg);
                     if (num_blocks > 3 || (do_xquery && num_blocks == 3)) {
                         __ppu_barrier_sync(7, 256, kConsBarFc);
                         issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy, kV32Narrow>(params, k_dst_lane, k_dst_t8_lane, s_off,
@@ -2650,30 +2733,49 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     } else if (num_blocks > 1) {
                         __ppu_barrier_arrive(3 + s, 512, kTsmBarFc);
                     } else {
-                        __ppu_barrier_sync(kV32H128 ? 12 : 7, kV32H128 ? 512 : 256, kConsBarFc);
+                        __ppu_barrier_sync(kOverlapPv ? 12 : 7, kOverlapPv ? 512 : 256, kConsBarFc);
                     }
                     b_last = s; stage = adv_stage(s, 1);
                 }
 
                 const int hot_end = __ppu_read_firstlane(num_blocks > 4 ? (num_blocks - 3) : 1);
-                #pragma unroll 1
-                #pragma clang loop licm(disable)
-                for (int t = 1; t < hot_end; ++t) {
-                    const int s = __ppu_read_firstlane(stage);
-                    const uint32_t s_off = __ppu_read_firstlane(s * kBankStride);
-                    const uint32_t p_off = __ppu_read_firstlane(kSPBase + s * kSPStride);
-                    prefetch_idx_row(idx_row, t + 3, seqlen_k, tid_wg, pre_kv);
-                    if constexpr (!kPeeled) __ppu_barrier_sync(s, 512, kConsBarFc);
-                    __ppu_barrier_sync(13, 512, kConsBarFc);
-                    const uint32_t need_sc = smem.sNeedScale[s];
-                    wg1_pv_full_512<true, true>(p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg);
-                    FLASH_MLA_PIPE_WAIT_PRIOR(0);
-                    __ppu_barrier_arrive(__ppu_read_firstlane(3 + inflight_s), 512, kTsmBarFc);
-                    __ppu_barrier_sync(7, 256, kConsBarFc);
-                    issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy, kV32Narrow>(params, k_dst_lane, k_dst_t8_lane, s_off,
-                        smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
-                    inflight_s = s;
-                    b_last = s; stage = adv_stage(s, 1);
+                // Keep the policy immediate and bank protocol static in steady state.
+                auto run_pv = [&](auto prefix) {
+                    constexpr bool kLongH48 = LOGICAL_HEADS == 48 && decltype(prefix)::value;
+                    #pragma unroll 1
+                    #pragma clang loop licm(disable)
+                    for (int t = 1; t < hot_end; ++t) {
+                        const int s = __ppu_read_firstlane(stage);
+                        const uint32_t s_off = __ppu_read_firstlane(s * kBankStride);
+                        const uint32_t p_off = __ppu_read_firstlane(kSPBase + s * kSPStride);
+                        prefetch_idx_row(idx_row, t + 3, seqlen_k, tid_wg, pre_kv);
+                        if constexpr (!kPeeled) __ppu_barrier_sync(s, 512, kConsBarFc);
+                        __ppu_barrier_sync(13, 512, kConsBarFc);
+                        const uint32_t need_sc = smem.sNeedScale[s];
+                        // For long contexts fence V before the last register MMAs.
+                        // Otherwise allow the previous KV bank to be published early.
+                        wg1_pv_full_512<true, true, kLongH48, kPvRows>(
+                            p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg,
+                            kNarrowPv && !kLongH48 ? inflight_s : -1);
+                        if constexpr (kLongH48 || !kNarrowPv) {
+                            FLASH_MLA_PIPE_WAIT_PRIOR(0);
+                            __ppu_barrier_arrive(__ppu_read_firstlane(3 + inflight_s), 512, kTsmBarFc);
+                        }
+                        if constexpr (!kLongH48) __ppu_barrier_sync(7, 256, kConsBarFc);
+                        issue_kv_from_idx<HEAD_DIM, KV_I64, kKvCopyPolicy, kV32Narrow>(params, k_dst_lane, k_dst_t8_lane, s_off,
+                            smem.sValid[s], &smem.sHasInvalid[s], tid_wg, pre_kv);
+                        inflight_s = s;
+                        b_last = s; stage = adv_stage(s, 1);
+                    }
+                };
+                if constexpr (LOGICAL_HEADS == 48) {
+                    if (long_h48) {
+                        run_pv(Int<1>{});
+                    } else {
+                        run_pv(Int<0>{});
+                    }
+                } else {
+                    run_pv(Int<0>{});
                 }
                 #pragma unroll 1
                 #pragma clang loop licm(disable)
@@ -2685,9 +2787,9 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     if (!kPeeled || t + 1 == num_blocks) __ppu_barrier_sync(s, 512, kConsBarFc);
                     if (t + 1 < num_blocks) __ppu_barrier_sync(13, 512, kConsBarFc);
                     const uint32_t need_sc = smem.sNeedScale[s];
-                    wg1_pv_full_512<true, true>(p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg);
+                    wg1_pv_full_512<true, true, false, kPvRows>(p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg);
 
-                    if (t + 1 == num_blocks) __ppu_barrier_sync(kV32H128 ? 12 : 7, kV32H128 ? 512 : 256, kConsBarFc);
+                    if (t + 1 == num_blocks) __ppu_barrier_sync(kOverlapPv ? 12 : 7, kOverlapPv ? 512 : 256, kConsBarFc);
                     if (has_inflight) {
                         FLASH_MLA_PIPE_WAIT_PRIOR(0);
                         __ppu_barrier_arrive(__ppu_read_firstlane(3 + inflight_s), 512, kTsmBarFc);
@@ -2712,8 +2814,8 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     __ppu_barrier_sync(12, 512, kConsBarFc);
                 }
                 __ppu_barrier_arrive(free_bar, 512, kTsmBarFc);
-                wg1_store_bf16_half<H_Q_STATIC>(rO_lo, 0, q_ring, smem, params, batch_idx, h_offset, tid_wg);
-                wg1_store_bf16_half<H_Q_STATIC>(rO_hi, 256, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+                wg1_store_bf16_half<LOGICAL_HEADS>(rO_lo, 0, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+                wg1_store_bf16_half<LOGICAL_HEADS>(rO_hi, 256, q_ring, smem, params, batch_idx, h_offset, tid_wg);
             } else if constexpr (kUseRegDirectCh4k) {
                 // Release bank[b_last] immediately after PV[N-1] (zero TSM staging).
                 __ppu_barrier_arrive(free_bar, 512, kTsmBarFc);
@@ -4777,7 +4879,15 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const WipcParams params) {
             return wipc_prefill_body<512, true, false, OutputFormat::FP8, true, H_Q_STATIC, KV_I64>(params);
         }
     }
-    FLASH_MLA_WIPC_DISPATCH(params, HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64);
+    if constexpr (is_v32_partial_head_count(H_Q_STATIC)) {
+        // Only the QK schedule is rounded to 64. Global tensors keep logical strides.
+        static_assert(HEAD_DIM == 576 && !KV_I64);
+        constexpr int scheduled_heads = (H_Q_STATIC + 63) / 64 * 64;
+        wipc_prefill_body<576, false, false, OutputFormat::BF16, false,
+                          scheduled_heads, false, WipcSchedule::Peeled, H_Q_STATIC>(params);
+    } else {
+        FLASH_MLA_WIPC_DISPATCH(params, HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64);
+    }
 #endif
 }
 

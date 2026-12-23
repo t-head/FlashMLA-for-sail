@@ -748,9 +748,10 @@ struct PlainOutput {
 #if ACOMPUTE_VERSION >= 10500
     static __device__ __forceinline__ void store_plain_output(
         const Flash_fwd_params& p, int query, float (&acc)[2][4][8],
-        const float (&normalizers)[4], int pv_warp, int lane, int wg, int query_in_batch = 0) {
+        const float (&normalizers)[4], int pv_warp, int lane, int wg,
+        int first_row = 0, int live_heads = 64) {
         auto *row = static_cast<cutlass::bfloat16_t*>(p.o_ptr)
-                  + int64_t(query) * p.o_batch_stride + int64_t(query_in_batch) * 64 * p.o_row_stride;
+                  + int64_t(query) * p.o_batch_stride + int64_t(first_row) * p.o_row_stride;
 
         const int pv_base = (pv_warp >> 1) * 64 + (pv_warp & 1) * 4;
         const int lane_q = lane & 3;
@@ -759,6 +760,7 @@ struct PlainOutput {
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const int head = wg * 32 + g * 8 + head_lane;
+            if (head >= live_heads) continue;  // Uniform for groups of eight heads.
             auto *dst = reinterpret_cast<__ppu_bfloat162*>(
                 row + int64_t(head) * p.o_row_stride);
             const float inv = normalizers[g];

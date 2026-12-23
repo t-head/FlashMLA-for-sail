@@ -24,16 +24,17 @@ using head_split::read_paired_matrix;
 // BF16 elements. With 512 threads, each thread copies nine 16-byte chunks:
 // one chunk from each of the nine 64-dim Q tiles for its (head, dim) position.
 __device__ __forceinline__ void stage_v32_bf16_q_async(const cutlass::bfloat16_t* q_base, int64_t q_row_stride,
-                                                       cutlass::bfloat16_t* sQ, int tid) {
+                                                       cutlass::bfloat16_t* sQ, int tid, int live_heads) {
     const int head = tid >> 3;
     const int dim = (tid & 7) << 3;
-    const auto* src = q_base + int64_t(head) * q_row_stride + dim;
+    const bool live = head < live_heads;
+    const auto* src = q_base + int64_t(live ? head : 0) * q_row_stride + dim;
 #pragma unroll
     for (int tile = 0; tile < 9; ++tile) {
         const auto* s = src + tile * 64;
         auto* d = sQ + wi::FusedHs64V32SwaK128Traits::q_offset(head, tile * 64 + dim);
         PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(*reinterpret_cast<const cute::uint128_t*>(s),
-                                                              *reinterpret_cast<cute::uint128_t*>(d), true);
+                                                              *reinterpret_cast<cute::uint128_t*>(d), live);
     }
     FLASH_MLA_PIPE_COMMIT();
 }
@@ -98,7 +99,7 @@ struct Panel {
         uint32_t row = ok ? idx : 0;
         if (p.out_fp8)
             row += row >> __builtin_ctz(p.page_block_size);
-        auto* ptr = static_cast<const uint8_t*>(p.k_ptr) + row * 656;
+        auto* ptr = static_cast<const uint8_t*>(p.k_ptr) + size_t(row) * 656;
         const int r = (tid & 255) >> 3, lane = tid & 7;
         dst = banks + (block % 3) * 4608 + (tid >> 8) * 2304;
         off = kv_pair_offset(r, lane);
@@ -230,7 +231,7 @@ __device__ __forceinline__ void run(const View& p, char* storage, int prefix, in
     const int row = prefix ? tail_cta / parts : tail_cta;
     const int batch = prefix + row, query = blockIdx.x;
     // Split at 64-key boundaries. Each CTA still shares KV across all 64 heads.
-    const int halves = p.ngroups == 128 ? 2 : 1;
+    const int halves = p.ngroups > 64 ? 2 : 1;
     const int half = blockIdx.y / parts;
     const int part = prefix ? tail_cta - row * parts : int(blockIdx.y) % parts;
     const int first_slot = ((row * p.q_orig + query) * halves + half) * parts;
@@ -258,7 +259,7 @@ __device__ __forceinline__ void run(const View& p, char* storage, int prefix, in
     if (fused)
         load_fused_q(p, batch, bank(4), tid);
     else
-        stage_v32_bf16_q_async(q_base, p.q_row_stride, bank(4), tid);
+        stage_v32_bf16_q_async(q_base, p.q_row_stride, bank(4), tid, p.ngroups - half * 64);
     float out[2][4][8]{};
     const int pv_warp = (tid >> 5) & 7;
     float maximum = -INFINITY, sum = 0.f;
@@ -449,7 +450,7 @@ __global__ void __launch_bounds__(512, 1, 1) v32_h64_head_split_kernel(__grid_co
 template <bool NativeSplit, bool FusedH128 = false>
 __global__ void __launch_bounds__(256) v32_h64_head_split_combine(__grid_constant__ const View p, int parts, int prefix = 0) {
 #if ACOMPUTE_VERSION >= 10500
-    const int halves = (NativeSplit || p.ngroups == 128) ? 2 : 1;
+    const int halves = (NativeSplit || p.ngroups > 64) ? 2 : 1;
     const int row = prefix + blockIdx.z;
     const int batch = FusedH128 && !NativeSplit ? query_row(p, prefix, row) : row;
     const int query = blockIdx.x, half = blockIdx.y >> 3, g = blockIdx.y & 7;
@@ -501,7 +502,7 @@ __global__ void __launch_bounds__(256) v32_h64_head_split_combine(__grid_constan
     if constexpr (NativeSplit && !FusedH128) {
         // Coalesce the four fragments of an H128 output into vector stores.
         auto* dst = static_cast<Element*>(p.o_ptr) + int64_t(batch) * p.o_batch_stride +
-                    int64_t(query * 128 + half * 64 + 8 * g + lane / 4) * p.o_row_stride +
+                    int64_t(query * p.ngroups + half * 64 + 8 * g + lane / 4) * p.o_row_stride +
                     (warp / 2) * 128 + (warp & 1) * 8 + (lane & 3) * 16;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -560,13 +561,16 @@ __global__ void __launch_bounds__(256) v32_h64_head_split_combine(__grid_constan
 inline void launch_h128_split(const View& p, hggcStream_t stream, int parts);
 
 void launch(const View& p, hggcStream_t stream, int prefix = 0) {
-    const int halves = p.ngroups == 128 ? 2 : 1;
+    // Scratch is allocated in physical 64-head tiles. A combine CTA
+    // writes eight logical heads, so omit all padded groups at launch.
+    const int halves = p.ngroups > 64 ? 2 : 1;
+    const int output_groups = p.ngroups / 8;
     const int queries = p.b * p.q_orig;
     const bool paired = prefix && halves == 2;
     const int parts = paired ? kV32TailParts : v32_head_split_parts(queries, p.topk, halves);
     if (!paired && v32_h128_native_split(queries, halves)) {
         launch_h128_split(p, stream, parts);
-        v32_h64_head_split_combine<true><<<dim3(p.q_orig, 16, p.b), 256, 0, stream>>>(p, parts);
+        v32_h64_head_split_combine<true><<<dim3(p.q_orig, output_groups, p.b), 256, 0, stream>>>(p, parts);
     } else {
         auto kernel = paired ? &v32_h64_head_split_kernel<true> : &v32_h64_head_split_kernel<false>;
         C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
@@ -576,7 +580,7 @@ void launch(const View& p, hggcStream_t stream, int prefix = 0) {
         kernel<<<grid, 512, kSharedBytes, stream>>>(p, prefix, parts);
         CHECK_CUDA_KERNEL_LAUNCH();
         auto combine = paired ? &v32_h64_head_split_combine<false, true> : &v32_h64_head_split_combine<false>;
-        combine<<<dim3(p.q_orig, 8 * halves, p.b), 256, 0, stream>>>(p, parts, prefix);
+        combine<<<dim3(p.q_orig, output_groups, p.b), 256, 0, stream>>>(p, parts, prefix);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 }

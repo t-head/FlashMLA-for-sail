@@ -43,7 +43,14 @@ inline bool v32_h128_native_split(int queries, int halves) {
     return halves == 2 && queries >= 3;
 }
 
+// With 39 CUs, a 20..26-query tail leaves enough CUs to run the
+// short partitions in two passes while the long partitions finish.
+inline bool v32_staggered_tail(int queries) {
+    return queries > 39 / 2 && queries <= (2 * 39) / 3;
+}
+
 inline int v32_head_split_parts(int queries, int topk = 2048, int halves = 1) {
+    if (halves == 2 && topk == 2048 && v32_staggered_tail(queries)) return 2;
     const int total_blocks = topk >> 6;
     int parts = 39 / (v32_h128_native_split(queries, halves) ? queries : queries * halves);
     if (parts > 16) parts = 16;
