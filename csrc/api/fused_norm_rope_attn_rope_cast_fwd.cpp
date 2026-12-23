@@ -23,11 +23,10 @@ template<bool Norm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& params, int grid_rows);
 bool try_fused_decode_hs64_head_split_wi(const Params& params, bool extra_fp4);
-void run_fused_decode_hs64_native_swa_k128(const Params& params, int grid_rows);
+void run_fused_decode_hs64_v32_swa_k128(const Params& params, int grid_rows);
 void run_v32_head_split(const Params&, float*, int);
 void run_v32_head_split_long(const Params&, float* scratch = nullptr);
 void run_fused_decode_hs64_v32_paged(const Params& params, int grid_rows);
-bool try_fused_decode_hs64_v40(const Params& params, int grid_rows);
 }
 
 namespace {
@@ -525,6 +524,12 @@ void launch_fused_decode(const Params& p, const at::Tensor& q) {
 void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
     if (p.cache_bytes != 528) {
         const int sm_count = logical_sm_count();
+        if (p.cache_bytes == 584 && p.h_q == 128) {
+            // Native V4 is already flattened. One CTA owns a complete token.
+            TORCH_CHECK(fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_native_wi<false>(p, {}),
+                        "Unsupported V4 H128 fused Decode layout");
+            return;
+        }
         const bool v32 = p.cache_bytes == 656;
         const bool v32_sparse = v32 && p.topk == 640;
         const bool v4_sparse = p.cache_bytes == 584 && p.topk == 128 && p.extra_topk == 512
@@ -574,13 +579,12 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
         }
         // Native admission already validates the SM89 format and Q/KV alignment. Only H64 reaches here.
         const bool swa = p.topk == 128 && p.extra_topk == 0 && !p.extra_kv;
-        const bool swa_layout = v32 ? p.num_blocks == 512 && p.stride_kv_s_kv == 129 * 656
-                                    : p.stride_kv_s_kv == 74880;
-        if (swa && sm_count == 39 && p.s_q == 128 && !p.attn_sink && fixed_lengths
-            && p.page_block_size == 128 && swa_layout
+        const bool fixed_swa = swa && p.s_q == 128 && !p.attn_sink && p.page_block_size == 128;
+        if (v32 && sm_count == 39 && fixed_lengths && fixed_swa
+            && p.num_blocks == 512 && p.stride_kv_s_kv == 129 * 656
             && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
-                p.num_blocks, p.page_block_size, p.cache_bytes, v32 ? 16 : 8, p.stride_kv_s_kv)) {
-            fused::core_attn::run_fused_decode_hs64_native_swa_k128(p, sm_count);
+                p.num_blocks, p.page_block_size, p.cache_bytes, 16, p.stride_kv_s_kv)) {
+            fused::core_attn::run_fused_decode_hs64_v32_swa_k128(p, sm_count);
             return;
         }
         const bool fixed_sparse = sparse_page128 && (v32_sparse ? p.stride_kv_s_kv == 129 * 656
@@ -590,14 +594,6 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
             (p.cache_bytes == 584 && p.topk == 128 && p.extra_kv && p.extra_topk == 512
                 && p.stride_kv_s_kv == 37440 && p.extra_page_block_size == 128
                 && p.stride_extra_kv_block == 74880));
-        const bool v4_page128 = v4_sparse && fixed_sparse && !p.attn_sink
-            && (p.s_q == 64 || p.s_q >= 2 * sm_count);
-        const bool v4_page64_sink = p.cache_bytes == 584 && page64_sink
-            && p.s_q >= 2 * sm_count && p.s_q <= 65535;
-        if (sm_count == 39 && fixed_lengths && (v4_page128 || v4_page64_sink)
-            && fused::core_attn::try_fused_decode_hs64_v40(p, sm_count)) {
-            return;
-        }
         // Keep the tuned K640 profiles based on query count and cache footprint.
         const bool v32_mid = !p.attn_sink && fixed_sparse
             && (p.s_q == 128 || p.s_q == 256 || p.s_q == 512)
@@ -682,6 +678,28 @@ void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
                 return;
             }
             use_complete_queries = true;
+        }
+        const bool fixed_head_split = (fixed_swa && p.stride_kv_s_kv == 74880)
+            || (fixed_sparse && !p.attn_sink && (p.s_q == 64 || p.s_q >= 2 * sm_count))
+            || (page64_sink && p.s_q >= 2 * sm_count);
+        if (p.cache_bytes == 584 && sm_count == 39 && p.s_q <= 65535
+            && (!fixed_lengths || fixed_head_split)) {
+            // The two V4.1 head-split kernels keep one query per CTA. Long
+            // rows need more concurrent queries to beat a split reduction.
+            // A compact compressed pool compared with the index width hints
+            // at short rows sharing a wave with a few much longer ones. Let
+            // SplitKV distribute those rows without synchronizing on lengths.
+            const bool compact_hca = p.extra_page_block_size == 2 && p.extra_topk_length &&
+                int64_t(p.extra_num_blocks) * p.extra_page_block_size * 2 <
+                    int64_t(std::min(p.num_blocks, p.s_q)) * p.extra_topk;
+            const int min_queries = p.extra_topk > 512 ? (compact_hca ? 2 : 1) * sm_count / 3
+                : p.extra_topk > 0 ? 4 : 1;
+            const bool paired = (p.topk == 128 || p.topk == 256) && p.s_q >= min_queries &&
+                p.sm_scale > 0.f && p.sm_scale <= 1.f &&
+                (!p.extra_kv || (p.extra_topk > 0 && p.extra_topk <= 1024 && p.extra_topk % 64 == 0 &&
+                 int64_t(p.extra_num_blocks) * p.extra_page_block_size <= std::numeric_limits<int>::max()));
+            if (paired && fused::core_attn::try_fused_decode_hs64_head_split_wi(p, false)) return;
+            if (!fixed_lengths) use_complete_queries = p.s_q >= (p.extra_topk > 0 ? 4 : 2) * sm_count;
         }
         if (use_complete_queries) {
             launch_fused_decode_complete_queries<64, false, false>(p, p.s_q);
@@ -984,12 +1002,12 @@ std::vector<at::Tensor> fused_decode_impl(
                     "Native V3.2/V4 KV pages must not overlap and must be 16-byte aligned");
     };
     if (native_fp8) {
-        const bool packed_v32 = !native_compute && p.cache_bytes == 656;
-        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || (packed_v32 && p.h_q == 128))
+        const bool packed_h128 = !native_compute && (p.cache_bytes == 656 || p.cache_bytes == 584);
+        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || (packed_h128 && p.h_q == 128))
                     && !p.enable_q_norm && supports_v32_output(p, flat_v32, q, kv),
-                    packed_v32
-                        ? "Native V3.2 fused Decode requires SM89, 8, 64 or 128 heads, Q norm disabled, and FP8 channel4096 output"
-                        : "Native V3.2/V4 fused Decode requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
+                    packed_h128
+                        ? "Native V3.2/V4 fused Decode requires SM89, 8, 64 or 128 heads, Q norm disabled, and FP8 channel4096 output"
+                        : "Native V3.2 fused Decode requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
                           " or BF16 output for native V3.2 H64 E4M3 Q and flat 576-byte KV without an attention sink");
         const bool q_bytes = q.element_size() == 1;
         TORCH_CHECK((q_bytes ? p.stride_q_s_q % 16 == 0 : p.stride_q_s_q % 8 == 0)

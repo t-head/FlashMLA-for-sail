@@ -3,19 +3,23 @@
 #include "kerutils/common/api_compat.h"
 #include "decode/sparse/sparse_decode_wg.cuh"
 #include "sparse/fused_v41_wi.cuh"
-#include "ppuxx/decode/combine/fused_v41.h"
+#include "decode/sparse/fused_v41_params.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 
 struct FusedNativeDecodeParams : Flash_fwd_params {
     core_attn::Params fused;
+    bool v4_csa = false;
 };
+
+struct FusedNativeScheduler;
 
 template<bool Norm, bool PerTokenScale>
 struct FusedNativeDecodeTraits
     : flashmla::dsa::v41::SparseDecodeV41DirectScopeNarrowNativeFP4WG1PublishFirstRemotePVTraits {
     using Base = flashmla::dsa::v41::SparseDecodeV41DirectScopeNarrowNativeFP4WG1PublishFirstRemotePVTraits;
     using FusedConfig = Config<FwdMode::Decode, 128, Norm, true, 89, PerTokenScale>;
+    using Scheduler = std::conditional_t<!Norm && PerTokenScale, FusedNativeScheduler, typename Base::Scheduler>;
     using KernelParams = FusedNativeDecodeParams;
     using Params = TileParams;
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
@@ -86,25 +90,116 @@ struct FusedNativeDecodeTraits
         }
         return uint4{out_bits[0],out_bits[1],out_bits[2],out_bits[3]};
     }
+};
 
-    template<typename T, typename TensorQ>
-    static __forceinline__ __device__ void load_q(
-        const TileParams& p, int m_block_idx, TensorQ& q,
-        int tidx, int warp_idx, __mbarrier_t* barrier) {
-        FusedConfig::template load_q<T>(p, m_block_idx, q, tidx, warp_idx, barrier);
+
+// Use V4 KV decoding and masking on rows rejected by the CSA fast path.
+// Q and the output still follow the fused layout, including on empty rows.
+struct V40CheckedRow : flashmla::dsa::v41::SparseDecodeV40PairedTraits {
+    using KernelParams = FusedNativeDecodeParams;
+    using Params = TileParams;
+    using FusedConfig = Config<FwdMode::Decode, 128, false, false, 89, true>;
+    static constexpr bool kFusedNativeDecode = true;
+    static constexpr bool kTaskAllValidGuard = false;
+    static constexpr bool kVectorOutputLoad = true;
+
+    static __device__ __forceinline__ uint4 fp8_words_to_scaled_bf16x8_bits(
+            uint32_t x, uint32_t y, __nv_bfloat162 scale) {
+        // V4 has already expanded its UE8M0 scale. Share the V3.2 E4M3 conversion.
+        return flash::fp8_e4m3x8_to_scaled_bf16x8_bits_with_scale2(uint2{x, y}, scale);
+    }
+};
+
+namespace csa = flashmla::dsa::v41::v40_csa;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+// Keep the V4 K64 mainloop and its accumulator order. Only the query
+// layout, RoPE and the channel4096 output differ from plain decode.
+struct FusedRow : csa::Task {
+    using Storage = csa::Storage;
+    using Lane = csa::Lane;
+    const Params* params;
+    int token;
+
+    __device__ __forceinline__ const float* rope() const {
+        return params->cos_sin_cache + int64_t(__ldg(params->token_positions + token)) * 64;
     }
 
-    template<typename T, typename TensorQ>
-    static __forceinline__ __device__ int issue_q(
-        const TileParams& p, int m_block_idx, TensorQ& q,
-        int tidx, int warp_idx, __mbarrier_t* barrier) {
-        return FusedConfig::template issue_q<T>(p, m_block_idx, q, tidx, warp_idx, barrier);
+    __device__ __forceinline__ void start_q(Storage& s) const {
+        // Packed input is [32,128,16]. Adjacent threads fetch one 16-D
+        // vector per head. The last two D64 tiles borrow the empty K bank.
+        const int tid = threadIdx.x;
+        const int head = (tid >> 1) & 127;
+        const int col = (tid >> 8) * 16 + (tid & 1) * 8;
+        const auto* src = static_cast<const cutlass::bfloat16_t*>(q) + tid * 8;
+        const int swizzle = (head & 7) * 8;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            auto* base = i < 12 ? s.q + (i / 2) * 8192 : s.k + 16384 + ((i - 12) / 2) * 8192;
+            auto* dst = base + head * 64 + ((col + (i & 1) * 32) ^ swizzle);
+            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                *reinterpret_cast<const cute::uint128_t*>(src + i * 4096),
+                *reinterpret_cast<cute::uint128_t*>(dst), true);
+        }
+        cute::cp_async_fence();
     }
 
-    template<typename T, typename TensorQ>
-    static __forceinline__ __device__ void finish_q(
-        const TileParams& p, TensorQ& q, int tidx, int position) {
-        FusedConfig::template finish_q<T>(p, q, tidx, position);
+    __device__ __forceinline__ void rotate_q(Storage& s) const {
+        const float* r = rope();
+        const int head = threadIdx.x / 4;
+        auto* tile = s.k + 16384 + 8192;
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int col = (threadIdx.x & 3) * 16 + g * 8;
+            auto* ptr = tile + head * 64 + (col ^ ((head & 7) * 8));
+            alignas(16) cutlass::bfloat16_t v[8];
+            *reinterpret_cast<uint4*>(v) = *reinterpret_cast<const uint4*>(ptr);
+            #pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const int pair = (col + j) / 2;
+                const auto y = apply_rope(make_float2(float(v[j]), float(v[j+1])), __ldg(r + pair), __ldg(r + pair + 32));
+                v[j] = cutlass::bfloat16_t(y.x);
+                v[j+1] = cutlass::bfloat16_t(y.y);
+            }
+            *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(v);
+        }
+        __syncthreads();
+    }
+
+    __device__ __forceinline__ void store(Storage& s, const Lane& t, const float* sums, float* acc) const {
+        namespace paired = flashmla::dsa::paired;
+        const float* r = rope();
+        auto frag = paired::normalized_output<1>(acc, sums);
+        // The last PV may omit its CTA fence. Only reuse this warp pair's
+        // retired P slots after the denominator exchange.
+        auto* peaks = reinterpret_cast<float2*>(s.prob);
+        const int warp = t.tid / 32;
+        paired::store_channel4096(frag, t, t.wg, peaks + warp * 64, peaks + (warp ^ 8) * 64,
+            *params, int64_t(token) * 16 + 2 * t.w,
+            [=](float2 x, int pair) { return apply_rope(x, r[pair], -r[pair + 32]); },
+            [](float x, float y) { return fp8_pair_from_float(x, y); });
+    }
+};
+#endif
+
+// Reuse the existing no-norm H128 channel4096 kernel instance. V4.1
+// keeps its split scheduler while V4 directly owns one token per CTA.
+struct FusedNativeScheduler {
+    template<class T>
+    static __device__ __forceinline__ void run(const FusedNativeDecodeParams& p) {
+        if (p.fused.cache_bytes != 584) {
+            flashmla::dsa::v41::SparseDecodeV41DirectScheduler::run<T>(p);
+            return;
+        }
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        const int token = blockIdx.z;
+        if (p.v4_csa) {
+            const FusedRow row{csa::row_task(p, token, 0), &p.fused, token};
+            if (csa::try_run(row, -1)) return;
+        }
+        const auto row = flashmla::dsa::v41::make_sparse_decode_v41_task<V40CheckedRow>(
+            p, make_int4(p.b, 0, p.b, 0), 0, token, 0);
+        flashmla::dsa::v41::sparse_wi_tile_driver<V40CheckedRow>(row, 0);
+#endif
     }
 };
 
@@ -113,52 +208,28 @@ bool run_fused_norm_rope_attn_rope_cast_decode_native_wi_impl(
     const Params& params, const SplitKVParams& split) {
     using T = FusedNativeDecodeTraits<Norm, PerTokenScale>;
     FusedNativeDecodeParams p{};
-    // The API has flattened tokens: retain b=s_q, never reconstruct an old batch.
-    p.b = params.s_q;
-    p.q_orig = 1;
-    p.seqlen_q = 128;
-    p.d = 512;
-    p.d_v = 512;
-    p.h = 1;
-    p.h_q = 128;
-    p.h_h_k_ratio = 1;
-    p.ngroups = 128;
-    p.scale_softmax = params.sm_scale;
-    p.scale_softmax_log2 = params.sm_scale_log2;
-    p.q_ptr = const_cast<void*>(params.q);
-    p.k_ptr = const_cast<void*>(params.kv);
-    p.indices_ptr = const_cast<int*>(params.indices);
-    p.topk_len_ptr = const_cast<int*>(params.topk_length);
-    p.attn_sink_ptr = const_cast<float*>(params.attn_sink);
-    p.q_batch_stride = params.stride_q_s_q;
-    p.q_row_stride = 512;
-    p.k_batch_stride = params.stride_kv_s_kv;
-    p.k_row_stride = 528;
-    p.indices_batch_stride = params.stride_indices_s_q;
-    p.page_block_size = params.page_block_size;
-    p.num_blocks = params.num_blocks;
-    p.topk = params.topk;
-    p.extra_k_ptr = const_cast<void*>(params.extra_kv);
-    p.extra_indices_ptr = const_cast<int*>(params.extra_indices);
-    p.extra_topk_len_ptr = const_cast<int*>(params.extra_topk_length);
-    p.extra_k_batch_stride = params.stride_extra_kv_block;
-    p.extra_k_row_stride = 288;
-    p.extra_indices_batch_stride = params.stride_extra_indices_s_q;
-    p.extra_num_blocks = params.extra_num_blocks;
-    p.extra_page_block_size = params.extra_page_block_size;
-    p.extra_topk = params.extra_topk;
-    p.tile_scheduler_metadata_ptr = split.tile_scheduler_metadata;
-    p.num_sm_parts = split.num_sm_parts;
-    p.num_splits_ptr = split.num_splits;
-    p.softmax_lseaccum_ptr = split.lse_accum;
-    p.oaccum_ptr = split.o_accum;
-    p.lse_to_log2 = float(M_LOG2E);
-    p.o_ptr = params.out_fp8;
-    p.o_row_stride = params.output_format == OutputFormat::BF16
-        ? 512 : 512 / sizeof(typename T::InputT);
-    p.o_batch_stride = 128 * p.o_row_stride;
-    p.softmax_lse_ptr = params.lse;
+    init_fused_decode<128>(p, params, 528, 288, true, &split);
+    init_direct_output<128>(p, params);
     p.fused = params;
+    if constexpr (!Norm && PerTokenScale) {
+        if (params.cache_bytes == 584) {
+            if (p.b < 1 || p.b > 65535 || p.num_blocks <= 0 || p.q_batch_stride <= 0 ||
+                (p.extra_k_ptr && (p.extra_num_blocks <= 0 || p.extra_topk <= 0)) ||
+                int64_t(p.topk) + p.extra_topk > INT_MAX - 128 ||
+                !(p.scale_softmax_log2 > 1e-3f && p.scale_softmax <= 1.f) ||
+                !flashmla::dsa::sparse_decode_m128_index_tiles_supported(p) ||
+                !flashmla::dsa::v41::sparse_decode_wg_v41_supported(
+                    true, p.ngroups, p.page_block_size, p.extra_page_block_size)) return false;
+            p.q_head_stride = 512;
+            p.k_row_stride = p.extra_k_row_stride = 584;
+            if (!p.extra_k_ptr) p.extra_topk = -1;
+            p.num_sm_parts = p.b;
+            // Output strides here count BF16 units, even for FP8 storage.
+            p.v4_csa = csa::grid_size(p, 256) != 0;
+            flashmla::dsa::v41::launch_sparse_decode_wg_v41_main<T>(p, params.stream);
+            return true;
+        }
+    }
 
     if(!flashmla::dsa::v41::sparse_decode_v41_fp4_cache_offset32(p)
         || !flashmla::dsa::v41::sparse_decode_v41_direct_grid_gate(p)) return false;
@@ -170,26 +241,7 @@ bool run_fused_norm_rope_attn_rope_cast_decode_native_wi_impl(
 
     flashmla::dsa::v41::launch_sparse_decode_wg_v41_main<T>(p, params.stream);
 
-    combine::Params c{};
-    c.arch = params.arch;
-    c.per_token_scale = PerTokenScale;
-    c.output_format = params.output_format;
-    c.s_q = params.s_q;
-    c.h_q = 128;
-    c.num_sm_parts = split.num_sm_parts;
-    c.num_splits = split.num_splits;
-    c.lse_accum = split.lse_accum;
-    c.o_accum = split.o_accum;
-    c.attn_sink = params.attn_sink;
-    c.token_positions = params.token_positions;
-    c.cos_sin_cache = params.cos_sin_cache;
-    c.out_fp8 = params.out_fp8;
-    c.out_sf = params.out_sf;
-    c.lse = params.lse;
-    c.stride_out_sf_token = params.stride_out_sf_token;
-    c.stride_out_sf_group = params.stride_out_sf_group;
-    c.stride_out_sf_word = params.stride_out_sf_word;
-    c.stream = params.stream;
+    const auto c = make_fused_combine<128, PerTokenScale>(params, split);
     combine::run_fused_norm_rope_attn_rope_cast_combine_kernel(c);
     return true;
 }

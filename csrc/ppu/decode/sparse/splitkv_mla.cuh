@@ -151,7 +151,11 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     int page_block_size = params.page_block_size;
     ElementKVCache* k_ptr = gK_base;
     int real_block = n_block_min;
-    int idx_storage = kFusedSplitKV ? params.topk : 0;
+    // V4 MTP can end either pool on a partial K64. The scheduler rounds
+    // its work up to whole tiles, while the physical index rows stay short.
+    constexpr bool kV4 = kHeadDim == 512 && !IsV41FP8;
+    constexpr bool kGuardIndex = kFusedSplitKV || kV4;
+    int idx_storage = kGuardIndex ? params.topk : 0;
 
     if constexpr (kHeadDim == 512) {
         if (n_block_min >= ori_block_max) {
@@ -162,7 +166,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
             row_stride = extra_row_stride;
             k_ptr = gExK_base;
             real_block = n_block_min - ori_block_max;
-            if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
+            if constexpr (kGuardIndex) { idx_storage = params.extra_topk; }
         }
     }
 
@@ -179,7 +183,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
     }
     auto load_token = [&](const int block_idx) {
-        if constexpr (kFusedSplitKV) {
+        if constexpr (kGuardIndex) {
             nxt_token_idx = block_idx * kBlockN + col_in_indices < idx_storage
                 ? __ldg(gIndices_ptr + block_idx * kBlockN) : -1;
         } else {
@@ -264,7 +268,9 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     // We iterate over the blocks in reverse order. This is because the last block is the only one
     // that needs masking when we read K and V from global memory. Moreover, iterating in reverse
     // might save us 1 register (we just need n_block instead of both n_block and n_block_max).
-    const int row_offset_q = batch_id * params.q_batch_stride + bidh * params.q_head_stride + row_base * params.q_row_stride;
+    using QOffset = std::conditional_t<kV4 && !kFusedSplitKV, index_t, int>;
+    const QOffset row_offset_q = batch_id * params.q_batch_stride + bidh * params.q_head_stride
+        + row_base * params.q_row_stride;
     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
                             Shape<Int<kBlockM>, Int<kHeadDim>>{},
                             make_stride(params.q_row_stride, _1{}));
@@ -416,7 +422,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 real_block = n_block_min + 1 - ori_block_max;
                 topk_len = ext_klen;
                 page_block_size = extra_block_size;
-                if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
+                if constexpr (kGuardIndex) { idx_storage = params.extra_topk; }
 
             }
         }
@@ -474,13 +480,13 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 page_block_size = extra_block_size;
                 topk_len = ext_klen;
                 real_block = block_idx + 2 - ori_block_max;
-                if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
+                if constexpr (kGuardIndex) { idx_storage = params.extra_topk; }
             } else {
                 if (kHeadDim == 512) {
                     if ((block_idx + 2) >= ori_block_max) {
                         gIndices_ptr = gExIndices;
                         real_block = block_idx + 2 - ori_block_max;
-                        if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
+                        if constexpr (kGuardIndex) { idx_storage = params.extra_topk; }
                     }
                 }
             }
@@ -1142,9 +1148,12 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
     //extern __shared__ char shared_memory[];
     //auto &shared_storage = *reinterpret_cast<SharedStorage *>(shared_memory);
 
+    // Direct V3.2 uses a fixed topk. V4 computes both pool lengths per request below.
+    constexpr bool kCanDirect = IsFP8 && ((kHeadDim == 576 && FloatKV) || (kHeadDim == 512 && !IsV41FP8));
+    const bool direct = kCanDirect && !params.tile_scheduler_metadata_ptr;
     int4 tile_scheduler_metadata{partition_idx, 0, partition_idx, params.topk};
     int begin_n_split_idx = 0;
-    if (!(IsFP8 && kHeadDim == 576 && FloatKV) || params.tile_scheduler_metadata_ptr) {
+    if (!direct) {
         const int *metadata = params.tile_scheduler_metadata_ptr + partition_idx * TileSchedulerMetaDataSize;
         tile_scheduler_metadata = __ldg(reinterpret_cast<const int4 *>(metadata));
         begin_n_split_idx = __ldg(metadata + 4);
@@ -1160,6 +1169,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
         if constexpr (kHeadDim == 512)  {
             const int n_split_idx = batch_id == begin_idx ? begin_n_split_idx : 0;
             int seqlen_k = params.topk_len_ptr ? params.topk_len_ptr[batch_id] : params.topk;
+            if (direct) seqlen_k = min(max(seqlen_k, 0), params.topk);
             int seqlen_kpad = std::max(seqlen_k, 1);
             // int seqlen_kpad = seqlen_k;
 
@@ -1168,10 +1178,11 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
             if (params.extra_topk > 0) {
                 seqlen_kpad = cute::round_up(seqlen_kpad, MetadataBlockN);
                 extra_seqlen_k = params.extra_topk_len_ptr ? params.extra_topk_len_ptr[batch_id] : params.extra_topk;
+                if (direct) extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
             }
             const int total_k = seqlen_kpad + extra_seqlen_k;
             int n_block_min = batch_id == begin_idx ? begin_seqlen / kBlockN : 0;
-            int n_block_max = batch_id == end_idx ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
+            int n_block_max = !direct && batch_id == end_idx ? cute::ceil_div(end_seqlen, kBlockN) : cute::ceil_div(total_k, kBlockN);
             bool NoSplit = n_block_min == 0 && n_block_max == cute::ceil_div(total_k, kBlockN);
             int ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
 
@@ -1318,7 +1329,9 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params& params, hggcStream_t strea
     // constexpr int NUM_THREADS = 128*4; // 16*32
     // static constexpr float MAX_INIT_VAL = -1e30;    // We use this number as the initial value for mi (max logits)
     FLASH_ASSERT(params.h == 1);
-    FLASH_ASSERT(params.topk % TOPK_BLOCK_SIZE == 0);
+    if constexpr (!IsFP8 || IsV41FP8 || Headdim != 512) {
+        FLASH_ASSERT(params.topk % TOPK_BLOCK_SIZE == 0);
+    }
 
     if constexpr (IsFP8) {
         constexpr bool USE_MMA_M8 = 0;
