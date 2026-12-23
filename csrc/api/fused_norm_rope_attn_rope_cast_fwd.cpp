@@ -15,6 +15,7 @@ void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, hggcStrea
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 void run_fused_norm_rope_attn_rope_cast_decode_fp8_channelwise(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_fp8(const Params& params, bool rotated_query);
 bool guarded_fp8_verify(const Params&, bool rotated_query);
 void run_native_fp8_verify(const Params&, int width, int pitch, int* rows, bool refresh, bool rotated_query);
 void run_fused_v32_fp8(const Params& params, const SplitKVParams& split, bool qbf);
@@ -780,25 +781,44 @@ void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
 }
 
 std::vector<at::Tensor> fused_prefill_impl(
-    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    const at::Tensor& query, const at::Tensor& kv, const at::Tensor& indices,
     double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
     const std::optional<at::Tensor>& topk_length, bool enable_q_norm,
     double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
     int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
     bool round_sf, bool use_packed_ue8m0, bool native_fp8, double q_scale, double kv_scale) {
+    const bool rotated_query = native_fp8 && query.dim() == 4;
+    if (rotated_query) {
+        TORCH_CHECK(query.size(1) == 32 && query.size(2) == 64 && query.size(3) == 16
+                    && query.stride(3) == 1 && query.stride(2) == 16 && query.stride(1) == 1024
+                    && query.stride(0) >= 32768 && query.stride(0) % 16 == 0
+                    && reinterpret_cast<uintptr_t>(query.data_ptr()) % 16 == 0,
+                    "Expected aligned, rotated Q [tokens,32,64,16] with contiguous rows");
+        TORCH_CHECK(!enable_q_norm && num_per_channels == 4096 && q_scale == 1.,
+                    "Rotated prefill requires unit Q scale, no Q norm and FP8 Channel4096 output");
+    }
+    const auto q = rotated_query ? query.view({query.size(0), 64, 512}) : query;
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
     auto p = make_fused_params(FwdMode::Prefill, q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
         rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
-        native_fp8);
+        native_fp8, rotated_query);
     KU_CHECK_NDIM(kv, 3);
     KU_CHECK_NDIM(indices, 3);
     KU_CHECK_DEVICE(kv);
     KU_CHECK_DEVICE(indices);
     TORCH_CHECK(kv.device() == q.device() && indices.device() == q.device());
-    if (native_fp8) {
+    const bool native_v41 = native_fp8 && p.d_qk == 512;
+    if (native_v41) {
+        TORCH_CHECK(p.arch == 89 && (p.h_q == 64 || p.h_q == 128),
+                    "Native FP8 Mega prefill requires PPU0015, D512 and H64 or H128");
+        TORCH_CHECK(p.output_format == OutputFormat::FP8,
+                    "Native FP8 Mega prefill requires FP8 block32 or channel4096 output");
+        KU_CHECK_DTYPE(kv, torch::kFloat8_e4m3fn);
+        set_native_fp8_scales(p, sm_scale, q_scale, kv_scale);
+    } else if (native_fp8) {
         TORCH_CHECK(p.d_qk == 576, "V3.2 native FP8 prefill requires D576");
         TORCH_CHECK(kv.scalar_type() == torch::kBFloat16 || kv.scalar_type() == torch::kFloat8_e4m3fn
                     || kv.scalar_type() == torch::kUInt8, "Expected BF16, E4M3 or uint8 KV");
@@ -818,7 +838,19 @@ std::vector<at::Tensor> fused_prefill_impl(
     p.indices = indices.data_ptr<int32_t>();
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
-    if (p.d_qk == 576) {
+    if (native_v41) {
+        TORCH_CHECK(!rotated_query || p.stride_kv_s_kv == 512,
+                    "Rotated prefill requires packed E4M3 KV rows");
+        TORCH_CHECK(p.topk <= 2176, "Native FP8 Mega prefill supports at most 2176 sparse entries");
+        TORCH_CHECK(int64_t(p.s_q) * (p.h_q / 64) <= std::numeric_limits<int>::max(),
+                    "Native FP8 Mega prefill exceeds the grid limit");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(p.kv) % 16 == 0 && p.stride_kv_s_kv % 16 == 0,
+                    "Native FP8 Mega prefill requires 16-byte-aligned KV rows");
+        // A flat prefill pool has one 512-byte E4M3 row per logical page.
+        p.num_blocks = p.s_kv;
+        p.page_block_size = 1;
+        p.cache_bytes = 512;
+    } else if (p.d_qk == 576) {
         TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || p.h_q == 128) && !p.enable_q_norm
                     && supports_v32_output(p, native_fp8, q, kv),
                     "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output"
@@ -877,9 +909,15 @@ std::vector<at::Tensor> fused_prefill_impl(
         fused::core_attn::dispatch_fused_prefill(p, p.arch == 89 ? logical_sm_count() : 0);
     } else if (p.s_q && (!p.s_kv || !p.topk)) {
         out.zero_();
-        out_sf.fill_(1e-4f / 448.f);
+        if (native_v41) {
+            out_sf.fill_(p.per_token_scale ? 1 : 0x7f7f7f7f);
+        } else {
+            out_sf.fill_(1e-4f / 448.f);
+        }
         max_logits.fill_(-INFINITY);
         lse.fill_(INFINITY);
+    } else if (p.s_q && native_v41) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_fp8(p, rotated_query);
     } else if (p.s_q) {
         at::Tensor converted;
         if (kv.scalar_type() == torch::kBFloat16) {

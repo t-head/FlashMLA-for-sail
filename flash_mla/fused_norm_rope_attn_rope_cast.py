@@ -10,6 +10,12 @@ NATIVE_FP8_CHANNELWISE_OUTPUT = bool(
 
 NATIVE_FP8_ROTATED_QUERY = bool(getattr(_backend, "supports_native_fp8_rotated_query", False))
 NATIVE_FP8_PREPARED_ROWS = hasattr(_backend, "fused_norm_rope_attn_rope_cast_decode_fp8_rows")
+# V3.2-only builds also export the FP8 prefill entry point.
+NATIVE_FP8_PREFILL = bool(getattr(_backend, "supports_native_fp8_mega_prefill", False))
+NATIVE_FP8_ROTATED_PREFILL = bool(getattr(_backend, "supports_native_fp8_rotated_prefill", False))
+NATIVE_FP8_ROTATED_PREFILL_128_ASYNC = bool(
+    getattr(_backend, "supports_native_fp8_rotated_prefill_128_async", False)
+)
 
 
 class NativeFP8SparseRows:
@@ -69,7 +75,10 @@ def prefill(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
-    D512 for V4/V4.1 supports SM80 and SM89.
+    D512 for V4/V4.1 supports SM80 and SM89. On SM89, native FP8 Mega
+    prefill supports H64/H128, block32 or channel4096 FP8 output and up to
+    2176 indices per row. BF16 Q is quantized after RoPE. KV must be raw E4M3
+    with a 16-byte-aligned base and row stride.
     D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
     FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
     For H64 with post-RoPE E4M3 Q, E4M3 KV and no sink, num_per_channels=0 selects BF16.
@@ -102,8 +111,12 @@ def prefill(
     Args (Core Attn):
         q: [s_q, h_q, d_qk], permuted BF16 from the Q projection, or for native
             D576 compute, post-RoPE E4M3/uint8 in natural head order.
-        kv: [s_kv, 1, d_qk], BF16 or, for native D576 compute, E4M3/uint8.
-        use_fp8_compute: enable native E4M3 QK and PV on SM89 for V3.2.
+            Native D512 also accepts aligned, already rotated E4M3 [s_q,32,64,16]
+            from Q_B, with unit Q scale, Q norm off, packed KV and Channel4096.
+            Output RoPE still uses token_positions and cos_sin_cache.
+        kv: [s_kv, 1, d_qk], BF16 for BF16 compute, E4M3 for native D512,
+            or BF16/E4M3/uint8 for native D576.
+        use_fp8_compute: enable native E4M3 QK and PV on SM89.
             Defaults to True for D576 E4M3/uint8 Q and False for BF16 Q.
         q_scale, kv_scale: scalar dequantization scales. BF16 inputs are divided
             by their scale before conversion. E4M3 inputs are already quantized.
@@ -125,6 +138,11 @@ def prefill(
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
     native = _use_native_fp8(q, use_fp8_compute, q_scale, kv_scale)
+    # Only the explicit 4-D interface accepts Q_B's post-RoPE E4M3 layout.
+    if q.dim() == 4 and not (native and NATIVE_FP8_ROTATED_PREFILL):
+        raise RuntimeError("Rotated Q prefill requires a matching native FP8 build and use_fp8_compute=True")
+    if native and not NATIVE_FP8_PREFILL and q.dim() == 3 and q.size(2) == 512:
+        raise RuntimeError("Native FP8 Mega prefill requires a matching FlashMLA extension")
     backend_prefill = (_backend.fused_norm_rope_attn_rope_cast_fwd_fp8
                        if native else _backend.fused_norm_rope_attn_rope_cast_fwd)
     scale_args = (q_scale, kv_scale) if native else ()
