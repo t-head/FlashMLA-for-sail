@@ -250,6 +250,12 @@ inline bool wipc_kv_needs_i64(int s_kv, int64_t stride_kv_s_kv) {
     return !wipc_kv_fits_i32(s_kv, HEAD_DIM, stride_kv_bytes);
 }
 
+inline bool wipc_d512_kv_fits_u32(int s_kv, int64_t stride_kv_bytes) {
+    constexpr uint64_t kMaxRowStart = (uint64_t{1} << 32) - 512 * sizeof(InputT);
+    return s_kv > 1 && stride_kv_bytes > 0 &&
+        static_cast<uint64_t>(stride_kv_bytes) <= kMaxRowStart / static_cast<uint64_t>(s_kv - 1);
+}
+
 inline bool wipc_scale_valid(float sm_scale_log2) {
     return std::isfinite(sm_scale_log2) && sm_scale_log2 > 0.0f;
 }
@@ -2000,7 +2006,8 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     // A fifth K slot hides a longer load latency without changing MMA order.
     constexpr bool     kNarrowH64 = kSparseV4H64 && !KV_I64;
     constexpr bool     kVoteIndex = kGroupQueryRuns && !KV_I64 && !PER_TOKEN_SCALE;
-    constexpr int      kQueriesPerCu = kNarrowH64 ? 4 : 2;
+    constexpr bool     kMegaCh4kH64 = kUseRegDirectCh4k && HEAD_DIM == 512 && H_Q_STATIC == 64 && !ENABLE_NORM;
+    constexpr int      kQueriesPerCu = kMegaCh4kH64 ? 1 : (kNarrowH64 ? 4 : 2);
     constexpr int      kKvCopyPolicy = kV4Pipeline ? 1 : 4;
     constexpr int      kStartupPolicy = kShort ? 1 : kKvCopyPolicy;
     constexpr auto issue_startup_kv = issue_kv_from_idx<HEAD_DIM, KV_I64, kStartupPolicy, kV32Narrow, kVoteIndex>;
@@ -4770,11 +4777,17 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const WipcParams params) {
     if constexpr (HEAD_DIM == 512 && (H_Q_STATIC == 64 || H_Q_STATIC == 128)) {
         // Select the Q layout and scale format once per CTA, outside the
         // persistent loop. Only ordinary BF16 prefill omits positions.
+        // H64 FP8 channel4096 uses its own dedicated kernel entry to stay
+        // within the 32 KiB L1 instruction cache.
         if (params.token_positions != nullptr) {
-            if (!params.per_token_scale) {
-                return wipc_prefill_body<512, true, false, OutputFormat::FP8, false, H_Q_STATIC, KV_I64>(params);
+            if constexpr (H_Q_STATIC == 64) {
+                return wipc_prefill_body<512, true, false, OutputFormat::FP8, false, 64, KV_I64>(params);
+            } else {
+                if (!params.per_token_scale) {
+                    return wipc_prefill_body<512, true, false, OutputFormat::FP8, false, H_Q_STATIC, KV_I64>(params);
+                }
+                return wipc_prefill_body<512, true, false, OutputFormat::FP8, true, H_Q_STATIC, KV_I64>(params);
             }
-            return wipc_prefill_body<512, true, false, OutputFormat::FP8, true, H_Q_STATIC, KV_I64>(params);
         }
     }
     FLASH_MLA_WIPC_DISPATCH(params, HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64);
@@ -4835,16 +4848,26 @@ inline void launch_fused_prefill_wipc(const FusedParams& p) {
     // vector loads in the common narrow-offset kernel.
     const bool scalar_rope = HeadDim == 576 && Heads == 64
         && (reinterpret_cast<uintptr_t>(p.cos_sin_cache) & 15u) != 0;
-    if constexpr (HeadDim == 512 && !EnableNorm && OutFmt == OutputFormat::FP8) {
+    if constexpr (HeadDim == 512 && !EnableNorm && OutFmt == OutputFormat::FP8
+                  && !(Heads == 64 && PerTokenScale)) {
         launch_d512_wipc<Heads>(grid_q, device, p.stream, wp, kv_i64);
-    } else if (kv_i64 || scalar_rope) {
-        launch_wipc_kernel<&fused_norm_rope_attn_rope_cast_prefill_wipc_kernel<
-            HeadDim, EnableNorm, OutFmt, PerTokenScale, Heads, true>>(
-            grid_q, 512, sizeof(Plan), device, p.stream, wp);
     } else {
-        launch_wipc_kernel<&fused_norm_rope_attn_rope_cast_prefill_wipc_kernel<
-            HeadDim, EnableNorm, OutFmt, PerTokenScale, Heads, false>>(
-            grid_q, 512, sizeof(Plan), device, p.stream, wp);
+        bool use_i64 = kv_i64;
+        if constexpr (HeadDim == 512 && Heads == 64 && !EnableNorm
+                      && OutFmt == OutputFormat::FP8 && PerTokenScale) {
+            if (use_i64 && wipc_d512_kv_fits_u32(wp.s_kv, wp.stride_kv_bytes)) {
+                use_i64 = false;
+            }
+        }
+        if (use_i64 || scalar_rope) {
+            launch_wipc_kernel<&fused_norm_rope_attn_rope_cast_prefill_wipc_kernel<
+                HeadDim, EnableNorm, OutFmt, PerTokenScale, Heads, true>>(
+                grid_q, 512, sizeof(Plan), device, p.stream, wp);
+        } else {
+            launch_wipc_kernel<&fused_norm_rope_attn_rope_cast_prefill_wipc_kernel<
+                HeadDim, EnableNorm, OutFmt, PerTokenScale, Heads, false>>(
+                grid_q, 512, sizeof(Plan), device, p.stream, wp);
+        }
     }
 }
 

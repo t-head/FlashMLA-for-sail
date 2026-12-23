@@ -13,10 +13,8 @@ void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParam
     static_assert(sizeof(Plan) >= sizeof(WipcSmemPlan<512, true, false, false, Heads>));
     // D512 V4 uses unsigned byte offsets. Keep the existing dispatch for
     // BF16 SWA, where the wide kernel is faster for the first two KV tiles.
-    constexpr uint64_t kMaxRowStart = (uint64_t{1} << 32) - 512 * sizeof(InputT);
     const bool short_bf16 = wp.token_positions == nullptr && wp.topk <= 128;
-    if (kv_i64 && !short_bf16 && wp.s_kv > 1 && wp.stride_kv_bytes > 0 &&
-        uint64_t(wp.stride_kv_bytes) <= kMaxRowStart / uint64_t(wp.s_kv - 1)) {
+    if (kv_i64 && !short_bf16 && wipc_d512_kv_fits_u32(wp.s_kv, wp.stride_kv_bytes)) {
         kv_i64 = false;
     }
     if (kv_i64) {
