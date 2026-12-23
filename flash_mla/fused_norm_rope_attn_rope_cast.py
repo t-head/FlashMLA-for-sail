@@ -3,6 +3,9 @@ from typing import Optional, Tuple
 import torch
 import flash_mla_cuda as _backend
 
+# A newer Python wrapper can also run with an older native extension.
+PREFILL_OUTPUT_ABI = int(hasattr(_backend, "fused_norm_rope_attn_rope_cast_fwd_out"))
+
 NATIVE_FP8_CHANNELWISE_OUTPUT = bool(
     getattr(_backend, 'supports_native_fp8_channelwise_output', False)
 )
@@ -66,6 +69,9 @@ def prefill(
     use_fp8_compute: Optional[bool] = None,
     q_scale: float = 1.0,
     kv_scale: float = 1.0,
+    *,
+    out_data: Optional[torch.Tensor] = None,
+    out_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
@@ -116,6 +122,13 @@ def prefill(
         topk_length: optional, [s_q], int32. If provided, the i-th q token will only attend to k tokens specified by indices[i, :, :topk_length[i]], ignoring later k tokens (even if provided in indices). This parameter is mainly used for variable-length topk attention scenarios, such as using sparse attention to simulate causal attention.
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
 
+    Optional outputs for D512 with FP8 output:
+        out_data: contiguous, 16-byte-aligned FP8 [s_q, n_wv_group, 4096].
+        out_scale: contiguous FP32 [s_q, n_wv_group, 1] or MN-major packed
+            int32 [s_q, n_wv_group, 32]. Supply both buffers together.
+            Token slices of larger buffers are supported. The returned output
+            tensors alias the supplied slices and must be disjoint from inputs.
+
     Returns:
         - out: [s_q, 64, d_v] for D576 BF16 output, otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, contiguous
@@ -125,16 +138,28 @@ def prefill(
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
     native = _use_native_fp8(q, use_fp8_compute, q_scale, kv_scale)
-    backend_prefill = (_backend.fused_norm_rope_attn_rope_cast_fwd_fp8
-                       if native else _backend.fused_norm_rope_attn_rope_cast_fwd)
-    scale_args = (q_scale, kv_scale) if native else ()
+    if (out_data is None) != (out_scale is None):
+        raise ValueError("out_data and out_scale must be provided together")
+    if out_data is not None:
+        if native or q.size(2) != 512 or num_per_channels not in (32, 4096):
+            raise ValueError("caller-owned prefill outputs require D512 and FP8 output")
+        if not PREFILL_OUTPUT_ABI:
+            raise RuntimeError("Rebuild FlashMLA with caller-owned prefill output support")
+        backend_prefill = _backend.fused_norm_rope_attn_rope_cast_fwd_out
+        extra_args = (out_data, out_scale)
+    elif native:
+        backend_prefill = _backend.fused_norm_rope_attn_rope_cast_fwd_fp8
+        extra_args = (q_scale, kv_scale)
+    else:
+        backend_prefill = _backend.fused_norm_rope_attn_rope_cast_fwd
+        extra_args = ()
     results = backend_prefill(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
 
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
-        *scale_args,
+        *extra_args,
     )
     out, out_sf, max_logits, lse = results
     return out, out_sf if num_per_channels != 0 else None, max_logits, lse
