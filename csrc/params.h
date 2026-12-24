@@ -126,5 +126,5 @@ struct Mla_metadata_params {
     int extra_topk;
     int *__restrict__ topk_length;
     int *__restrict__ extra_topk_length;
-
+    bool clamp_sparse_lengths = false;
 };

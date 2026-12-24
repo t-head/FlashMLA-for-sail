@@ -22,7 +22,7 @@ def indices(batch, valid, width):
     return torch.where(pos < valid, pos + 64, -1).repeat(batch, 1, 1).contiguous()
 
 
-def decode(q, primary, extra=None):
+def decode(q, primary, extra=None, **kwargs):
     secondary, extra_ids = extra if extra is not None else (None, None)
     return flash_mla.flash_mla_with_kvcache(
         q=q,
@@ -36,6 +36,7 @@ def decode(q, primary, extra=None):
         indices=primary[1],
         extra_k_cache=secondary,
         extra_indices_in_kvcache=extra_ids,
+        **kwargs,
     )
 
 
@@ -46,7 +47,7 @@ def environment():
 
 
 @pytest.mark.parametrize(
-    "batch,n,width", [(1, 128, 128), (1, 640, 640), (1, 640, 2048), (8, 2048, 2048)]
+    "batch,n,width", [(1, 128, 128), (1, 640, 640), (1, 640, 2048), (4, 128, 2048), (8, 2048, 2048)]
 )
 @pytest.mark.parametrize("mode", ["prefix", "window", "both", "swapped"])
 def test_packed_v32(batch, n, width, mode):
@@ -101,6 +102,8 @@ def pack(pages, page_size, generator):
         (8, 1, 64, 2048, 128, 64, 64),
         (3, 2, 128, 256, 77, 32, 64),
         (2, 1, 64, 192, 65, 64, 64),
+        (2, 1, 64, 65, 192, 64, 64),
+        (3, 2, 128, 77, 65, 61, 32),
     ],
 )
 def test_two_pools(invariant, lengths, b, s, h, k, w, p0, p1):
@@ -161,6 +164,36 @@ def test_two_pools(invariant, lengths, b, s, h, k, w, p0, p1):
     torch.testing.assert_close(z, normalization, atol=0.004, rtol=0)
 
 
+@pytest.mark.parametrize("k,w", [(128, 0), (65, 0), (0, 65), (0, 0)])
+def test_empty_index_rows(k, w):
+    q = torch.zeros((1, 1, 64, 576), device="cuda", dtype=torch.bfloat16)
+    primary = packed(1.0), indices(1, k, k)
+    extra = packed(2.0)[:3 if w else 0], indices(1, w, w)
+    out, lse = decode(q, primary, extra)
+    expected = 1.0 if k else 2.0 if w else 0.0
+    log_z = math.log(k + w) if k + w else math.inf
+    torch.testing.assert_close(out.float(), torch.full_like(out.float(), expected))
+    torch.testing.assert_close(lse, torch.full_like(lse, log_z), atol=0.004, rtol=0)
+
+
+@pytest.mark.parametrize("invariant", [False, True])
+def test_strided_pool_lengths(invariant):
+    # Column views must be read identically by the scheduler and the kernel.
+    lengths = torch.tensor([[128, 128], [0, 128], [65, -1], [-1, 999], [999, 64]],
+                           dtype=torch.int32, device="cuda")
+    b = len(lengths)
+    q = torch.zeros((b, 1, 64, 576), device="cuda", dtype=torch.bfloat16)
+    ids = indices(b, 128, 128)
+    out, lse = decode(q, (packed(1.0), ids), (packed(2.0), ids),
+                      topk_length=lengths[:, 0], extra_topk_length=lengths[:, 1],
+                      enable_batch_invariant=invariant)
+    n, m = lengths.float().clamp(0, 128).unbind(1)
+    mean = ((n + 2 * m) / (n + m)).view(b, 1, 1, 1)
+    torch.testing.assert_close(out.float(), mean.expand_as(out), atol=0.015, rtol=0)
+    log_z = (n + m).log().view(b, 1, 1)
+    torch.testing.assert_close(lse, log_z.expand_as(lse), atol=0.004, rtol=0)
+
+
 def test_prefix_view_has_independent_capacity():
     q = torch.zeros((1, 1, 64, 576), device="cuda", dtype=torch.bfloat16)
     cache = packed(1.0)
@@ -183,6 +216,7 @@ def test_prefix_view_has_independent_capacity():
         "dtype",
         "length",
         "host_length",
+        "empty_cache",
         "base",
         "stride",
     ],
@@ -202,6 +236,8 @@ def test_extra_arguments(invalid):
         args["extra_indices_in_kvcache"] = ids.long()
     elif invalid == "host_length":
         args["extra_topk_length"] = torch.tensor([128], dtype=torch.int32, device="cpu")
+    elif invalid == "empty_cache":
+        args["extra_k_cache"] = extra[:0]
     elif invalid in ("base", "stride"):
         offset = int(invalid == "base")
         stride = 64 * 656 + int(invalid == "stride")
@@ -225,3 +261,17 @@ def test_extra_arguments(invalid):
             indices=ids,
             **args,
         )
+
+
+@pytest.mark.parametrize("invalid", ["host", "shape", "dtype", "sink"])
+def test_primary_arguments(invalid):
+    q = torch.zeros((1, 1, 64, 576), device="cuda", dtype=torch.bfloat16)
+    ids = indices(1, 128, 128)
+    args = {
+        "host": dict(topk_length=torch.tensor([128], device="cpu", dtype=torch.int32)),
+        "shape": dict(topk_length=ids[:, 0, :2]),
+        "dtype": dict(topk_length=ids[:, 0, 0].long()),
+        "sink": dict(attn_sink=torch.zeros(63, device="cuda", dtype=torch.float32)),
+    }[invalid]
+    with pytest.raises(RuntimeError, match="V3.2 (primary|attn_sink)"):
+        decode(q, (packed(1.0), ids), (packed(2.0), ids), **args)

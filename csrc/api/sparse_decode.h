@@ -263,12 +263,12 @@ sparse_attn_decode_interface(
     const int head_size_v,
     const at::Tensor &indices,                   // batch_size x seqlen_q_ori x topk
     const std::optional<at::Tensor> &attn_sink,  // num_heads_q
-    const std::optional<at::Tensor> &topk_length, // batch_size
+    std::optional<at::Tensor> topk_length,        // batch_size
     std::optional<at::Tensor> &tile_scheduler_metadata,   // num_sm_parts x TileSchedulerMetaDataSize
     std::optional<at::Tensor> &num_splits,                // batch_size + 1
     const std::optional<at::Tensor> &extra_kv,            // extra_num_blocks x extra_page_block_size x num_heads_k x head_size
     const std::optional<at::Tensor> &extra_indices,       // batch_size x seqlen_q_ori x extra_topk
-    const std::optional<at::Tensor> &extra_topk_length,   // batch_size
+    std::optional<at::Tensor> extra_topk_length,          // batch_size
     const float softmax_scale,
     const std::optional<at::Tensor> &out_,                // batch_size x seqlen_q_ori x num_heads_ori x head_size_v
     const bool enable_batch_invariant,
@@ -334,25 +334,44 @@ sparse_attn_decode_interface(
 
     // Capability checks and metadata creation must use the same device as dispatch.
     at::cuda::CUDAGuard device_guard{q.device()};
-    if (is_fp8 && q.size(-1) == 576 && (extra_kv || extra_indices || extra_topk_length) &&
-        is_sm89_or_newer()) {
+    const bool v32_extra = is_fp8 && q.size(-1) == 576 &&
+        (extra_kv || extra_indices || extra_topk_length) && is_sm89_or_newer();
+    if (v32_extra) {
         TORCH_CHECK(extra_kv && extra_indices,
                     "V3.2 extra KV and extra indices must be supplied together");
-        TORCH_CHECK(extra_kv->dim() == 4 && extra_kv->size(0) > 0 && extra_kv->size(1) > 0 &&
-                    extra_kv->device() == q.device(), "Invalid V3.2 extra KV cache");
-        TORCH_CHECK((reinterpret_cast<uintptr_t>(extra_kv->data_ptr()) & 15u) == 0 &&
-                    extra_kv->stride(0) % 16 == 0,
-                    "V3.2 extra KV base and page stride must be 16-byte aligned");
-        TORCH_CHECK(extra_indices->dim() == 3 && extra_indices->size(0) == q.size(0) &&
-                    extra_indices->size(1) == q.size(1) && extra_indices->stride(-1) == 1 &&
-                    extra_indices->scalar_type() == torch::kInt32 && extra_indices->device() == q.device(),
-                    "V3.2 extra indices must be int32 [batch, queries, topk] on the query device");
-        if (extra_topk_length) {
-            TORCH_CHECK(extra_topk_length->dim() == 1 && extra_topk_length->size(0) == q.size(0) &&
-                        extra_topk_length->is_contiguous() && extra_topk_length->device() == q.device() &&
-                        extra_topk_length->scalar_type() == torch::kInt32,
-                        "Invalid V3.2 extra topk lengths");
-        }
+        const auto check_pool = [&](const at::Tensor &cache, const at::Tensor &ids, const char *pool) {
+            TORCH_CHECK(ids.dim() == 3 && ids.size(0) == q.size(0) && ids.size(1) == q.size(1) &&
+                        ids.stride(-1) == 1 && ids.scalar_type() == torch::kInt32 && ids.device() == q.device(),
+                        "V3.2 ", pool, " indices must be int32 [batch, queries, topk] on the query device");
+            TORCH_CHECK(cache.dim() == 4 && cache.size(1) > 0 && cache.size(2) == 1 &&
+                        cache.device() == q.device() && (ids.size(2) == 0 || cache.size(0) > 0),
+                        "Invalid V3.2 ", pool, " KV cache");
+            if (ids.size(2) > 0) {
+                TORCH_CHECK((reinterpret_cast<uintptr_t>(cache.data_ptr()) & 15u) == 0 &&
+                            cache.stride(0) % 16 == 0,
+                            "V3.2 ", pool, " KV base and page stride must be 16-byte aligned");
+            }
+        };
+        check_pool(kv, indices, "primary");
+        check_pool(*extra_kv, *extra_indices, "extra");
+        // Reserve room for the primary placeholder and rounding both pools to K64.
+        TORCH_CHECK(indices.size(2) + extra_indices->size(2) <= std::numeric_limits<int>::max() - 127,
+                    "V3.2 combined index width is too large");
+
+        // Both the scheduler and the decode kernel read lengths with unit stride.
+        const auto prepare_lengths = [&](std::optional<at::Tensor> &lengths, const char *pool) {
+            if (!lengths) return;
+            TORCH_CHECK(lengths->dim() == 1 && lengths->size(0) == q.size(0) &&
+                        lengths->device() == q.device() && lengths->scalar_type() == torch::kInt32,
+                        "Invalid V3.2 ", pool, " topk lengths");
+            if (!lengths->is_contiguous()) lengths = lengths->contiguous();
+        };
+        prepare_lengths(topk_length, "primary");
+        prepare_lengths(extra_topk_length, "extra");
+        TORCH_CHECK(!attn_sink || (attn_sink->dim() == 1 && attn_sink->size(0) == q.size(2) &&
+                    attn_sink->device() == q.device() && attn_sink->is_contiguous() &&
+                    attn_sink->scalar_type() == torch::kFloat32),
+                    "V3.2 attn_sink must be contiguous float32 [heads] on the query device");
     }
 
     // ========== Phase 1: Lazy metadata ==========
@@ -442,6 +461,7 @@ sparse_attn_decode_interface(
         meta_params.num_sm_parts = num_sm_parts;
         meta_params.topk = indices.size(-1);
         meta_params.extra_topk = extra_indices.has_value() ? (int)extra_indices->size(-1) : 0;
+        meta_params.clamp_sparse_lengths = v32_extra;
         meta_params.topk_length = topk_length.has_value() ? topk_length->data_ptr<int>() : nullptr;
         meta_params.extra_topk_length = extra_topk_length.has_value() ? extra_topk_length->data_ptr<int>() : nullptr;
 

@@ -133,13 +133,15 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 #endif
     index_t batch_stride = params.k_batch_stride;
     index_t row_stride = params.k_row_stride;
-    int* __restrict__ gIndices = params.indices_ptr + batch_id * params.indices_batch_stride + s_q_idx * params.indices_row_stride + col_in_indices;
+    int* __restrict__ gIndices = V32Extra && col_in_indices >= params.topk ? nullptr :
+        params.indices_ptr + batch_id * params.indices_batch_stride + s_q_idx * params.indices_row_stride + col_in_indices;
 
     // extra info need only extra instance enabled.
     int extra_block_size = params.extra_page_block_size;
     index_t extra_batch_stride = params.extra_k_batch_stride;
     index_t extra_row_stride = params.extra_k_row_stride;
-    int* __restrict__ gExIndices = params.extra_indices_ptr + batch_id * params.extra_indices_batch_stride + s_q_idx * params.extra_indices_row_stride + col_in_indices;
+    int* __restrict__ gExIndices = V32Extra && col_in_indices >= params.extra_topk ? nullptr :
+        params.extra_indices_ptr + batch_id * params.extra_indices_batch_stride + s_q_idx * params.extra_indices_row_stride + col_in_indices;
 
     // only supposed tile single column load.
     int* __restrict__ gIndices_ptr = gIndices;
@@ -177,12 +179,11 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     // Skip masked tail tiles in this CTA's slice. Its original split ID and output contract
     // remain unchanged, including when every index in the slice is masked.
     constexpr bool kTrimTail = ACOMPUTE_VERSION >= 10500 && kHeadDim == 576 && FloatKV;
-    // The V3.2 tail scan sees only primary indices. It must never truncate
-    // a split containing extra tokens.
-    if constexpr (kTrimTail && !V32Extra) {
+    if constexpr (kTrimTail) {
         const int begin = n_block_min * kBlockN;
         const int length = min(min(ori_klen, params.topk) - begin, (n_block_max - n_block_min) * kBlockN);
-        if (length > kBlockN && length <= kV32MaxIndices) {
+        // The scan only sees primary indices. Never truncate a split reaching the extra pool.
+        if ((!V32Extra || n_block_max <= ori_block_max) && length > kBlockN && length <= kV32MaxIndices) {
             int* scratch = reinterpret_cast<int*>(smem_ + Kernel_traits::kSmemSizeAccum) + 2 * kBlockN;
             n_block_max = __builtin_ppu_to_uniform_b32(n_block_min + v32_live_tiles<Kernel_traits::kNThreads, kBlockN>(
                 gIndices - col_in_indices + begin, length, scratch, tidx));
@@ -682,7 +683,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         if (NoSplit) {
             softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
                 smem_row_via_warp, smem_row_scale, score_scale, params.attn_sink_ptr,
-                score_scale_log2, h_k_idx, kBlockM == 16 ? params.ngroups : INT_MAX);
+                score_scale_log2, h_k_idx, (V32Extra || kBlockM == 16) ? params.ngroups : INT_MAX);
         } else {
             softmax.template normalize_softmax_lse_per_warp<true, /*UseTbSync=*/false>(
                 smem_row_via_warp, smem_row_scale, score_scale);
@@ -1177,7 +1178,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
         if constexpr (kHeadDim == 512 || V32Extra) {
             const int n_split_idx = batch_id == begin_idx ? begin_n_split_idx : 0;
             int seqlen_k = params.topk_len_ptr ? params.topk_len_ptr[batch_id] : params.topk;
-            if (direct) seqlen_k = min(max(seqlen_k, 0), params.topk);
+            if (direct || V32Extra) seqlen_k = min(max(seqlen_k, 0), params.topk);
             int seqlen_kpad = std::max(seqlen_k, 1);
             // int seqlen_kpad = seqlen_k;
 
@@ -1186,7 +1187,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
             if (params.extra_topk > 0) {
                 seqlen_kpad = cute::round_up(seqlen_kpad, MetadataBlockN);
                 extra_seqlen_k = params.extra_topk_len_ptr ? params.extra_topk_len_ptr[batch_id] : params.extra_topk;
-                if (direct) extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
+                if (direct || V32Extra) extra_seqlen_k = min(max(extra_seqlen_k, 0), params.extra_topk);
             }
             const int total_k = seqlen_kpad + extra_seqlen_k;
             int n_block_min = batch_id == begin_idx ? begin_seqlen / kBlockN : 0;
@@ -1239,7 +1240,8 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
 ////
 template<typename Kernel_traits, bool IsFP8, bool IsV41FP8 = false,
          bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN>
-void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream, bool trim_v32_tail = false) {
+void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream,
+                                 bool trim_v32_tail = false, bool v32_extra = false) {
     constexpr size_t base_smem_size = Kernel_traits::kSmemSizeAccum
         + Kernel_traits::kBlockN * 2 * sizeof(int)
         + (IsExtraFP4 && Kernel_traits::kBlockM > 32 ? flash::kFp4LutEntries * sizeof(uint32_t) : 0);
@@ -1256,9 +1258,7 @@ void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream, 
             }
         }
         if constexpr (IsFP8 && Kernel_traits::kHeadDim == 576) {
-            // Only the SM89 packed FP8 path has trim_v32_tail enabled.
-            // Keep single-pool launches on the original specialization.
-            if (trim_v32_tail && params.extra_topk > 0) {
+            if (v32_extra) {
                 kernel = &flash::flash_sparse_decode_fwd_kernel<
                     Kernel_traits, true, false, false, MetadataBlockN, true, true>;
             }
@@ -1346,8 +1346,12 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params& params, hggcStream_t strea
     // constexpr int NUM_THREADS = 128*4; // 16*32
     // static constexpr float MAX_INIT_VAL = -1e30;    // We use this number as the initial value for mi (max logits)
     FLASH_ASSERT(params.h == 1);
+    const bool trim_v32_tail = IsFP8 && Headdim == 576 && params.v41_float_kv && is_sm89_or_newer();
+    // -1 means no extra arguments. An explicitly empty extra row still needs
+    // the guarded primary load for zero-width and partial K64 rows.
+    const bool v32_extra = trim_v32_tail && params.extra_topk >= 0;
     if constexpr (!IsFP8 || IsV41FP8 || Headdim != 512) {
-        FLASH_ASSERT(params.topk % TOPK_BLOCK_SIZE == 0);
+        FLASH_ASSERT(v32_extra || params.topk % TOPK_BLOCK_SIZE == 0);
     }
 
     if constexpr (IsFP8) {
@@ -1375,7 +1379,6 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params& params, hggcStream_t strea
             && (params.seqlen_q == params.ngroups || params.ngroups % 64 == 0)
             && (params.page_block_size > 0);
         // A CTA reads one index row. MTP queries are separate grid tiles.
-        const bool trim_v32_tail = Headdim == 576 && params.v41_float_kv && is_sm89_or_newer();
         const int tile_rows = trim_v32_tail ? params.ngroups : params.seqlen_q;
         SEQLENG_SWITCH_ALIGN(tile_rows, [&] {
             IS_PAGE_POWER2(params.page_block_size, params.extra_page_block_size, [&] {
@@ -1395,7 +1398,7 @@ void run_sparse_decode_fwd_dispatch(Flash_fwd_params& params, hggcStream_t strea
                     Headdim, kBlockM, kBlockN, kNwarps, KeepQ/*Is_Q_in_regs*/, USE_MMA_M8/*Share_Q_K_smem*/,
                     T, Headdim_V, 1/*CrossCut*/, USE_MMA_M8/*USE_MMA_M8*/, AtomLayoutQ, AtomLayoutP,
                     kBlockN/*kBlockNPagedPerAiuLoad*/, 2/*kStages*/, kNwarps0, kPagePow2
-                    >, IsFP8, IsV41FP8, IsExtraFP4>(params, stream, trim_v32_tail);
+                    >, IsFP8, IsV41FP8, IsExtraFP4>(params, stream, trim_v32_tail, v32_extra);
             });
         });
     } else {
