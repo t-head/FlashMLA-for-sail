@@ -332,9 +332,31 @@ sparse_attn_decode_interface(
         return HcaSchedule::Default;
     }();
 
+    // Capability checks and metadata creation must use the same device as dispatch.
+    at::cuda::CUDAGuard device_guard{q.device()};
+    if (is_fp8 && q.size(-1) == 576 && (extra_kv || extra_indices || extra_topk_length) &&
+        is_sm89_or_newer()) {
+        TORCH_CHECK(extra_kv && extra_indices,
+                    "V3.2 extra KV and extra indices must be supplied together");
+        TORCH_CHECK(extra_kv->dim() == 4 && extra_kv->size(0) > 0 && extra_kv->size(1) > 0 &&
+                    extra_kv->device() == q.device(), "Invalid V3.2 extra KV cache");
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(extra_kv->data_ptr()) & 15u) == 0 &&
+                    extra_kv->stride(0) % 16 == 0,
+                    "V3.2 extra KV base and page stride must be 16-byte aligned");
+        TORCH_CHECK(extra_indices->dim() == 3 && extra_indices->size(0) == q.size(0) &&
+                    extra_indices->size(1) == q.size(1) && extra_indices->stride(-1) == 1 &&
+                    extra_indices->scalar_type() == torch::kInt32 && extra_indices->device() == q.device(),
+                    "V3.2 extra indices must be int32 [batch, queries, topk] on the query device");
+        if (extra_topk_length) {
+            TORCH_CHECK(extra_topk_length->dim() == 1 && extra_topk_length->size(0) == q.size(0) &&
+                        extra_topk_length->is_contiguous() && extra_topk_length->device() == q.device() &&
+                        extra_topk_length->scalar_type() == torch::kInt32,
+                        "Invalid V3.2 extra topk lengths");
+        }
+    }
+
     // ========== Phase 1: Lazy metadata ==========
     if (!tile_scheduler_metadata.has_value()) {
-        at::cuda::CUDAGuard metadata_device_guard{q.device()};
         const auto sizes = q.sizes();
         const int batch_size = sizes[0];
         const int num_heads_ori = sizes[2];
@@ -430,7 +452,6 @@ sparse_attn_decode_interface(
     }
 
     // ========== Phase 2: Kernel dispatch ==========
-    at::cuda::CUDAGuard device_guard{q.device()};
     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
     bool is_sm8x = cc_major == 8 && cc_minor >= 0;
     TORCH_CHECK(is_sm8x);
