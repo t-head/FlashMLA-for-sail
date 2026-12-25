@@ -2949,10 +2949,17 @@ int guarded_probability_margin() {
     return margin;
 }
 
-static bool half_pv_enabled(bool window_only) {
+static bool half_pv_enabled(bool window_only, int query_rows = 0) {
     const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_HALF_PV");
-    return !setting || std::strcmp(setting, "all") == 0
-        || (!window_only && std::strcmp(setting, "1") == 0);
+    if (setting) {
+        return std::strcmp(setting, "all") == 0
+            || (!window_only && std::strcmp(setting, "1") == 0);
+    }
+    if (window_only || query_rows != 256) return true;
+    // For the 256-row prepared sparse Verify schedule, avoid the recovery
+    // launch and its variable FP32 replay cost on 39-CU devices.
+    const auto* device = flashmla::sparse_native_fp8::device_properties();
+    return !device || device->compute_units != 39;
 }
 
 static bool is_large_sparse_verify(const Params& p, bool rotated_query) {
@@ -3038,7 +3045,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
     const bool lane_sum = p.s_q >= 64 && p.s_q <= 512;
     const bool wide_half_pv = p.s_q == 256;
     if (margin == 4 && (wide_half_pv || p.s_q >= 512) && p.per_token_scale
-        && p.n_wv_group == 8 && half_pv_enabled(false)) {
+        && p.n_wv_group == 8 && half_pv_enabled(false, p.s_q)) {
         // At 256 rows the wider KV swizzle improves the compact packed PV path.
         auto main = wide_half_pv
             ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,

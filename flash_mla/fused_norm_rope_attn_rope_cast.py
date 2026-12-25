@@ -252,9 +252,12 @@ def decode(
             Eligible mixed and standalone SWA128 shapes use FP16 PV
             accumulation. Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict"
             for the original probability rounding and FP32 PV or "0" to
-            disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
-            defaults to "all" and accepts "1" for mixed layers only or "0"
-            for FP32 PV. All modes use the supplied scalar Q and KV scales.
+            disable guarded quantization. With FLASHMLA_NATIVE_FP8_HALF_PV
+            unset, eligible shapes use FP16 PV except 256-row prepared
+            SWA128 plus top-512 Verify on 39-CU devices, which uses FP32 PV.
+            Set it to "all" for mixed and standalone SWA128, "1" for mixed
+            layers only, or "0" for FP32 PV. All modes use the supplied
+            scalar Q and KV scales.
             V3.2 also accepts post-RoPE E4M3 Q stored as torch.float8_e4m3fn
             or torch.uint8 bytes. Use the same [s_q, h_q, 576] head-major layout
             as flash_mla_sparse_quantized_decode_fwd. Each token is contiguous
