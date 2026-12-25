@@ -5,6 +5,7 @@
 #include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
+#include "kerutils/common/api_compat.h"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 namespace {
@@ -42,8 +43,8 @@ __device__ __forceinline__ cute::uint128_t load_projected_q16(const void* source
     CUTE_UNROLL
     for (int i = 0; i < 4; ++i) {
         const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(i < 2 ? &first : &second);
-        const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
-        const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
+        const float2 lower = FLASH_MLA_BF1622FLOAT2(pairs[(i & 1) * 2]);
+        const float2 upper = FLASH_MLA_BF1622FLOAT2(pairs[(i & 1) * 2 + 1]);
         const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
         words[i] = __ppu_f322e4m3_rtte(lower.x, lower.y, high, 0);
     }
@@ -87,7 +88,7 @@ __device__ __forceinline__ void prepare_q(const Params& p, int token, int group,
                         const int pair = (dim + j - 448) / 2;
                         float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
                         x = rotate(x, rope[pair], rope[32 + pair]);
-                        const __ppu_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
+                        const __ppu_bfloat162 bf = FLASH_MLA_FLOATS2BF162_RN(x.x, x.y);
                         pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
                             *reinterpret_cast<const __ppu_bfloat162_raw*>(&bf));
                     }
@@ -1202,7 +1203,7 @@ __device__ __forceinline__ void prepare_q_unit_compact(const Params& p, int toke
                 const int pair = (dim + j - 448) / 2;
                 float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
                 x = rotate(x, rope[pair], rope[32 + pair]);
-                const __ppu_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
+                const __ppu_bfloat162 bf = FLASH_MLA_FLOATS2BF162_RN(x.x, x.y);
                 pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
                     *reinterpret_cast<const __ppu_bfloat162_raw*>(&bf));
             }

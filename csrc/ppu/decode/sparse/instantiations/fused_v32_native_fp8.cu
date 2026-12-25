@@ -3,6 +3,7 @@
 #include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include <hgrt/hggc_extend_fp16_functions.h>
+#include "kerutils/common/api_compat.h"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 namespace {
@@ -21,7 +22,7 @@ using flashmla::sparse_native_fp8::pack_v32_bf16_16;
 
 // Round-nearest BF16 pair as a single 32-bit word (low half = v.x).
 __device__ __forceinline__ uint32_t pack_bf16_pair(float2 v) {
-    const __ppu_bfloat162 bf = __floats2bfloat162_rn(v.x, v.y);
+    const __ppu_bfloat162 bf = FLASH_MLA_FLOATS2BF162_RN(v.x, v.y);
     return *reinterpret_cast<const uint32_t*>(&bf);
 }
 
@@ -1055,14 +1056,14 @@ __device__ __forceinline__ void prepare_wide_kimi96_q(
         auto* dst32 = reinterpret_cast<uint32_t*>(dst);
 #pragma unroll 1
         for (int w = 0; w < 4; ++w) {
-            auto u = __bfloat1622float2(src[2 * w]);
-            auto v = __bfloat1622float2(src[2 * w + 1]);
+            auto u = FLASH_MLA_BF1622FLOAT2(src[2 * w]);
+            auto v = FLASH_MLA_BF1622FLOAT2(src[2 * w + 1]);
             if (dim >= DV) {
                 const int r = (dim - DV) / 2 + 2 * w;
                 u = flashmla::sparse_native_fp8::rotate(u, rope[r], rope[32 + r]);
                 v = flashmla::sparse_native_fp8::rotate(v, rope[r + 1], rope[33 + r]);
-                u = __bfloat1622float2(__floats2bfloat162_rn(u.x, u.y));
-                v = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
+                u = FLASH_MLA_BF1622FLOAT2(FLASH_MLA_FLOATS2BF162_RN(u.x, u.y));
+                v = FLASH_MLA_BF1622FLOAT2(FLASH_MLA_FLOATS2BF162_RN(v.x, v.y));
             }
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
             const int high = __ppu_f322e4m3_rtte(v.x * inv_scale, v.y * inv_scale, 0, 0);

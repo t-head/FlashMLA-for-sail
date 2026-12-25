@@ -185,6 +185,7 @@ void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergePara
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
 #include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
 #endif
+#include "kerutils/common/api_compat.h"
 
 namespace flashmla::sparse_native_fp8 {
 
@@ -274,8 +275,8 @@ __device__ __forceinline__ cute::uint128_t load_projected_q16(const void* source
     CUTE_UNROLL
     for (int i = 0; i < 4; ++i) {
         const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(i < 2 ? &first : &second);
-        const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
-        const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
+        const float2 lower = FLASH_MLA_BF1622FLOAT2(pairs[(i & 1) * 2]);
+        const float2 upper = FLASH_MLA_BF1622FLOAT2(pairs[(i & 1) * 2 + 1]);
         const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
         words[i] = __ppu_f322e4m3_rtte(lower.x, lower.y, high, 0);
     }

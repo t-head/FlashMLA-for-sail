@@ -3747,7 +3747,7 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
         const auto scale2 = [&] {
             if constexpr (Scale == Hs64Fp8Scale::BF16) {
                 if (valid && raw != 0xffu)
-                    return __bfloat162bfloat162(static_cast<__ppu_bfloat16>(e8m0));
+                    return FLASH_MLA_BF162BF162(static_cast<__ppu_bfloat16>(e8m0));
             }
             return FLASH_MLA_FLOAT2BF162_RN(valid ? float(e8m0) : 0.0f);
         }();

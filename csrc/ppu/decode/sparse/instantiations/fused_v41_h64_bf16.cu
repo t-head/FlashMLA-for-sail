@@ -192,7 +192,7 @@ __device__ __forceinline__ void rotate_query(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const auto input = *reinterpret_cast<const __ppu_bfloat162 *>(&fragment[i]);
-        const auto value = splitkv::apply_rope(__bfloat1622float2(input), cosine[i], sine[i]);
+        const auto value = splitkv::apply_rope(FLASH_MLA_BF1622FLOAT2(input), cosine[i], sine[i]);
         const auto output = FLASH_MLA_FLOAT22BF162_RN(value);
         fragment[i] = *reinterpret_cast<const uint32_t *>(&output);
     }
@@ -239,7 +239,7 @@ __device__ __forceinline__ float query_rms_partial(const Element* q, int head, i
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const auto input = *reinterpret_cast<const __ppu_bfloat162*>(&values[i]);
-            const auto pair = __bfloat1622float2(input);
+            const auto pair = FLASH_MLA_BF1622FLOAT2(input);
             even = fmaf(pair.x, pair.x, even);
             odd = fmaf(pair.y, pair.y, odd);
         }
@@ -2004,7 +2004,7 @@ __device__ __forceinline__ void run_query_impl(
                 const float2 exact = (max_so_far == -INFINITY || max_so_far == kInitialCenter)
                     ? make_float2(0.f, 0.f)
                     : make_float2(probability(score[0]), probability(score[1]));
-                const auto rounded = __bfloat1622float2(FLASH_MLA_FLOAT22BF162_RN(exact));
+                const auto rounded = FLASH_MLA_BF1622FLOAT2(FLASH_MLA_FLOAT22BF162_RN(exact));
                 residuals[score_head - wg * 32] = {exact.x - rounded.x, exact.y - rounded.y};
             }
         };
