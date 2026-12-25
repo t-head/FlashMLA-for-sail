@@ -81,6 +81,7 @@ struct Flash_fwd_params {
     void * workspace_ptr;
     size_t max_workspace_size;
     index_t oaccum_head_stride;
+    int max_num_blocks_per_seq;
 };
 
 using Flash_fwd_mla_params = Flash_fwd_params;
@@ -112,6 +113,8 @@ struct SparsePrefillParams {
 static constexpr int TileSchedulerMetaDataSize = 8;
 // [begin_idx, begin_seqlen, end_idx, end_seqlen, begin_n_split_idx, _, _, _]
 
+static constexpr int kMaxAdaptivePartTiers = 5;
+
 struct Mla_metadata_params {
     int *__restrict__ seqlens_k_ptr;
     int *__restrict__ tile_scheduler_metadata_ptr;
@@ -127,4 +130,8 @@ struct Mla_metadata_params {
     int *__restrict__ topk_length;
     int *__restrict__ extra_topk_length;
     bool clamp_sparse_lengths = false;
+    // Device-side adaptive num_sm_parts tiers (CUDA Graph safe).
+    int num_adaptive_tiers = 0;
+    int adaptive_tier_parts[kMaxAdaptivePartTiers] = {};
+    int adaptive_tier_max_blocks[kMaxAdaptivePartTiers] = {};
 };

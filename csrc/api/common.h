@@ -12,6 +12,8 @@
 #include <cutlass/fast_math.h>
 #include <cutlass/numeric_types.h>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 
@@ -93,12 +95,23 @@ static inline int gcd(int a, int b) {
     return a;
 }
 
+inline constexpr int kDenseWipcBlockM = 64;
+
+inline bool use_dense_wipc_m64n64(bool sm89, bool bf16, int rows, int page_size,
+                                  int batch_size, int64_t kv_capacity) {
+    if (!sm89 || !bf16 || page_size != 64 || rows < 1) return false;
+    const char *mode = std::getenv("FLASHMLA_DENSE_WIPC");
+    if (mode && std::strcmp(mode, "0") == 0) return false;
+    return rows >= 36 || (batch_size >= 2 && kv_capacity >= 2048) || kv_capacity >= 32768;
+}
+
 static inline int
 get_num_sm_parts(
     const int num_heads_per_head_k,
     const int num_heads_k,
     const int batch,
-    bool is_sparse_attn
+    bool is_sparse_attn,
+    int dense_block_m = 0
 ) {
     // This should match the logic in the MLA kernel.
     //static constexpr int block_size_m = 64;
@@ -120,7 +133,9 @@ get_num_sm_parts(
         occupancy = block_size_m == 8 ? 7 : block_size_m == 16 ? 7 : block_size_m == 32 ? 4 : 1;
     } else {
         // btv105 small head size use cross split
-        block_size_m = num_heads_per_head_k <= 16 ? 16 : num_heads_per_head_k <= 32 ? 32 : ((num_heads_per_head_k % 128 == 0) || (num_heads_per_head_k > 256)) ? 128 : 64;
+        block_size_m = dense_block_m ? dense_block_m :
+            (num_heads_per_head_k <= 16 ? 16 : num_heads_per_head_k <= 32 ? 32 :
+             ((num_heads_per_head_k % 128 == 0) || (num_heads_per_head_k > 256)) ? 128 : 64);
         occupancy = 1;
     }
 // #endif

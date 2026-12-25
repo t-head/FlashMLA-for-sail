@@ -32,11 +32,13 @@ dense_attn_decode_interface(
     const bool qkv_fp8 = (q.dtype() == torch::kFloat8_e4m3fn && kcache.dtype() == torch::kFloat8_e4m3fn);
     // ========== Phase 1: Lazy metadata ==========
     if (!tile_scheduler_metadata.has_value()) {
+        at::cuda::CUDAGuard device_guard{q.device()};
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         const auto sizes = q.sizes();
         const int batch_size = sizes[0];
         const int seqlen_q_ori = sizes[1];
         const int num_heads_ori = sizes[2];
+        const int page_block_size = kcache.size(1);
         const int num_heads_k = kcache.size(2);
         const int ngroups = num_heads_ori / num_heads_k;
         const int seqlen_q = seqlen_q_ori * ngroups;
@@ -44,8 +46,6 @@ dense_attn_decode_interface(
         CHECK_DEVICE(seqlens_k);
         // TORCH_CHECK(seqlens_k.is_contiguous());
         TORCH_CHECK(seqlens_k.dtype() == torch::kInt32);
-
-        int num_sm_parts = get_num_sm_parts(seqlen_q, num_heads_k, batch_size, /*is_sparse_attn=*/false);
 
         int block_size_n;
         if (!is_sm89_or_newer()) {
@@ -56,12 +56,102 @@ dense_attn_decode_interface(
             block_size_n = dense_decode_block_size_n(qkv_fp8);
         }
 
+        const auto *dprops = at::cuda::getCurrentDeviceProperties();
+        const bool sm89 = dprops->major == 8 && dprops->minor == 9;
+        const bool bf16 = q.dtype() == torch::kBFloat16;
+        const int64_t kv_capacity = int64_t(block_table.size(1)) * page_block_size;
+        const bool use_wipc = use_dense_wipc_m64n64(
+            sm89, bf16, seqlen_q, page_block_size, batch_size, kv_capacity);
+
+        int num_sm_parts = 0;
+        int num_adaptive_tiers = 0;
+        int adaptive_tier_parts[kMaxAdaptivePartTiers] = {};
+        int adaptive_tier_max_blocks[kMaxAdaptivePartTiers] = {};
+        if (use_wipc) {
+            const int tiles = (seqlen_q - 1) / kDenseWipcBlockM + 1;
+            const int cu_count = dprops->multiProcessorCount;
+            const bool sm89_39cu = cu_count == 39 && num_heads_k == 1;
+            if (sm89_39cu && (tiles == 2 || tiles == 3)) {
+                num_sm_parts = cu_count / tiles;
+            } else if (sm89_39cu &&
+                       (tiles == 12 || tiles == 10 || tiles == 8 || tiles == 6 || tiles == 5 || tiles == 4)) {
+                if (batch_size == 1 && kv_capacity <= 4096) {
+                    num_sm_parts = std::max(1, cu_count / tiles);
+                } else {
+                    struct TierSpec { int max_blocks; int parts; };
+                    TierSpec lower_tiers[kMaxAdaptivePartTiers];
+                    int n_lower = 0;
+                    int top_parts = 39;
+                    int top_device_cap = 0;
+                    int ultra_kt_cap = 0;
+                    if (tiles == 12) {
+                        lower_tiers[n_lower++] = {512, 3};
+                        top_parts = 13;
+                    } else if (tiles == 10) {
+                        lower_tiers[n_lower++] = {512, 7};
+                        lower_tiers[n_lower++] = {1200, 15};
+                        lower_tiers[n_lower++] = {3200, 19};
+                        top_device_cap = 27;
+                        ultra_kt_cap = 19;
+                    } else if (tiles == 8) {
+                        lower_tiers[n_lower++] = {1000, 9};
+                        lower_tiers[n_lower++] = {1800, 14};
+                        lower_tiers[n_lower++] = {4500, 24};
+                        top_device_cap = 34;
+                        ultra_kt_cap = 19;
+                    } else if (tiles == 6) {
+                        lower_tiers[n_lower++] = {1200, 6};
+                        top_parts = 13;
+                    } else if (tiles == 5) {
+                        lower_tiers[n_lower++] = {4200, 7};
+                        top_parts = 15;
+                    } else {
+                        lower_tiers[n_lower++] = {4500, 9};
+                        top_device_cap = 29;
+                        ultra_kt_cap = 19;
+                    }
+                    const int64_t max_kv_blocks = std::max<int64_t>(
+                        batch_size,
+                        int64_t(batch_size) * cutlass::ceil_div(kv_capacity, int64_t(block_size_n)));
+                    num_sm_parts = top_parts;
+                    for (int t = 0; t < n_lower; ++t) {
+                        if (max_kv_blocks < lower_tiers[t].max_blocks) {
+                            num_sm_parts = lower_tiers[t].parts;
+                            break;
+                        }
+                        adaptive_tier_max_blocks[num_adaptive_tiers] = lower_tiers[t].max_blocks;
+                        adaptive_tier_parts[num_adaptive_tiers] = lower_tiers[t].parts;
+                        ++num_adaptive_tiers;
+                    }
+                    if (num_sm_parts == 39 && top_device_cap > 0) {
+                        if (ultra_kt_cap > 0 && max_kv_blocks >= 20000) {
+                            adaptive_tier_max_blocks[num_adaptive_tiers] = 20000;
+                            adaptive_tier_parts[num_adaptive_tiers] = top_device_cap;
+                            ++num_adaptive_tiers;
+                            adaptive_tier_max_blocks[num_adaptive_tiers] = std::numeric_limits<int>::max();
+                            adaptive_tier_parts[num_adaptive_tiers] = ultra_kt_cap;
+                            ++num_adaptive_tiers;
+                        } else {
+                            adaptive_tier_max_blocks[num_adaptive_tiers] = std::numeric_limits<int>::max();
+                            adaptive_tier_parts[num_adaptive_tiers] = top_device_cap;
+                            ++num_adaptive_tiers;
+                        }
+                    }
+                }
+            } else if (sm89_39cu && tiles > 12 && batch_size <= 8 && kv_capacity <= 8192) {
+                num_sm_parts = std::max(1, cu_count / tiles);
+            } else {
+                num_sm_parts = get_num_sm_parts(seqlen_q, num_heads_k, batch_size, /*is_sparse_attn=*/false, kDenseWipcBlockM);
+            }
+        } else {
+            num_sm_parts = get_num_sm_parts(seqlen_q, num_heads_k, batch_size, /*is_sparse_attn=*/false);
+        }
+
         static constexpr int fixed_overhead_num_blocks = 5;
         auto options = seqlens_k.options();
         auto tile_scheduler_metadata_t = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, options);
         auto num_splits_t = torch::empty({batch_size + 1}, options);
 
-        at::cuda::CUDAGuard device_guard{(char)seqlens_k.get_device()};
         Mla_metadata_params params = {};
         params.seqlens_k_ptr = seqlens_k.data_ptr<int>();
         params.tile_scheduler_metadata_ptr = tile_scheduler_metadata_t.data_ptr<int>();
@@ -70,6 +160,11 @@ dense_attn_decode_interface(
         params.block_size_n = block_size_n;
         params.fixed_overhead_num_blocks = fixed_overhead_num_blocks;
         params.num_sm_parts = num_sm_parts;
+        params.num_adaptive_tiers = num_adaptive_tiers;
+        for (int t = 0; t < num_adaptive_tiers; ++t) {
+            params.adaptive_tier_parts[t] = adaptive_tier_parts[t];
+            params.adaptive_tier_max_blocks[t] = adaptive_tier_max_blocks[t];
+        }
         params.topk = -1;
         params.extra_topk = 0;
         params.topk_length = nullptr;
@@ -201,6 +296,7 @@ dense_attn_decode_interface(
     params.o_head_stride = out.stride(-2);
     params.block_table = block_table.data_ptr<int>();
     params.block_table_batch_stride = block_table.stride(0);
+    params.max_num_blocks_per_seq = max_num_blocks_per_seq;
     params.page_block_size = page_block_size;
     params.num_blocks = num_blocks;
     params.indices_batch_stride = 0;
@@ -260,16 +356,15 @@ dense_attn_decode_interface(
     CHECK_CONTIGUOUS(num_splits.value());
     params.num_splits_ptr = num_splits->data_ptr<int>();
 
-    // splitkv
-    //at::Tensor softmax_lse_accum, out_accum;
-    //std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
-    //    params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
-    //    head_size, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
-    at::Tensor softmax_lse_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q}, opts.dtype(at::kFloat));
-    at::Tensor out_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
-    params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
-    params.oaccum_ptr = out_accum.data_ptr();
-    params.oaccum_head_stride = out_accum.stride(1);
+    at::Tensor softmax_lse_accum, out_accum;
+    if (params.num_sm_parts > 1) {
+        const int slots = batch_size + params.num_sm_parts;
+        softmax_lse_accum = torch::empty({slots, num_heads, seqlen_q}, opts.dtype(at::kFloat));
+        out_accum = torch::empty({slots, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
+        params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
+        params.oaccum_ptr = out_accum.data_ptr();
+        params.oaccum_head_stride = out_accum.stride(1);
+    }
 
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
     auto profiling_guard = c10::make_scope_exit([&] {

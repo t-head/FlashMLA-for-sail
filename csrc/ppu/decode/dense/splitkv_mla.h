@@ -23,6 +23,15 @@
 template<typename InputT, int Arch>
 void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, hggcStream_t stream);
 
+// The WI kernels are explicitly instantiated in splitkv_mla_{bf16,fp16}.cu.
+extern template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 80>(Flash_fwd_mla_params &, hggcStream_t);
+#ifndef FLASH_MLA_DISABLE_FP16
+extern template void run_flash_splitkv_mla_kernel<cutlass::half_t, 80>(Flash_fwd_mla_params &, hggcStream_t);
+extern template void run_flash_splitkv_mla_kernel<cutlass::half_t, 89>(Flash_fwd_mla_params &, hggcStream_t);
+#endif
+
+void run_flash_splitkv_wipc_m64n64_bf16(Flash_fwd_params &params, hggcStream_t stream);
+
 template<typename Kernel_traits, bool CrossCut = false, bool PageLargerThankBlockN = false>
 void run_flash_splitkv_fwd(Flash_fwd_params &params, hggcStream_t stream);
 
@@ -119,8 +128,17 @@ void run_mha_fwd_splithd_splitkv_dispatch(Flash_fwd_params &params, hggcStream_t
         }
     } else {
         constexpr bool qkv_fp8 = std::is_same_v<T, cutlass::float_e4m3_t>;
-        if constexpr (!qkv_fp8) {
-            if (warp_interleave  && params.num_blocks > 40) {
+        if constexpr (std::is_same_v<T, cutlass::bfloat16_t> && Headdim == 576 && Headdim_V == 512) {
+            if (params.block_table && (reinterpret_cast<uintptr_t>(params.o_ptr) & 3u) == 0 &&
+                    (params.o_row_stride & 1) == 0 && use_dense_wipc_m64n64(
+                        dprops->major == 8 && dprops->minor == 9, true, params.seqlen_q, params.page_block_size,
+                        params.b, int64_t(params.max_num_blocks_per_seq) * params.page_block_size)) {
+                run_flash_splitkv_wipc_m64n64_bf16(params, stream);
+                return;
+            }
+        }
+        if constexpr (std::is_same_v<T, cutlass::half_t>) {
+            if (warp_interleave && params.num_blocks > 40) {
                 // cta size small than sms do not use warp interleave since memory efficiency not good on 890.
                 run_flash_splitkv_mla_kernel<T, 89>(params, stream);
                 return;
