@@ -54,7 +54,18 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
     __syncwarp();
 
     if (threadIdx.x == 0) {
-        int payload = cutlass::ceil_div(total_num_blocks, num_sm_parts) + fixed_overhead_num_blocks;
+        int active_sm_parts = num_sm_parts;
+        const int total_kv_blocks = total_num_blocks - batch_size * fixed_overhead_num_blocks;
+        for (int t = 0; t < params.num_adaptive_tiers; ++t) {
+            if (total_kv_blocks < params.adaptive_tier_max_blocks[t]) {
+                int cand = params.adaptive_tier_parts[t];
+                if (cand > 0 && cand < active_sm_parts) {
+                    active_sm_parts = cand;
+                }
+                break;
+            }
+        }
+        int payload = cutlass::ceil_div(total_num_blocks, active_sm_parts) + fixed_overhead_num_blocks;
 
         int now_idx = 0, now_block = 0, now_n_split_idx = 0, cum_num_splits = 0;
         num_splits_shared[0] = 0;
