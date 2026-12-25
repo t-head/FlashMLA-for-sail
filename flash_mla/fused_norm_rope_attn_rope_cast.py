@@ -76,9 +76,13 @@ def prefill(
     """
     Fused Q Norm + Q RoPE + sparse attention + output cast.
     D512 for V4/V4.1 supports SM80 and SM89.
-    D576 for V3.2 supports SM89 with 8, 64, or 128 query heads, Q norm disabled,
-    FP8 channel4096 output, and 16-byte-aligned Q and KV rows.
-    For H64 with post-RoPE E4M3 Q, E4M3 KV and no sink, num_per_channels=0 selects BF16.
+    D576 for V3.2 and Kimi requires SM89, disabled Q norm and 16-byte-aligned Q and KV rows.
+    FP8 Channel4096 output supports H8/H64/H128 and, with native FP8 compute,
+    H24/H48/H96. Native FP8 compute accepts permuted BF16 or post-RoPE E4M3/uint8
+    Q and flat E4M3/uint8 or BF16 KV.
+    Direct BF16 output (num_per_channels=0) supports H6/H12/H24/H48/H64/H96 with
+    native FP8 compute, post-RoPE E4M3/uint8 Q, flat E4M3/uint8 KV, and no sink.
+    H6/H12 do not support FP8 Channel4096 output.
     D576 values use the first 512 KV channels. Output RoPE is applied for D512.
     Native D576 E4M3 compute supports 0 to 2176 indices per row, including partial tiles.
     With BF16 compute, H8 requires positive topk divisible by 64.
@@ -98,7 +102,8 @@ def prefill(
         cos_sin_cache: [num_positions, rope_dim], float32
 
     Args (Cast):
-        n_wv_group: n_wv_group during o projection
+        n_wv_group: 8 heads per WV group for quantized output. For D576 BF16
+            output, pass 1 or h_q // 8 if h_q is divisible by 8.
         num_per_channels: 32/4096 select FP8; -32/-4096 select INT8 (SM80 only);
             0 selects BF16 with no scale. ±32 uses one packed UE8M0 scale per 32 values;
             ±4096 uses one FP32 scale per token and WV group.
@@ -111,6 +116,7 @@ def prefill(
         kv: [s_kv, 1, d_qk], BF16 or, for native D576 compute, E4M3/uint8.
         use_fp8_compute: enable native E4M3 QK and PV on SM89 for V3.2.
             Defaults to True for D576 E4M3/uint8 Q and False for BF16 Q.
+            Pass True explicitly for D576 Kimi heads with BF16 Q.
         q_scale, kv_scale: scalar dequantization scales. BF16 inputs are divided
             by their scale before conversion. E4M3 inputs are already quantized.
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to < 0, or >= s_kv
@@ -130,7 +136,8 @@ def prefill(
             tensors alias the supplied slices and must be disjoint from inputs.
 
     Returns:
-        - out: [s_q, 64, d_v] for D576 BF16 output, otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
+        - out: [s_q, h_q, d_v] in natural head order for D576 BF16 output,
+          otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling, or None for BF16.
         - max_logits:  [s_q, h_q], float
@@ -200,6 +207,12 @@ def decode(
     Only support PPU sm80 / sm89 architectures.
 
     Flatten batch and query positions into the leading s_q token dimension.
+    D576 requires SM89 and disabled Q norm. With native FP8 compute, FP8
+    Channel4096 output supports H8/H24/H48/H64/H96, and direct BF16 output
+    supports H6/H12/H24/H48/H64/H96. BF16 output requires post-RoPE E4M3/uint8
+    Q, flat 576-byte E4M3/uint8 KV, and no sink. H6/H12 do not support FP8
+    Channel4096 output. D576 H128 decode requires BF16 Q, 656-byte KV, and
+    use_fp8_compute=False.
 
     Args (Norm):
         enable_q_norm: bool, whether to apply Q RMSNorm
@@ -212,7 +225,8 @@ def decode(
         cos_sin_cache: [num_positions, rope_dim], float32
 
     Args (Cast):
-        n_wv_group: Number of WV groups, with 8 query heads per group.
+        n_wv_group: 8 heads per WV group, except for D576 BF16 output, which
+            accepts 1 or h_q // 8 if h_q is divisible by 8.
         num_per_channels: Selects the attention output dtype independently of k_cache.dtype.
             32 gives FP8 (torch.float8_e4m3fn) and -32 gives torch.int8, both with one
             packed UE8M0 scale per 32 values.
@@ -247,13 +261,14 @@ def decode(
             and may have aligned trailing padding. Store rotated_q / q_scale.
             Pass token_positions and cos_sin_cache as usual. The kernel skips
             Q permutation, RoPE and requantization for this input.
-        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. V3.2 accepts 656-byte
-            legacy rows or contiguous 576-byte E4M3 rows with native FP8 compute.
-            V4 uses 584-byte rows. Both require SM89, disabled Q norm and num_per_channels=4096.
-            Both support 8 or 64 query heads. V3.2 also supports 128 heads with BF16 Q,
-            656-byte rows and use_fp8_compute=False. V3.2 accepts 0 for num_per_channels
-            for H64 with post-RoPE E4M3 Q, 576-byte E4M3 rows and no sink.
-            V4 also supports 128 heads with at most 65535 query rows, power-of-two page sizes,
+        k_cache: [num_blocks, page_block_size, 1, bytes_per_token]. D576 FP8
+            Channel4096 output accepts 656-byte paged rows or, with native FP8
+            compute, contiguous 576-byte E4M3/uint8 rows. D576 BF16 output accepts
+            only the contiguous 576-byte layout. Without native FP8 compute,
+            D576 accepts H8/H64/H128 with BF16 Q and 656-byte paged KV.
+            V4 uses 584-byte rows and supports H8/H64 on SM89 with disabled Q norm
+            and num_per_channels=4096. V4 also supports 128 heads with at most
+            65535 query rows, power-of-two page sizes,
             index widths divisible by 64, sm_scale * log2(e) > 1e-3 and sm_scale <= 1.
             V4.1 uses 528-byte rows by default or 512-byte rows for native FP8 compute.
             The page size is read from this tensor's second dimension, independently of topk.
@@ -275,6 +290,7 @@ def decode(
         extra_topk_length: optional, [s_q], int32. Actual valid extra topk count of the request
         use_fp8_compute: enable native E4M3 QK and PV on SM89.
             Defaults to True for D576 E4M3/uint8 Q and False for BF16 Q.
+            Pass True explicitly for D576 Kimi heads with BF16 Q.
             V3.2 supports up to 2176 indices per row and a single paged cache
             with E4M3 or uint8 storage. Each page must be 16-byte aligned and pages
             must not overlap. The 576-byte layout requires tightly packed pages.
@@ -292,7 +308,8 @@ def decode(
             BF16 compute requires both arguments to be 1.0.
 
     Returns:
-        - out: [s_q, 64, d_v] for D576 BF16 output, otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
+        - out: [s_q, h_q, d_v] in natural head order for D576 BF16 output,
+          otherwise [s_q, n_wv_group, 8 * d_v] in WV layout.
           Contains the attention result before WV projection, with output RoPE applied for V4 and V4.1.
         - out_sf: [s_q, n_wv_group, 32] packed int32 UE8M0 for block32, or contiguous
           [s_q, n_wv_group, 1] float32 for per-token/WV-group scaling. None for BF16.

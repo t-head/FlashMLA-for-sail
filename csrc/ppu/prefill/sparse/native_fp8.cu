@@ -492,7 +492,6 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM>::Threads,
 // ---------------------------------------------------------------------------
 bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &params);
 bool try_sparse_prefill_fp8_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
-void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
 // Host launcher: head count, Q layout and sparse width select a tile.
 // Both variants share the same public binding, stream and output contract.
 // ---------------------------------------------------------------------------

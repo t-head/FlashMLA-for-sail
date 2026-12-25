@@ -20,6 +20,7 @@ bool guarded_fp8_verify(const Params&, bool rotated_query);
 void run_native_fp8_verify(const Params&, int width, int pitch, int* rows, bool refresh, bool rotated_query);
 void run_fused_v32_fp8(const Params& params, const SplitKVParams& split, bool qbf);
 void run_fused_v32_h8_flat(const Params& p, bool qbf);
+bool try_fused_v32_fp8_wide(const Params& p, bool qbf);
 template<bool Norm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& params, int grid_rows);
@@ -36,6 +37,15 @@ namespace fused = flashmla::fused_norm_rope_attn_rope_cast_fwd;
 using Params = fused::core_attn::Params;
 using FwdMode = fused::core_attn::FwdMode;
 using OutputFormat = fused::core_attn::OutputFormat;
+
+bool is_v32_kimi_head_count(int64_t heads) {
+    return heads == 6 || heads == 12 || heads == 24 || heads == 48 || heads == 96;
+}
+
+// Native V3.2 CTA head groups, independent of the WV output groups.
+int v32_head_groups(int heads) {
+    return heads > 64 ? 2 : 1;
+}
 
 at::Tensor allocate_scale_factor(
     int64_t rows, int64_t hidden_dim, int64_t gran, const at::Tensor& like,
@@ -75,8 +85,10 @@ FusedOutput allocate_fused_output(Params& p, const at::Tensor& q) {
     const bool bf16_output = p.output_format == OutputFormat::BF16;
     const auto dtype = bf16_output ? torch::kBFloat16 : p.output_format == OutputFormat::INT8
         ? torch::kInt8 : torch::kFloat8_e4m3fn;
-    auto out = torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512}, q.options().dtype(dtype));
-    if (bf16_output && p.d_qk == 576) out = out.view({p.s_q, p.h_q, 512});
+    const auto opts = q.options().dtype(dtype);
+    auto out = bf16_output && p.d_qk == 576
+        ? torch::empty({p.s_q, p.h_q, 512}, opts)
+        : torch::empty({p.s_q, p.n_wv_group, p.wv_group_size * 512}, opts);
     auto out_sf = bf16_output ? torch::empty({0}, q.options().dtype(torch::kFloat32))
                              : allocate_output_scale_factor(p, q);
     return bind_fused_output(p, out, out_sf);
@@ -116,18 +128,31 @@ Params make_fused_params(
     KU_CHECK_DTYPE(topk_length, torch::kInt32);
     KU_CHECK_DTYPE(token_positions, torch::kInt32);
     KU_CHECK_DTYPE(cos_sin_cache, torch::kFloat32);
-    TORCH_CHECK(q.size(1) == 8 || q.size(1) == 64 || q.size(1) == 128,
-                "Only 8, 64 or 128 Q heads are supported");
-    TORCH_CHECK(d_v == 512 && (q.size(2) == 512 || q.size(2) == 576),
+    const int64_t heads = q.size(1);
+    const bool v32 = q.size(2) == 576;
+    const bool kimi_heads = v32 && is_v32_kimi_head_count(heads);
+    TORCH_CHECK(heads == 8 || heads == 64 || heads == 128 || kimi_heads,
+                "Only 8, 64 or 128 Q heads are supported outside native D576; "
+                "native D576 also supports 6, 12, 24, 48 or 96 Q heads");
+    TORCH_CHECK(d_v == 512 && (q.size(2) == 512 || v32),
                 "Fused attention requires D512 or D576 queries, and D512 values");
-    TORCH_CHECK(n_wv_group > 0 && q.size(1) % n_wv_group == 0);
-    TORCH_CHECK(q.size(1) / n_wv_group == 8, "WV group size must be 8");
     TORCH_CHECK(!is_rope_neox_style && rope_dim == 64);
     TORCH_CHECK(num_per_channels == 32 || num_per_channels == 4096 ||
                 num_per_channels == -32 || num_per_channels == -4096 || num_per_channels == 0,
                 "num_per_channels selects FP8 (32 or 4096), INT8 (-32 or -4096), or BF16 (0)");
     const auto output_format = num_per_channels == 0 ? OutputFormat::BF16 :
                                num_per_channels < 0 ? OutputFormat::INT8 : OutputFormat::FP8;
+    if (v32 && output_format == OutputFormat::BF16) {
+        TORCH_CHECK(n_wv_group == 1 || (heads % 8 == 0 && n_wv_group == heads / 8),
+                    "D576 BF16 output requires n_wv_group=1 or h_q/8 when h_q is divisible by 8");
+    } else {
+        TORCH_CHECK(!kimi_heads || heads % 8 == 0,
+                    "D576 H6 and H12 support only BF16 output; FP8 Channel4096 requires 8 heads per WV group");
+        TORCH_CHECK(n_wv_group > 0 && heads % n_wv_group == 0 && heads / n_wv_group == 8,
+                    "WV group size must be 8 (n_wv_group must equal h_q/8)");
+    }
+    TORCH_CHECK(!kimi_heads || native_compute,
+                "D576 Kimi head counts require native FP8 compute (use_fp8_compute=True)");
     const bool per_token_scale = num_per_channels == 4096 || num_per_channels == -4096;
     if (per_token_scale) {
         TORCH_CHECK(!use_tma_aligned_col_major_sf && !round_sf && !use_packed_ue8m0,
@@ -179,7 +204,7 @@ Params make_fused_params(
     p.cos_sin_cache = cos_sin_cache.data_ptr<float>();
     p.stride_q_s_q = q.stride(0);
     p.n_wv_group = int64_stride_to_int(n_wv_group);
-    p.wv_group_size = 8;
+    p.wv_group_size = p.h_q / p.n_wv_group;
     p.stream = at::cuda::getCurrentCUDAStream().stream();
     return p;
 }
@@ -224,7 +249,18 @@ UniformSplitWorkspace allocate_uniform_split(const Params& p, const at::Tensor& 
 }
 
 int v32_decode_splits(const Params& p, int sms, int tiles) {
-    int splits = std::min({16, tiles / 2, 2 * sms / p.s_q});
+    const int64_t ctas = int64_t(p.s_q) * v32_head_groups(p.h_q);
+    const int capacity_splits = 2 * sms / ctas;
+    if (is_v32_kimi_head_count(p.h_q)) {
+        if (p.output_format == OutputFormat::FP8)
+            return std::min({16, tiles / 2, capacity_splits});
+        // Use single-tile parts if two tiles per part would leave CUs idle.
+        const int two_tile_parts = std::min({32, tiles / 2, capacity_splits});
+        if (ctas * two_tile_parts < sms)
+            return std::min({32, tiles, capacity_splits});
+        return two_tile_parts;
+    }
+    int splits = std::min({16, tiles / 2, capacity_splits});
     if (sms == 39) {
         // H8 fits two CTAs per CU. Use one tile per CTA only while the
         // entire grid fits, so that reduction doesn't add another wave.
@@ -748,14 +784,99 @@ void check_v32_flat_scale(const Params& p) {
 
 bool supports_v32_output(const Params& p, bool native_flat, const at::Tensor& q, const at::Tensor& kv) {
     if (p.output_format == OutputFormat::FP8) return p.per_token_scale;
-    return p.output_format == OutputFormat::BF16 && native_flat && p.h_q == 64 &&
-           !p.attn_sink && q.element_size() == 1 && kv.element_size() == 1;
+    return p.output_format == OutputFormat::BF16 && native_flat &&
+           (p.h_q == 64 || is_v32_kimi_head_count(p.h_q)) && !p.attn_sink &&
+           q.element_size() == 1 && kv.element_size() == 1;
+}
+
+bool try_v32_kimi_ws(const Params& p, const at::Tensor& q, int sms) {
+    namespace native = flashmla::sparse_native_fp8;
+    constexpr int D = 576;
+    if (p.cache_bytes != D || p.stride_kv_s_kv != D || p.topk <= 0 ||
+        p.topk > native::MaxTopk || p.topk % native::TileKeys || p.stride_indices_s_q != p.topk ||
+        p.stride_q_s_q > std::numeric_limits<int>::max())
+        return false;
+
+    const bool direct = p.output_format == OutputFormat::BF16;
+    const bool decode = p.mode == FwdMode::Decode;
+    if (!direct && !(p.h_q == 96 ? p.s_q >= 16 :
+        p.h_q == 48 ? p.s_q >= (decode ? 20 : 25) : p.h_q == 24 && p.s_q >= 25))
+        return false;
+    const auto* device = at::cuda::getCurrentDeviceProperties();
+    if (device->sharedMemPerBlockOptin < 130560 || device->maxThreadsPerBlock < (p.h_q <= 16 ? 256 : 512))
+        return false;
+    const int chosen = direct ? native::choose_splits(p.s_q, p.h_q, p.topk, sms) : 1;
+    const int splits = (decode || chosen >= 4) ? chosen : 1;
+    if (int64_t(p.s_q) * p.h_q * splits > std::numeric_limits<int>::max())
+        return false;
+
+    native::AttentionParams a{};
+    a.q = p.q;
+    a.kv = p.s_kv ? p.kv : p.q;
+    a.idx = p.indices;
+    a.sink = p.attn_sink;
+    a.lengths = p.topk_length;
+    a.out = p.out_fp8;
+    a.lse = p.lse;
+    a.lse_queries = 1;
+    a.maxima = p.max_logits;
+    a.scale = p.sm_scale_log2;
+    a.os = p.kv_scale;
+    a.dim = D;
+    a.queries = p.s_q;
+    a.heads = p.h_q;
+    a.width = p.topk;
+    a.kvrows = p.s_kv;
+    a.qst = static_cast<int>(p.stride_q_s_q);
+    a.compute_units = sms;
+    a.cache_bytes = device->l2CacheSize;
+    a.cache_resident = int64_t(p.s_kv) * D <= a.cache_bytes;
+    a.two_stage = native::prefer_two_stages(p.s_q, splits, p.h_q, sms);
+    a.splits = splits;
+    a.stream = p.stream;
+    native::V32IO io{};
+    io.direct_bf16 = direct;
+    if (!direct) {
+        io.wv = p.out_fp8;
+        io.sf = reinterpret_cast<float*>(p.out_sf);
+    }
+    if (splits == 1) {
+        run_native_fp8_attention_ws(a, io);
+    } else {
+        const int64_t rows = int64_t(p.s_q) * splits * p.h_q;
+        auto storage = torch::empty({rows * (256 + 1 + (p.max_logits != nullptr))}, q.options().dtype(torch::kFloat32));
+        auto* data = storage.data_ptr<float>();
+        a.part = data;
+        a.plse = data + rows * 256;
+        a.partial_maxima = p.max_logits ? a.plse + rows : nullptr;
+        auto view = a;
+        view.out = a.part;
+        view.lse = a.plse;
+        view.maxima = a.partial_maxima;
+        view.sink = nullptr;
+        view.lse_queries = 0;
+        run_native_fp8_attention_ws(view, io);
+        run_native_fp8_attention_merge(native::MergeParams(a));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return true;
 }
 
 // Both callers supply E4M3 rows with physical row indices.
 void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
     const bool qbf = q.scalar_type() == torch::kBFloat16;
     const int sms = logical_sm_count();
+    if (!qbf && is_v32_kimi_head_count(p.h_q) &&
+        (fused::core_attn::try_fused_v32_fp8_wide(p, qbf) || try_v32_kimi_ws(p, q, sms)))
+        return;
+    if (is_v32_kimi_head_count(p.h_q) && p.s_q <= 24 &&
+        (p.mode == FwdMode::Decode || (p.output_format == OutputFormat::FP8 && p.topk >= 512))) {
+        const int splits = v32_decode_splits(p, sms, (p.topk + 63) / 64);
+        if (splits > 1) {
+            run_v32_fp8_split(p, q, splits);
+            return;
+        }
+    }
     const bool fixed = !p.topk_length && p.topk % 64 == 0;
     // Choose splits before checking WI eligibility. A strided index tensor
     // can use the compact split kernel without copying indices for WI.
@@ -767,7 +888,7 @@ void launch_v32_fp8_flat(const Params& p, const at::Tensor& q) {
     const bool bf16_decode = p.output_format == OutputFormat::BF16 && p.mode == FwdMode::Decode;
     if (sms == 39 && (small_h8 || small_wide) &&
         ((p.output_format == OutputFormat::FP8 && fixed) || bf16_decode)) {
-        const int groups = p.h_q == 128 ? 2 : 1;
+        const int groups = v32_head_groups(p.h_q);
         const int splits = std::min(v32_decode_splits(p, sms, p.topk / 64),
                                     2 * sms / (p.s_q * groups));
         if (splits > 1) {
@@ -875,16 +996,16 @@ std::vector<at::Tensor> fused_prefill_impl(
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
     if (p.d_qk == 576) {
-        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || p.h_q == 128) && !p.enable_q_norm
-                    && supports_v32_output(p, native_fp8, q, kv),
-                    "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output"
-                    " or BF16 output for native E4M3 H64 Q and KV without an attention sink");
+        TORCH_CHECK(p.arch == 89 && !p.enable_q_norm && supports_v32_output(p, native_fp8, q, kv),
+                    "V3.2 fused Prefill requires SM89, Q norm disabled, and FP8 Channel4096 output"
+                    " or BF16 output (H6/H12/H24/H48/H64/H96 only, with native FP8 compute,"
+                    " post-RoPE E4M3/uint8 Q and flat E4M3/uint8 KV, and no attention sink)");
         TORCH_CHECK(p.stride_q_s_q % (16 / q.element_size()) == 0 && reinterpret_cast<uintptr_t>(p.q) % 16 == 0
                     && p.stride_kv_s_kv % (16 / kv.element_size()) == 0 && reinterpret_cast<uintptr_t>(p.kv) % 16 == 0,
                     "V3.2 fused Prefill requires 16-byte-aligned Q and KV rows");
         if (native_fp8) {
             TORCH_CHECK(p.topk <= 2176, "V3.2 native FP8 prefill supports at most 2176 sparse entries");
-            TORCH_CHECK(int64_t(p.s_q) * (p.h_q / 64) <= std::numeric_limits<int>::max(),
+            TORCH_CHECK(int64_t(p.s_q) * v32_head_groups(p.h_q) <= std::numeric_limits<int>::max(),
                         "V3.2 native FP8 prefill exceeds the grid limit");
         } else if (p.h_q == 8) {
             TORCH_CHECK(p.topk > 0 && p.topk % 64 == 0,
@@ -1061,6 +1182,11 @@ std::vector<at::Tensor> fused_decode_impl(
             check_v32_flat_scale(p);
         }
         TORCH_CHECK(indices.size(1) <= 2176, "FP8 Mega MLA supports at most 2176 padded sparse entries");
+        TORCH_CHECK(p.h_q != 128,
+                    "Native V3.2 fused Decode supports 8 or 64 heads or Kimi H6/H12/H24/H48/H96; "
+                    "H128 requires use_fp8_compute=False");
+        TORCH_CHECK(int64_t(p.s_q) * v32_head_groups(p.h_q) <= std::numeric_limits<int>::max(),
+                    "V3.2 native FP8 decode exceeds the grid limit");
     } else {
         TORCH_CHECK(is_quantized_cache(kv), "KV must have dtype FP8 E4M3, int8 or uint8");
         TORCH_CHECK(p.d_qk == 576 ? p.cache_bytes == 656 : (p.cache_bytes == 528 || p.cache_bytes == 584),
@@ -1078,13 +1204,12 @@ std::vector<at::Tensor> fused_decode_impl(
                     "Native V3.2/V4 KV pages must not overlap and must be 16-byte aligned");
     };
     if (native_fp8) {
-        const bool packed_h128 = !native_compute && (p.cache_bytes == 656 || p.cache_bytes == 584);
-        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || (packed_h128 && p.h_q == 128))
-                    && !p.enable_q_norm && supports_v32_output(p, flat_v32, q, kv),
-                    packed_h128
-                        ? "Native V3.2/V4 fused Decode requires SM89, 8, 64 or 128 heads, Q norm disabled, and FP8 channel4096 output"
-                        : "Native V3.2 fused Decode requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output"
-                          " or BF16 output for native V3.2 H64 E4M3 Q and flat 576-byte KV without an attention sink");
+        TORCH_CHECK(p.arch == 89 && !p.enable_q_norm && supports_v32_output(p, flat_v32, q, kv),
+                    native_compute
+                        ? "Native V3.2 fused Decode requires SM89, Q norm disabled, and FP8 Channel4096 output"
+                          " or BF16 output (H6/H12/H24/H48/H64/H96 only, with post-RoPE E4M3/uint8 Q,"
+                          " flat 576-byte E4M3/uint8 KV, and no attention sink)"
+                        : "Native V3.2/V4 fused Decode requires SM89, 8, 64 or 128 heads, Q norm disabled, and FP8 Channel4096 output");
         const bool q_bytes = q.element_size() == 1;
         TORCH_CHECK((q_bytes ? p.stride_q_s_q % 16 == 0 : p.stride_q_s_q % 8 == 0)
                     && reinterpret_cast<uintptr_t>(p.q) % 16 == 0,

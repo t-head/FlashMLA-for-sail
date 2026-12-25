@@ -3560,3 +3560,391 @@ class TestV32FusedFP8:
         args = fused_args(query, k_cache=cache, indices_in_kvcache=ids, attn_sink=sink, topk_length=lengths)
         take = torch.tensor(sorted({0, 1, 2, 3, 4, 5, tokens // 2, tokens - 1}), device=dev)
         check_fused_decode(decode(**args), q, ids, args, take, query, flat)
+
+
+# Kimi-K3.1-Pro D576 native FP8. Direct BF16 has no WV packing; Channel4096
+# always packs exactly eight real heads per group, without padding H6 or H12.
+_K31_Q_SCALE, _K31_KV_SCALE = 0.5, 0.25
+_K31_PAGE = 64
+
+
+def _k31_inputs(heads, width):
+    torch.manual_seed(31076 + heads)
+    q = torch.randn(6, heads, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+    kv = torch.randn(2 * _K31_PAGE, 1, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+    ids = masked_indices(len(kv), (len(q), width), (3, 13), (5, 17))
+    ids[1, 0] = _K31_PAGE  # One live key when length is 1, on the second page.
+    ids[2, 7::19] = torch.iinfo(torch.int32).min
+    ids[2, 9::23] = len(kv)
+    ids[3].fill_(-1)
+    ids[3, -1] = len(kv) - 1  # Only the last tile/partition is live.
+    ids[4].fill_(len(kv))  # Empty despite a nonzero length.
+    lengths = ids.new_tensor([0, 1, min(65, width), width, width, width])
+    return q, kv, ids, lengths
+
+
+def _k31_call(kind, args, kv, ids):
+    if kind == "prefill":
+        return prefill(**args, kv=kv, indices=ids[:, None])
+    return decode(**args, k_cache=kv, indices_in_kvcache=ids)
+
+
+def _check_k31_direct(result, expected, tokens, heads, *, is_prefill):
+    assert len(result) == (4 if is_prefill else 3)
+    out, sf, *stats = result
+    ref, lse, peak, _ = expected
+    assert out.shape == (tokens, heads, 512) and out.dtype == torch.bfloat16
+    assert out.is_contiguous() and sf is None
+    assert all(t.shape == (tokens, heads) and t.dtype == torch.float32 for t in stats)
+    out = out.cpu()
+    check_l2(out, ref, 0.04)
+    torch.testing.assert_close(stats[-1].cpu().double(), lse, atol=0.003, rtol=0.0005)
+    if is_prefill:
+        torch.testing.assert_close(stats[0].cpu().double(), peak, atol=0.005, rtol=0.002)
+    assert (out[torch.isposinf(lse)] == 0).all()
+
+
+class TestK31D576FusedNativeFP8:
+    @pytest.mark.parametrize("heads,width", [(6, 65), (6, 128), (12, 1), (12, 2048),
+                                             (24, 2048), (48, 2176), (96, 2048)])
+    @pytest.mark.parametrize("dtype", [FP8, torch.uint8], ids=["e4m3", "raw-bytes"])
+    def test_direct_bf16_flat(self, heads, width, dtype):
+        q, kv, ids, lengths = _k31_inputs(heads, width)
+        q[1].zero_()  # Zero logit makes the single key's P8 weight exact.
+        pos, angles = quarter_turns(len(q))
+        q8 = natural_fp8_q(q, pos, angles, _K31_Q_SCALE)
+        kv8 = (kv.float() / _K31_KV_SCALE).to(FP8)
+        groups = heads // 8 if dtype == torch.uint8 and heads % 8 == 0 else 1
+        args = dict(fused_args(
+            q8.view(dtype), pos, angles, use_fp8_compute=True, topk_length=lengths,
+            q_scale=_K31_Q_SCALE, kv_scale=_K31_KV_SCALE,
+        ), num_per_channels=0, n_wv_group=groups)
+        flat = kv8.view(dtype)
+        cache = flat.view(-1, _K31_PAGE, 1, 576)
+
+        def call(call_args=args, indices=ids):
+            return (_k31_call("prefill", call_args, flat, indices),
+                    _k31_call("decode", call_args, cache, indices))
+
+        def verify(results):
+            expected = fused_reference(q8, kv8, ids, args)
+            for i, result in enumerate(results):
+                _check_k31_direct(result, expected, len(q), heads, is_prefill=i == 0)
+                torch.testing.assert_close(result[0][1].cpu(), expected[0][1].bfloat16(), rtol=0, atol=0)
+                # The other single-key row has nonzero logits, so P8 can round its weight.
+                check_l2(result[0][3].cpu(), expected[0][3], 0.065)
+
+        verify(call())
+        if heads == 96 and dtype == FP8:
+            sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+            repeats = math.ceil(max(25, sms // 2 + 1) / len(q))
+            wide = dict(args, q=args["q"].repeat(repeats, 1, 1),
+                        token_positions=pos.repeat(repeats), topk_length=lengths.repeat(repeats))
+            verify(tuple(tuple(t[:len(q)] if t is not None else None for t in result)
+                         for result in call(wide, ids.repeat(repeats, 1))))
+        if (heads, width, dtype) in ((6, 128, torch.uint8), (12, 2048, FP8), (96, 2048, FP8)):
+            graph, replay = capture(call)
+            pos.bitwise_xor_(1)
+            q8.copy_(natural_fp8_q(q, pos, angles, _K31_Q_SCALE))
+            kv8.view(torch.uint8).bitwise_xor_(128)
+            ids[0, 0], ids[3, -1] = 0, _K31_PAGE
+            lengths[0], lengths[-1] = width, 0
+            graph.replay()
+            verify(replay)
+
+    @pytest.mark.parametrize("heads,tokens,channels", [
+        pytest.param(6, 1, 0, id="h6-q1-bf16"),
+        pytest.param(12, 8, 0, id="h12-q8-bf16"),
+        pytest.param(24, 24, 0, id="h24-q24-bf16"),
+        pytest.param(24, 42, 4096, id="h24-q42-channel4096"),
+        pytest.param(96, 8, 0, id="h96-q8-bf16"),
+        pytest.param(96, 8, 4096, id="h96-q8-channel4096"),
+        pytest.param(96, 24, 0, id="h96-q24-bf16"),
+        pytest.param(96, 24, 4096, id="h96-q24-channel4096"),
+        pytest.param(96, 80, 0, id="h96-q80-bf16"),
+        pytest.param(96, 80, 4096, id="h96-q80-channel4096"),
+    ])
+    def test_flat_topk2048_replay(self, heads, tokens, channels):
+        # On 39 CUs, choose_splits targets 8 parts for H6/Q1 and H12/Q8,
+        # 2 for BM32 H24/Q24 and H96/Q8, and 1 for H96/Q24 (WS) and Q80 (WideScan).
+        if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
+            pytest.skip("WS/WideScan test shapes target 39 CUs")
+        width = 2048
+        q, kv, ids, lengths = _k31_inputs(heads, width)
+        # Sample just the final six rows for the FP64 oracle (one of each pattern).
+        take = slice(-len(q), None)
+        rows = torch.arange(tokens, device=q.device) % len(q)
+        q, ids, lengths = q[rows], ids[rows], lengths[rows]
+        if tokens == 1:
+            lengths.fill_(65)  # Live first part and wholly empty trailing parts.
+        pos, angles = quarter_turns(tokens)
+        q8 = q.new_empty((tokens, heads + 1, 576), dtype=FP8)[:, :heads]
+        q8.copy_(natural_fp8_q(q, pos, angles, _K31_Q_SCALE))
+        kv8 = (kv.float() / _K31_KV_SCALE).to(FP8)
+        cache = kv8.view(-1, _K31_PAGE, 1, 576)
+        sink = torch.linspace(-1.5, 1.5, heads, device=q.device, dtype=torch.float32) if channels else None
+        args = dict(fused_args(
+            q8, pos, angles, use_fp8_compute=True, topk_length=lengths, attn_sink=sink,
+            q_scale=_K31_Q_SCALE, kv_scale=_K31_KV_SCALE,
+        ), num_per_channels=channels, n_wv_group=heads // 8 if channels else 1)
+
+        def call():
+            return (_k31_call("prefill", args, kv8, ids), _k31_call("decode", args, cache, ids))
+
+        def verify(results):
+            expected = fused_reference(q8, kv8, ids, args, take=take)
+            for is_prefill, result in zip((True, False), results):
+                assert len(result[0]) == tokens
+                if channels:
+                    assert len(result) == (4 if is_prefill else 3)
+                    assert result[0].is_contiguous() and result[1].is_contiguous()
+                    out = check_fused(result, expected, take=take, strict=True)
+                else:
+                    sampled = tuple(t[take] if t is not None else None for t in result)
+                    out = sampled[0].cpu()
+                    _check_k31_direct(sampled, expected, len(out), heads, is_prefill=is_prefill)
+                # Single-key rows can dominate aggregate L2 and hide a bad split merge.
+                for actual, ref in zip(out, expected[0]):
+                    check_l2(actual, ref, 0.065)
+
+        verify(call())
+        graph, result = capture_graph(call)
+        # Change only lengths: activate a previously empty row and its partitions,
+        # grow a partial row past 1024, and mask off the lone key in the final tile.
+        lengths.copy_(ids.new_tensor([width, 1, 1025, width - 1, width, 65])[rows])
+        graph.replay()
+        verify(result)
+        if tokens == 1:
+            lengths.zero_()
+            graph.replay()
+            verify(result)
+
+    @pytest.mark.parametrize("heads,width", [(24, 65), (48, 65), (48, 2176), (96, 2048)])
+    @pytest.mark.parametrize("bf16_q", [False, True], ids=["post-rope-e4m3", "permuted-bf16"])
+    def test_channel4096(self, heads, width, bf16_q):
+        q, kv, ids, lengths = _k31_inputs(heads, width)
+        q[1].zero_()  # Zero logit gives an exact P8 peak even with rounded running maxima.
+        pos, angles = quarter_turns(len(q))
+        q8 = natural_fp8_q(q, pos, angles, _K31_Q_SCALE)
+        kv8 = (kv.float() / _K31_KV_SCALE).to(FP8)
+        # Long low-occupancy calls can split KV. Physically mask their tails so
+        # the optional length tensor does not disqualify fixed-list schedules.
+        if width >= 2048:
+            ids.masked_fill_(torch.arange(width, device=ids.device) >= lengths[:, None], -1)
+            lengths = None
+        sink = torch.linspace(-1.5, 1.5, heads, device=q.device, dtype=torch.float32)
+        args = fused_args(
+            q if bf16_q else q8, pos, angles, use_fp8_compute=True,
+            q_scale=_K31_Q_SCALE, kv_scale=_K31_KV_SCALE, attn_sink=sink, topk_length=lengths,
+        )
+        # Encode the same keys with nonuniform legacy block scales and padded
+        # pages. Power-of-two factors keep the staged E4M3 values identical.
+        block_scales = angles.new_tensor([1 / 32, 1 / 16, 1 / 8, _K31_KV_SCALE])
+        nope = (kv8[:, 0, :512].float() * (_K31_KV_SCALE / block_scales.repeat_interleave(128))).to(FP8)
+        rope_keys = (kv8[:, 0, 512:].float() * _K31_KV_SCALE).bfloat16()
+        packed = pack_cache(nope, block_scales, rope_keys, _K31_PAGE, padding=1)
+        flat = kv8.view(-1, _K31_PAGE, 1, 576)
+
+        def call(call_args=args, indices=ids):
+            return (
+                _k31_call("prefill", call_args, kv if bf16_q else kv8, indices),
+                _k31_call("decode", call_args, flat, indices),
+                _k31_call("decode", call_args, packed, indices),
+            )
+
+        def verify(results, tokens=len(q)):
+            expected = fused_reference(q8, kv8, ids, args)
+            # A single key avoids probability quantization error in the WV
+            # scale check. Different sink biases give the groups distinct peaks.
+            single_key = expected[0][1].reshape(heads // 8, 4096)
+            group_scales = single_key.abs().amax(-1, keepdim=True) / 448
+            for result, arity in zip(results, (4, 3, 3)):
+                assert len(result) == arity and len(result[0]) == tokens
+                assert result[0].is_contiguous() and result[1].is_contiguous()
+                out = check_fused(result, expected, take=slice(len(q)), strict=True)
+                if width >= 2048:
+                    # Single-key rows otherwise dominate aggregate L2 and can
+                    # hide mistakes in the row that spans many partitions.
+                    check_l2(out[[0, -1]], expected[0][[0, -1]], 0.065)
+                torch.testing.assert_close(result[1][1].cpu().double(), group_scales,
+                                           rtol=0.01, atol=0)
+
+        verify(call())
+        if heads in (48, 96) and width >= 2048 and bf16_q == (heads == 48):
+            # Sample a full resident-Q wave, testing both Q formats across the two head counts.
+            sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+            repeats = math.ceil(max(25, sms // (heads // 48) + 1) / len(q))
+            wide = dict(args, q=args["q"].repeat(repeats, 1, 1), token_positions=pos.repeat(repeats))
+            verify(call(wide, ids.repeat(repeats, 1)), tokens=len(q) * repeats)
+        if (heads, bf16_q) in ((24, True), (96, False)):
+            graph, replay = capture(call)
+            pos.bitwise_xor_(1)
+            q.mul_(0.75)
+            if bf16_q:
+                args["q"].copy_(permute_q(q))
+            q8.copy_(natural_fp8_q(q, pos, angles, _K31_Q_SCALE))
+            kv.neg_()
+            kv8.view(torch.uint8).bitwise_xor_(128)
+            flip_cache(packed, rescale=False)
+            sink.neg_()
+            ids[0, 0], ids[3, -1] = 0, _K31_PAGE
+            if lengths is not None:
+                lengths[0], lengths[-1] = width, 0
+            else:
+                ids[0].copy_(ids[-1])
+                ids[-1].fill_(-1)
+            graph.replay()
+            verify(replay)
+
+    @pytest.mark.parametrize("kind,heads,tokens,rows,width,channels,row_bytes", [
+        ("prefill", 6, 0, 128, 65, 0, 576),
+        ("prefill", 96, 0, 128, 65, 4096, 576),
+        ("prefill", 12, 3, 0, 65, 0, 576),
+        ("prefill", 12, 3, 0, 2048, 0, 576),
+        ("decode", 96, 24, 0, 2048, 4096, 576),
+        ("prefill", 48, 3, 0, 65, 4096, 576),
+        ("decode", 24, 3, 0, 65, 0, 576),
+        ("decode", 96, 3, 0, 65, 4096, 656),
+        ("prefill", 24, 3, 128, 0, 0, 576),
+        ("prefill", 48, 3, 128, 0, 4096, 576),
+    ])
+    def test_empty(self, kind, heads, tokens, rows, width, channels, row_bytes):
+        q = torch.empty(tokens, heads, 576, device="cuda", dtype=FP8)
+        args = dict(fused_args(q), num_per_channels=channels, n_wv_group=heads // 8 if channels else 1)
+        kv = q.new_empty((rows, 1, row_bytes))
+        if kind == "decode":
+            kv = kv.view(rows // _K31_PAGE, _K31_PAGE, 1, row_bytes)
+        ids = torch.zeros(tokens, width, device=q.device, dtype=torch.int32)
+        result = _k31_call(kind, args, kv, ids)
+        expected = (
+            torch.zeros(tokens, heads, 512, dtype=torch.float64),
+            torch.full((tokens, heads), math.inf, dtype=torch.float64),
+            torch.full((tokens, heads), -math.inf, dtype=torch.float64),
+            None,
+        )
+        if channels:
+            assert len(result) == (4 if kind == "prefill" else 3) and len(result[0]) == tokens
+            check_fused(result, expected, strict=True)
+        else:
+            _check_k31_direct(result, expected, tokens, heads, is_prefill=kind == "prefill")
+
+    @pytest.mark.parametrize("kind", ["prefill", "decode"])
+    @pytest.mark.parametrize("heads,case,match", [
+        (6, "partial_wv", "8 heads per WV group"),
+        (12, "partial_wv", "8 heads per WV group"),
+        (24, "wrong_wv", "WV group size must be 8"),
+        (24, "direct_sink", "BF16 output"),
+        (24, "direct_bf16_q", "BF16 output"),
+        (24, "q_norm", "Q norm disabled"),
+        (24, "topk2177", "at most 2176"),
+        (24, "invalid_scale", "Native FP8 scales"),
+    ])
+    def test_rejects_invalid_contract(self, kind, heads, case, match):
+        q, kv, ids, _ = _k31_inputs(heads, 1)
+        args = fused_args(q if case == "direct_bf16_q" else q.to(FP8), use_fp8_compute=True)
+        kv = kv.to(FP8)
+        if kind == "decode":
+            kv = kv.view(-1, _K31_PAGE, 1, 576)
+        if case == "partial_wv":
+            args["n_wv_group"] = math.ceil(heads / 8)  # No padded WV groups allowed.
+        elif case == "wrong_wv":
+            args["n_wv_group"] = 1  # Divides H24 but is not H24/8.
+        elif case.startswith("direct_"):
+            args.update(num_per_channels=0, n_wv_group=1)
+            if case == "direct_sink":
+                args["attn_sink"] = q.new_zeros((heads,), dtype=torch.float32)
+        elif case == "q_norm":
+            args["enable_q_norm"] = True
+        elif case == "topk2177":
+            ids = ids.expand(-1, 2177).contiguous()
+        elif case == "invalid_scale":
+            args["kv_scale"] = 0.0
+        with pytest.raises(RuntimeError, match=match):
+            _k31_call(kind, args, kv, ids)
+
+    @pytest.mark.parametrize("kind", ["prefill", "decode"])
+    def test_direct_rejects_noncompact_kv(self, kind):
+        q, kv, ids, _ = _k31_inputs(24, 1)
+        args = dict(fused_args(q.to(FP8)), num_per_channels=0, n_wv_group=1)
+        if kind == "decode":
+            kv = pack_cache(kv[:, 0, :512].to(FP8), kv.new_ones((4,), dtype=torch.float32),
+                            kv[:, 0, 512:], _K31_PAGE)
+        with pytest.raises(RuntimeError, match="BF16 output"):
+            _k31_call(kind, args, kv, ids)
+
+    @pytest.mark.parametrize("heads,tokens,bf16_q", [
+        pytest.param(48, 40, False, id="h48-q40-widescan"),
+        pytest.param(64, 40, False, id="h64-q40-wi"),
+        pytest.param(64, 40, True, id="h64-q40-wi-bf16q"),
+        pytest.param(64, 1040, False, id="h64-q1040-widescan-unified"),
+        pytest.param(96, 40, False, id="h96-q40-wi"),
+        pytest.param(96, 40, True, id="h96-q40-wi-bf16q"),
+    ])
+    @pytest.mark.parametrize("channels", [0, 4096], ids=["bf16", "channel4096"])
+    def test_wide_wi_live_tiles_and_h64_hybrid(self, heads, tokens, bf16_q, channels):
+        if bf16_q and channels == 0:
+            pytest.skip("BF16 output requires post-RoPE E4M3 Q")
+        if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
+            pytest.skip("Wide/WI admission thresholds target 39 CUs")
+        torch.manual_seed(31110 + heads * 10 + channels + int(bf16_q))
+        width, rows = 2048, 256
+        # Exercise every live N128 tile count across ring priming/drain, holes,
+        # non-contiguous sparse tiles, and single-key rows with topk_length=None.
+        tile_patterns = [
+            [], [0], [15], [0, 1], [0, 7, 15], [0, 1, 2, 3],
+            [0, 2, 5, 10, 15], [0, 1, 2, 3, 4, 5], [0, 1, 2, 4, 8, 12, 15],
+            list(range(16)),
+        ]
+        n_pat = len(tile_patterns)
+        base_q = torch.randn(n_pat, heads, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+        base_q[1].zero_()  # Exact zero-logit weight on single-tile row.
+        kv = torch.randn(rows, 1, 576, device="cuda", dtype=torch.bfloat16) * 0.5
+        base_ids = torch.full((n_pat, width), -1, device="cuda", dtype=torch.int32)
+        for r, tiles in enumerate(tile_patterns):
+            for ti, tile in enumerate(tiles):
+                s = tile * 128
+                if r == 2 and ti == 0:
+                    base_ids[r, s + 63] = rows - 1  # Lone valid key in final tile.
+                else:
+                    vals = (torch.arange(128, device="cuda", dtype=torch.int32) * 7 + r * 13 + tile * 5) % rows
+                    if ti % 2 == 1:
+                        vals[1::11] = -1  # Partial holes inside live tile.
+                    base_ids[r, s:s + 128] = vals
+        row_map = torch.arange(tokens, device="cuda") % n_pat
+        q = base_q[row_map].contiguous()
+        ids = base_ids[row_map].contiguous()
+        pos, angles = quarter_turns(tokens)
+        q8 = natural_fp8_q(q, pos, angles, _K31_Q_SCALE)
+        kv8 = (kv.float() / _K31_KV_SCALE).to(FP8)
+        cache = kv8.view(-1, _K31_PAGE, 1, 576)
+        sink = torch.linspace(-1.25, 1.25, heads, device="cuda", dtype=torch.float32) if channels else None
+        args = dict(fused_args(
+            q if bf16_q else q8, pos, angles, use_fp8_compute=True, attn_sink=sink,
+            q_scale=_K31_Q_SCALE, kv_scale=_K31_KV_SCALE,
+        ), num_per_channels=channels, n_wv_group=heads // 8 if channels else 1)
+        take = torch.tensor(sorted({*range(n_pat), tokens // 2, tokens - 1}), device="cuda")
+
+        def call():
+            return (_k31_call("prefill", args, kv if bf16_q else kv8, ids),
+                    _k31_call("decode", args, cache, ids))
+
+        def verify(results):
+            expected = fused_reference(q8, kv8, ids, args, take=take)
+            for is_prefill, result in zip((True, False), results):
+                assert len(result) == (4 if is_prefill else 3) and len(result[0]) == tokens
+                if channels:
+                    out = check_fused(result, expected, take=take, strict=True)
+                else:
+                    sampled = tuple(t[take] if t is not None else None for t in result)
+                    out = sampled[0].cpu()
+                    _check_k31_direct(sampled, expected, len(out), heads, is_prefill=is_prefill)
+                for actual, ref in zip(out, expected[0]):
+                    check_l2(actual, ref, 0.065)
+
+        verify(call())
+        if heads == 64 and tokens == 40 and not bf16_q:
+            graph, replay = capture(call)
+            ids[:, :128] = base_ids[(row_map + 1) % n_pat, :128]
+            ids[:, -128:] = -1
+            graph.replay()
+            verify(replay)

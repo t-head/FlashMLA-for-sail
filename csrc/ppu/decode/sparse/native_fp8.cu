@@ -2,11 +2,11 @@
 // Standard CTA and warp-specialized kernels share this translation unit.
 
 #include "ppu/sparse/fused_v41.h"
+#include <c10/cuda/CUDAException.h>
+#include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 
 // Launch declarations for the kernels below.
-void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
-
 void run_native_fp8_verify_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
 
 void run_native_fp8_window_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
@@ -37,8 +37,7 @@ __global__ void native_attention_merge_kernel(const void *part, const float *pls
     const int token = heads == 64 ? row / 64 : row / heads;
     const int head = row - token * heads;
     if (raw && lengths && lengths[token] <= flashmla::sparse_native_fp8::V32HeadSplitKeys) return;
-    // One lane per split (at most 8 native or 16 fused). Read each statistic
-    // once per warp, then broadcast weights in the original partition order.
+    // One lane per split (at most 32); broadcast weights in partition order.
     const int lane = threadIdx.x % 32, column = threadIdx.x * Values;
     const long first = (long)token * splits * heads + head;
     float2 stat = make_float2(-INFINITY, 0.f);
@@ -66,7 +65,7 @@ __global__ void native_attention_merge_kernel(const void *part, const float *pls
         for (int j = 0; j < splits; ++j) {
             const float weight = __shfl_sync(0xffffffffu, w, j);
             if (weight == 0.f) continue;
-            const int offset = (int(first) + j * 64) * 512 + col;
+            const int64_t offset = (first + int64_t(j) * heads) * 512 + col;
             const auto v = *reinterpret_cast<const float4 *>(static_cast<const float *>(part) + offset);
             acc[0] += weight * v.x;
             acc[1] += weight * v.y;
@@ -79,7 +78,7 @@ __global__ void native_attention_merge_kernel(const void *part, const float *pls
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             values[i] = cutlass::bfloat16_t(acc[i] * inv * kv_scale);
-        *reinterpret_cast<uint2 *>(out + row * 512 + col) = packed;
+        *reinterpret_cast<uint2 *>(out + static_cast<int64_t>(row) * 512 + col) = packed;
         if (col == 0)
             lse[row] = sum > 0.f
                 ? (maximum + log2f(sum / flashmla_fp8_std::P_SCALE)) * float(M_LN2) : INFINITY;
@@ -543,19 +542,11 @@ namespace flashmla_fp8_attention {
 using namespace flashmla::sparse_native_fp8::ws;
 using Pipeline = flashmla::sparse_native_fp8::ws::Pipeline<DecodePolicy>;
 
-// Only the paired-V BM16 instances need the optional V3.2 projection
-// and WV output fields. All other kernels retain their original ABI.
-struct H8IO {
-    const void *q;
-    const int *positions;
-    const float *cos_sin;
-    float inv_q_scale;
-    uint8_t *wv;
-    float *sf;
-};
+using flashmla::sparse_native_fp8::V32IO;
 template <int D, int BM, bool Dual, bool Gated, int GatherLanes, bool PairedV>
-using QueryArg = std::conditional_t<D == 576 && BM == 16 && !Dual && !Gated &&
-    GatherLanes == 8 && PairedV, H8IO, const void *>;
+using QueryArg = std::conditional_t<D == 576 && !Dual && !Gated && (BM == 16 || BM == 32) &&
+    ((PairedV && (GatherLanes == 4 || GatherLanes == 8)) ||
+     (!PairedV && (GatherLanes == 0 || GatherLanes == 8))), V32IO, const void *>;
 
 // WI = Warp-Interleave: overlap producer/consumer work using the shared-slot
 // handoff schedule implemented by produce() and consume() in the header.
@@ -570,11 +561,16 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
     const int *extra_ids, const int *extra_lengths, int primary_width, int extra_width,
     int primary_rows, int lse_queries, const int *errors, int qpr) {
     constexpr int G = (BM / 16) * 4 * 32, Threads = 2 * G;
-    H8IO io{};
-    if constexpr (std::is_same_v<decltype(input), H8IO>) io = input;
+    constexpr bool FusedIO = std::is_same_v<decltype(input), V32IO>;
+    V32IO io{};
+    if constexpr (FusedIO) io = input;
     else io.q = input;
     const void *qraw = io.q;
-    const bool fused = io.wv != nullptr;
+    constexpr bool FusedH8 = FusedIO && BM == 16 && PairedV && !ConsumerPrefetch && GatherLanes == 8;
+    constexpr bool FusedWV = FusedIO && BM == 32 && PairedV;
+    const bool fused_h8 = FusedH8 && io.wv != nullptr;
+    const bool fused_wv = FusedWV && io.wv != nullptr;
+    const bool fused_mode = (FusedIO && io.direct_bf16) || fused_wv;
     const int head_groups = (heads + BM - 1) / BM;
     const int query_part = blockIdx.x / head_groups;
     const int tid = threadIdx.x, query = query_part / splits, part = query_part % splits,
@@ -590,7 +586,7 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         extra_ids += (long)query * extra_width;
     } else
         ids += (long)query * original_width + tile_begin * 64;
-    if (!fused) out += (((long)query * splits + part) * heads + head) * 512;
+    if (!fused_h8 && !fused_wv) out += ((int64_t(query) * splits + part) * heads + head) * 512;
     if (sink)
         sink += head;
     if (maxima)
@@ -613,10 +609,10 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         const int r = i / (D / 16), c = i % (D / 16) * 16;
         uint128_t packed{};
         if (r < active) {
-            if (fused && q_bf16) {
+            if (fused_h8 && q_bf16) {
                 const auto *src = static_cast<const cutlass::bfloat16_t *>(qraw)
-                    + (long)query * qstride_t + c * 8 + r * 16;
-                const float *rope = c >= 512 ? io.cos_sin + (long)io.positions[query] * 64 : nullptr;
+                    + int64_t(query) * qstride_t + c * 8 + r * 16;
+                const float *rope = c >= 512 ? io.cos_sin + int64_t(io.positions[query]) * 64 : nullptr;
                 packed = flashmla::sparse_native_fp8::pack_v32_bf16_16(
                     src, io.inv_q_scale, rope, (c - 512) / 2);
             } else if (q_bf16) {
@@ -627,9 +623,12 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
                 for (int j = 0; j < 8; j++)
                     pairs[j] = flashmla::sparse_native_fp8::pack_e4m3_pair(
                         *reinterpret_cast<const __ppu_bfloat162_raw *>(q + j * 2));
-            } else
+            } else {
+                const int64_t row_offset = fused_mode ? int64_t(query) * qstride_t + int64_t(head + r) * D
+                                                      : (int64_t(query) * heads + head + r) * D;
                 packed = *reinterpret_cast<const uint128_t *>(
-                    static_cast<const F8 *>(qraw) + ((long)query * heads + head + r) * D + c);
+                    static_cast<const F8 *>(qraw) + row_offset + c);
+            }
         }
         *reinterpret_cast<uint128_t *>(&sq(r, c)) = packed;
     }
@@ -637,7 +636,10 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
         s.max[tid] = Neg;
         s.sum[tid] = 0.f;
     }
-    for (int i = tid; i < width; i += Threads) {
+    // Populate the complete bitmap for the final partial tile, including
+    // the single all-invalid tile consumed for a zero-length row.
+    const int slots = fused_mode ? max(1, (length + 63) / 64) * 64 : width;
+    for (int i = tid; i < slots; i += Threads) {
         int id = -1;
         if constexpr (Dual) {
             const int col = tile_begin * 64 + i;
@@ -661,37 +663,45 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
     }
     __ppu_barrier_sync(0, Threads, 15u);
     if (COOP_UNIF((role<BM>())) == 0) {
-        AttentionPipeline::template produce<D, Stages, BM, true, Prefix, Dual, false, GatherLanes>(
-            s, kv, length, kvrows, scale, extra, primary_rows, nullptr, 0, 0, 0, 0, 0, fused);
+        AttentionPipeline::template produce<D, Stages, BM, true, Prefix, Dual, false, GatherLanes,
+                                             false, FusedIO, FusedH8>(
+            s, kv, length, kvrows, scale, extra, primary_rows, nullptr, 0, 0, 0, 0, 0, fused_h8);
         __ppu_barrier_sync(0, Threads, 15u);
         const int gt = role_lane<BM>();
         if (gt < active) {
             if (maxima)
-                maxima[gt] = fused ? (s.sum[gt] > 0.f ? s.max[gt] * float(M_LN2) : -INFINITY) : s.max[gt];
+                maxima[gt] = (fused_mode || fused_h8)
+                    ? (s.sum[gt] > 0.f ? (fused_h8 ? s.max[gt] : s.pmax[gt]) * float(M_LN2) : -INFINITY)
+                    : s.max[gt];
             if (lse)
                 flashmla::sparse_native_fp8::store_lse(lse, query * splits + part, head + gt,
                     heads, lse_queries, s.sum[gt] > 0 ? s.max[gt] + log2f(s.sum[gt] / 448.f) : -INFINITY);
         }
-    } else
-        AttentionPipeline::template consume<D, Stages, BM, Rows, Late, 0, GatherLanes>(
+    } else {
+        const bool write_wv = fused_h8 || fused_wv;
+        const int64_t wv_group = int64_t(query) * (heads >> 3) + (head >> 3);
+        AttentionPipeline::template consume<D, Stages, BM, Rows, Late, 0, GatherLanes, FusedWV>(
             s, out, sink, length, outscale, active, kv, kvrows,
-            fused ? io.wv + (long)query * 4096 : nullptr, fused ? io.sf + query : nullptr);
+            write_wv ? io.wv + wv_group * 4096 : nullptr, write_wv ? io.sf + wv_group : nullptr);
+    }
 }
 
 template <int D, int ST, int BM, int Rows = 1, bool Late = false, int Prefix = 0, bool Dual = false,
           bool Gated = false, int GatherLanes = 0, bool PairedV = false, bool ConsumerPrefetch = false>
-void launch_attention(const flashmla::sparse_native_fp8::AttentionParams &params, H8IO io = {}) {
+void launch_attention(const flashmla::sparse_native_fp8::AttentionParams &params, V32IO io = {}) {
     constexpr int Smem =
         flashmla::sparse_native_fp8::ws::Pipeline<DecodePolicy, PairedV, ConsumerPrefetch>::template
         smem_bytes<D, ST, BM, true>() + (Prefix ? BM * (D - Prefix * 32) - 24 : 0);
     auto kernel = native_fp8_attention_kernel<D, ST, BM, Rows, Late, Prefix, Dual, Gated,
                                               GatherLanes, PairedV, ConsumerPrefetch>;
     QueryArg<D, BM, Dual, Gated, GatherLanes, PairedV> input;
-    if constexpr (std::is_same_v<decltype(input), H8IO>) {
+    if constexpr (std::is_same_v<decltype(input), V32IO>) {
         io.q = params.q;
         input = io;
     } else input = params.q;
-    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Smem);
+    [[maybe_unused]] const auto status =
+        hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Smem);
+    if (io.direct_bf16 || io.wv) C10_CUDA_CHECK(status);
     kernel<<<dim3(int64_t(params.queries) * params.splits * ((params.heads + BM - 1) / BM)),
              2 * (BM / 16) * 4 * 32, Smem, params.stream>>>(
         input, static_cast<const F8 *>(params.kv), params.idx,
@@ -713,7 +723,7 @@ inline bool prefer_narrow_consumer_gather(const flashmla::sparse_native_fp8::Att
 // Only the validated Warp-Interleave (WI) double/triple-buffer paths
 // are production choices.
 template <int D, int BM, bool Dual = false, bool Gated = false>
-void dispatch_attention(const flashmla::sparse_native_fp8::AttentionParams &params) {
+void dispatch_attention(const flashmla::sparse_native_fp8::AttentionParams &params, V32IO io = {}) {
     if constexpr (D == 576 && BM == 32 && !Dual) {
         // Partially occupied head tiles favor fewer gather row/address passes.
         // Retain fourteen Q fragments while keeping two three-stage CTAs per CU.
@@ -730,8 +740,14 @@ void dispatch_attention(const flashmla::sparse_native_fp8::AttentionParams &para
             auto compact = prefer_narrow_consumer_gather(params)
                 ? launch_attention<D, 3, BM, 1, false, 14, false, Gated, 4, true>
                 : launch_attention<D, 3, BM, 1, false, 14, false, Gated, 8, true>;
-            compact(params, {});
+            compact(params, io);
             return;
+        }
+        if constexpr (!Gated) {
+            if (io.wv) {
+                launch_attention<D, 3, BM, 1, false, 12, false, false, 8, true>(params, io);
+                return;
+            }
         }
     }
     constexpr int Prefix = BM == 32 ? 12 : 0;
@@ -776,7 +792,7 @@ void dispatch_attention(const flashmla::sparse_native_fp8::AttentionParams &para
             prefer_narrow_consumer_gather(params))
             launch = launch_attention<D, 2, BM, 1, false, 0, false, false, 4, true, true>;
     }
-    launch(params, {});
+    launch(params, io);
 }
 } // namespace flashmla_fp8_attention
 
@@ -801,13 +817,14 @@ void run_fused_v32_h8_flat(const Params& p, bool qbf) {
     a.qbf = qbf;
     a.qst = 8 * 576;
     a.stream = p.stream;
-    const H8IO io{p.q, p.token_positions, p.cos_sin_cache, 1.f / p.q_scale,
+    const V32IO io{p.q, p.token_positions, p.cos_sin_cache, 1.f / p.q_scale,
                   p.out_fp8, reinterpret_cast<float *>(p.out_sf)};
     auto launch = sparse_native_fp8::prefer_two_stages(p.s_q, 1, 8, 39)
         ? launch_attention<576, 2, 16, 1, false, 0, false, false, 8, true>
         : launch_attention<576, 3, 16, 1, false, 0, false, false, 8, true>;
     launch(a, io);
 }
+
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn
 
 namespace flashmla_fp8_attention {
@@ -937,14 +954,15 @@ void launch_native_window(const flashmla::sparse_native_fp8::AttentionParams &pa
         launch_attention<512, 2, 16, 1, false, 0, false, true>(params);
 }
 
-void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params) {
+void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params,
+                                 flashmla::sparse_native_fp8::V32IO io) {
     using namespace flashmla_fp8_attention;
     // Three full 32-row head tiles favor the narrow gather with a reusable KV
     // pool; keep the wide streaming path for large decode batches.
     if (params.dim == 576 && params.heads == 96 && !params.qbf && !params.extra &&
         params.splits == 1 && params.width == flashmla::sparse_native_fp8::MaxTopk &&
         params.queries >= 2 * params.compute_units && prefer_narrow_consumer_gather(params)) {
-        launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true>(params);
+        launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true>(params, io);
         return;
     }
     auto launch =
@@ -954,7 +972,7 @@ void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionPar
     if (params.extra)
         launch = params.heads <= 16 ? dispatch_attention<512, 16, true>
                                     : dispatch_attention<512, 32, true>;
-    launch(params);
+    launch(params, io);
 }
 
 void run_native_fp8_verify_ws(const flashmla::sparse_native_fp8::AttentionParams &params) {
@@ -973,9 +991,8 @@ void run_native_fp8_verify_ws(const flashmla::sparse_native_fp8::AttentionParams
         folded(folded_params);
         // Rejected groups retain each query's original list. Tail-masked
         // ordinary WS kernels support the same logical head count.
-        auto independent = params.heads <= 16 ? dispatch_attention<576, 16, false, true>
-                                              : dispatch_attention<576, 32, false, true>;
-        independent(params);
+        if (params.heads <= 16) dispatch_attention<576, 16, false, true>(params);
+        else dispatch_attention<576, 32, false, true>(params);
         return;
     }
     if (params.dim == 576) {
