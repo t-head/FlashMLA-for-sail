@@ -1,5 +1,13 @@
 # FlashMLA 2.1.0 for PPU CHANGELOG
 
+## [2.1.0+v1.2.0] - 2026-12
+
+- Added fused sparse prefill and decode support for DeepSeek V3.2, V4 and V4.1.
+- Added INT8/INT4 KV cache support and extended fused attention output formats.
+- Extended native FP8 attention support for V3.2, V4.1 Mega DSA and Kimi models.
+- Improved sparse prefill and decode performance across M890/M890P and 810E.
+- Added single-architecture wheel builds and PPU SDK 2.3 compatibility.
+
 ## [2.1.0+v1.0.0] - 2026-11
 
 - Added FP8/FP4 sparse decode support for DeepSeek V4.1 models.

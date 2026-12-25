@@ -11,7 +11,7 @@ This repository contains the following implementations:
 *These kernels power DeepSeek Sparse Attention (DSA), as introduced in [this paper](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp)*
 
 - Token-level sparse attention for the prefill stage, with BF16 KV cache
-- Token-level sparse attention for the decoding stage,with BF16 / FP8 / FP4 KV cache
+- Token-level sparse attention for the decoding stage,with BF16 / FP8 / FP4 / INT8 / INT4 KV cache
 - Token-level sparse attention with native FP8
 
 **Dense Attention Kernels**
@@ -21,6 +21,10 @@ This repository contains the following implementations:
 **Attention Warp Interleave Kernels**
 
 - Added an optimized BF16 Warp Interleave kernel for dense decode, sparse decode and sparse prefill on 810E and M890. The kernel partitions all warps into two warp groups and interleaves their execution to overlap softmax computation with QK/PV GEMM operations. 
+
+**Fused Sparse Attention Kernels**
+
+- Added fused sparse prefill and decode support for DeepSeek V3.2, V4 and V4.1.
 
 #### Test & benchmark MLA decoding (Sparse & Dense):
 
