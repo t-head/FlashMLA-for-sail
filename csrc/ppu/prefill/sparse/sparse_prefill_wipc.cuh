@@ -54,19 +54,7 @@
 #include "kerutils/host/hardware_info.h"
 #include "prefill/sparse/config.h"
 #include "sparse/fused_v41_hs64.cuh"
-#if __has_include("kerutils/common/api_compat.h")
 #include "kerutils/common/api_compat.h"
-#else
-#ifndef FLASH_MLA_PIPE_COMMIT
-#define FLASH_MLA_PIPE_COMMIT()        __pipeline_commit()
-#endif
-#ifndef FLASH_MLA_PIPE_WAIT_PRIOR
-#define FLASH_MLA_PIPE_WAIT_PRIOR(n)   __pipeline_wait_prior(n)
-#endif
-#ifndef FLASH_MLA_FLOAT22BF162_RN
-#define FLASH_MLA_FLOAT22BF162_RN(...) __float22bfloat162_rn(__VA_ARGS__)
-#endif
-#endif
 
 #if defined(TORCH_CHECK)
 #define FLASH_MLA_WIPC_HGGC_CHECK(expr)                                             \

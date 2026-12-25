@@ -3,6 +3,7 @@
 // Adapted from the TIRx bp23_0 and ts406 schedules.
 // Included from sparse_decode_wg.cuh in namespace flashmla::dsa::v41.
 #pragma once
+#include "kerutils/common/api_compat.h"
 namespace v40_csa {
 constexpr int kCUs = 39; // V40 paired host gate checks M890P2.
 constexpr int kExtraPitch = 37440;
@@ -33,7 +34,7 @@ inline int grid_size(const Flash_fwd_params& p, int output_stride = 512) {
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
 __device__ __forceinline__ unsigned pack_pair(float lo, float hi) {
-    return cutlass::platform::bit_cast<unsigned>(__floats2bfloat162_rn(lo, hi));
+    return cutlass::platform::bit_cast<unsigned>(FLASH_MLA_FLOATS2BF162_RN(lo, hi));
 }
 
 template <int Rows>

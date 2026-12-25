@@ -19,6 +19,9 @@
 #define FLASH_MLA_FLOAT2BF162_RN(...)   __hg_float2bfloat162_rn(__VA_ARGS__)
 #define FLASH_MLA_FLOAT22BF162_RN(...)  __hg_float22bfloat162_rn(__VA_ARGS__)
 #define FLASH_MLA_BF162FLOAT(...)       __hg_bfloat162float(__VA_ARGS__)
+#define FLASH_MLA_BF1622FLOAT2(...)     __hg_bfloat1622float2(__VA_ARGS__)
+#define FLASH_MLA_FLOATS2BF162_RN(...)  __hg_floats2bfloat162_rn(__VA_ARGS__)
+#define FLASH_MLA_BF162BF162(...)       __hg_bfloat162bfloat162(__VA_ARGS__)
 #define FLASH_MLA_LOW2BF16(...)         __hg_low2bfloat16(__VA_ARGS__)
 #else
 #define FLASH_MLA_PIPE_COMMIT()         __pipeline_commit()
@@ -27,5 +30,8 @@
 #define FLASH_MLA_FLOAT2BF162_RN(...)   __float2bfloat162_rn(__VA_ARGS__)
 #define FLASH_MLA_FLOAT22BF162_RN(...)  __float22bfloat162_rn(__VA_ARGS__)
 #define FLASH_MLA_BF162FLOAT(...)       __bfloat162float(__VA_ARGS__)
+#define FLASH_MLA_BF1622FLOAT2(...)     __bfloat1622float2(__VA_ARGS__)
+#define FLASH_MLA_FLOATS2BF162_RN(...)  __floats2bfloat162_rn(__VA_ARGS__)
+#define FLASH_MLA_BF162BF162(...)       __bfloat162bfloat162(__VA_ARGS__)
 #define FLASH_MLA_LOW2BF16(...)         __low2bfloat16(__VA_ARGS__)
 #endif
