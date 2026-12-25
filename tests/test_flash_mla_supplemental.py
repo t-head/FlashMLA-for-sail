@@ -825,6 +825,45 @@ def _check_v32_decode_replay(*, b, s_q, expect_unsplit=False):
             assert torch.equal(out, expected_out)
 
 
+@pytest.mark.parametrize("heads", [48, 96])
+@torch.inference_mode()
+def test_v32_extra_kv_decode_replay(heads):
+    """Replay partial head and index tiles with an exact-sized per-head sink."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 packed V3.2 decode")
+    with _cuda_case(torch.bfloat16):
+        layout = quant.FP8KVCacheLayout.V32_FP8Sparse
+        q = torch.zeros(2, 1, heads, 576)
+        main = quant.quantize_k_cache(torch.ones(2, 64, 1, 576), layout)
+        extra = quant.quantize_k_cache(torch.full((2, 32, 1, 576), 2.0), layout)
+        ids = torch.arange(65, dtype=torch.int32).expand(2, 1, -1)
+        sink = torch.linspace(0, 5, heads, dtype=torch.float32)
+        lengths = torch.tensor([[65, 63], [0, 64]], dtype=torch.int32)
+
+        def decode():
+            return flash_mla.flash_mla_with_kvcache(
+                q, main, None, None, 512, flash_mla.FlashMLASchedMeta(),
+                is_fp8_kvcache=True, indices=ids, attn_sink=sink,
+                extra_k_cache=extra, extra_indices_in_kvcache=ids[..., :64],
+                topk_length=lengths[:, 0], extra_topk_length=lengths[:, 1],
+                enable_batch_invariant=True,
+            )
+
+        decode()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, lse = decode()
+        for values in ([[65, 63], [0, 64]], [[1, 64], [65, 0]]):
+            lengths.copy_(torch.tensor(values, dtype=torch.int32))
+            graph.replay()
+            n, m = lengths.float().split(1, dim=1)
+            mean = (n + 2 * m) / (n + m + sink.exp())
+            torch.testing.assert_close(out.float(), mean[:, None, :, None].expand_as(out),
+                                       atol=0.015, rtol=0)
+            torch.testing.assert_close(lse, (n + m).log().unsqueeze(-1).expand_as(lse),
+                                       atol=0.004, rtol=0)
+
+
 @pytest.mark.parametrize("case", CASES, ids=[c.id for c in CASES])
 def test_supplemental(case):
     if case.kind == "dense":

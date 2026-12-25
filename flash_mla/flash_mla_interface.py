@@ -138,7 +138,14 @@ def flash_mla_with_kvcache(
                     Pay attention that indices_in_kvcache[i][j][k] = (the index of the page block where token t resides) * block_size + (the offset of token t among the page block),
                     where t is the k-th token of the j-th q-sequence in the i-th batch.
         attn_sink: Optional[torch.Tensor], (num_heads_q, ), torch.float32. If presented, the final output will be scaled by exp(lse) / (exp(lse) + exp(attn_sink)). Have no affect on the returned softmax_lse. +inf will cause the result to become 0.
-        extra_k_cache and extra_indices_in_kvcache: Optional secondary inputs for MODEL1. V4.1 extra KV
+        extra_k_cache and extra_indices_in_kvcache: Optional secondary inputs for MODEL1 and packed V3.2 FP8 on SM89.
+            For V3.2 pass both tensors together. The extra cache uses the same 656-byte row layout
+            as the primary cache and its own page size. Align both cache bases and page strides
+            to 16 bytes. The extra indices are int32 [batch, seq_len_q, extra_topk].
+            Both index widths may end in a partial 64-token tile. A zero-width extra row
+            permits a zero-page extra cache. Lengths are clamped to each row's width.
+            Both pools share one softmax. If supplied, attn_sink must be contiguous
+            on the query device. V4.1 extra KV
             uses the main cache's encoding family. For packed 4-bit extra KV, use 288 bytes per token
             in torch.uint8 storage. FP8 primary KV pairs with FP4, and INT8 primary KV pairs with INT4.
         topk_length/extra_topk_length: (batch_size, ), torch.int32. If provided, only the leftmost topk_length indices will be processed. Useful when the actual topk for different queries are different so that we can save some computation, compared to masking.

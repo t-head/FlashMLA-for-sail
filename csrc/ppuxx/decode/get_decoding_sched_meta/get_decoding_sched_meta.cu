@@ -32,11 +32,14 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
         } else {
             // Sparse model, cur_s_k = topk (+ extra topk)
             cur_s_k = params.topk_length ? __ldg(params.topk_length + i) : params.topk;
-            // FIXME.
+            // Match the guarded decode kernel before padding the primary pool.
+            if (params.clamp_sparse_lengths) cur_s_k = min(max(cur_s_k, 0), params.topk);
             if (cur_s_k == 0) cur_s_k = 1;  // Ensure the main loop will never be empty
             if (params.extra_topk) {
                 cur_s_k = cutlass::round_up(cur_s_k, block_size_n);
-                cur_s_k += params.extra_topk_length ? __ldg(params.extra_topk_length + i) : params.extra_topk;
+                int extra = params.extra_topk_length ? __ldg(params.extra_topk_length + i) : params.extra_topk;
+                if (params.clamp_sparse_lengths) extra = min(max(extra, 0), params.extra_topk);
+                cur_s_k += extra;
             }
         }
         // NOTE if seqlens_k is 0, the sequence will have 1 block. We will correct this later in this kernel.
