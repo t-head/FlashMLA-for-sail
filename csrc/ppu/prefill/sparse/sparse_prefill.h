@@ -313,9 +313,16 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
         }
     }
     if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
-        const bool partial_v32 = params.d_qk == 576 && params.topk == 2048 &&
-            flashmla::sparse_prefill::wipc::is_v32_partial_head_count(params.h_q) &&
+        const bool partial_v32_std = params.d_qk == 576 && params.topk == 2048 &&
+            (params.h_q == 6 || params.h_q == 12 || params.h_q == 24 ||
+             params.h_q == 48 || params.h_q == 96) &&
             !params.attn_sink && !params.topk_length;
+        const bool partial_v32_swa =
+            flashmla::sparse_prefill::wipc::wipc_partial_swa_enabled() &&
+            params.d_qk == 576 && params.topk > 0 && (params.topk % 64) == 0 &&
+            flashmla::sparse_prefill::wipc::is_v32_partial_head_count(params.h_q) &&
+            !params.attn_sink;
+        const bool partial_v32 = partial_v32_std || partial_v32_swa;
         if (is_sm89_or_newer() && (partial_v32 || (params.h_q >= 64 && params.h_q % 64 == 0)) &&
             params.h_kv == 1 && params.d_v == 512 &&
             (params.d_qk == 512 || params.d_qk == 576)) {
