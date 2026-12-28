@@ -311,6 +311,14 @@ out = S @ focused_kv  # [s_q, h_q, d_qk]
 return (out, max_logits, lse)
 ```
 
+On SM89, set `FLASHMLA_SM89_WIPC_PARTIAL_SWA=1` before the first eligible
+call to opt into BF16 WIPC for 16 or 32 query heads, one KV head, D576/V512,
+a positive multiple of 64 indices per row, and no attention sink. The setting
+is cached for the process. It applies to any matching sparse prefill call,
+including calls with per-row `topk_length`. Pass the original query heads
+without padding to 64 to select this path. If WIPC cannot launch, the
+standard H16/H32 kernel supports the same 64-wide index tiles.
+
 See `tests/test_flash_mla_sparse_prefill.py` for a complete example.
 
 ## When you encounter issues
