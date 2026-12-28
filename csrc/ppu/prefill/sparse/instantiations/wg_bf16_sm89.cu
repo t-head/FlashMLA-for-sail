@@ -58,7 +58,9 @@ bool try_run_flash_sparse_prefill_fwd_wipc(SparsePrefillParams &params) {
                 // Both counts fit the same 16-row PV tile.
                 case  6:
                 case 12: launch_wipc_sparse<576, 12>(params); break;
+                case 16: launch_wipc_sparse<576, 16>(params); break;
                 case 24: launch_wipc_sparse<576, 24>(params); break;
+                case 32: launch_wipc_sparse<576, 32>(params); break;
                 case 48: launch_wipc_sparse<576, 48>(params); break;
                 case 96: launch_wipc_sparse<576, 96>(params); break;
                 default: return false;

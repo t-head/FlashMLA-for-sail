@@ -340,8 +340,8 @@ inline bool can_launch_wipc_sparse(const SparsePrefillParams& p) {
         || ((reinterpret_cast<uintptr_t>(p.kv) & 15u) == 0
             && (p.s_kv == 1 || (p.stride_kv_s_kv >= 0 && (p.stride_kv_s_kv % 8) == 0)));
     const bool aligned_out = (reinterpret_cast<uintptr_t>(p.out) & 15u) == 0;
-    const bool partial_v32 = HEAD_DIM == 576 && p.topk == 2048 &&
-        is_v32_partial_head_count(p.h_q) && !p.attn_sink && !p.topk_length;
+    const bool partial_v32 = use_v32_partial_wipc(
+        HEAD_DIM, p.h_q, p.topk, p.attn_sink != nullptr, p.topk_length != nullptr);
     const bool tasks_ok = p.s_q >= 1 && (partial_v32 || (p.h_q >= 64 && p.h_q % 64 == 0))
         && int64_t(p.s_q) * ((int64_t(p.h_q) + 63) / 64) <= std::numeric_limits<int>::max();
     return tasks_ok

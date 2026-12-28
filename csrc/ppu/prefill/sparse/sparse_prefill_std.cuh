@@ -259,6 +259,9 @@
         } else if constexpr (kFusedSmallPrefill) {
             return params.topk_length ? __ldg(params.topk_length + query_idx) : params.topk;
         } else {
+            if constexpr (HAVE_TOPK_LENGTH && kHeadDim == 576 && kBlockM <= 32) {
+                return max(0, min(params.topk, __ldg(params.topk_length + query_idx)));
+            }
             return HAVE_TOPK_LENGTH ? __ldg(params.topk_length + query_idx) : params.topk;
         }
     };
@@ -1191,7 +1194,8 @@
     clear(acc_o);
 
     flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ, 1/*ForceUseTsm*/> softmax;
-    if constexpr (kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32)) {
+    if constexpr (kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32) ||
+                  (HAVE_TOPK_LENGTH && kHeadDim == 576 && kBlockM <= 32)) {
         // Empty lengths skip the first QK iteration that initializes these fragments.
         if (topk_length == 0) {
             cute::fill(softmax.row_max, -INFINITY);

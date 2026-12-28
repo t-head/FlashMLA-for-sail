@@ -313,9 +313,9 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
         }
     }
     if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
-        const bool partial_v32 = params.d_qk == 576 && params.topk == 2048 &&
-            flashmla::sparse_prefill::wipc::is_v32_partial_head_count(params.h_q) &&
-            !params.attn_sink && !params.topk_length;
+        const bool partial_v32 = flashmla::sparse_prefill::wipc::use_v32_partial_wipc(
+            params.d_qk, params.h_q, params.topk, params.attn_sink != nullptr,
+            params.topk_length != nullptr);
         if (is_sm89_or_newer() && (partial_v32 || (params.h_q >= 64 && params.h_q % 64 == 0)) &&
             params.h_kv == 1 && params.d_v == 512 &&
             (params.d_qk == 512 || params.d_qk == 576)) {
@@ -327,8 +327,15 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
         }
     }
 
-    FLASH_ASSERT(params.topk % (2*B_TOPK) == 0);   // To save some boundry checkings
-    FLASH_ASSERT(params.topk > 0);
+    // D576 H16/H32 use the standard N64 loop below, which guards each
+    // prefetch separately. It also handles an odd number of tiles when
+    // WIPC declines the launch (e.g. a KV span requiring 64-bit offsets).
+    const bool single_tile_ok = std::is_same_v<T, cutlass::bfloat16_t> &&
+        params.d_qk == 576 && params.d_v == 512 &&
+        flashmla::sparse_prefill::wipc::is_v32_swa_head_count(params.h_q);
+    const int alignment = single_tile_ok ? B_TOPK : 2 * B_TOPK;
+    TORCH_CHECK(params.topk > 0 && params.topk % alignment == 0,
+                "Sparse prefill fallback requires a positive topk divisible by ", alignment);
     // FLASH_ASSERT(params.h_q % B_H == 0);
 
     // The double-warpgroup pipeline amortizes its setup on long topk;

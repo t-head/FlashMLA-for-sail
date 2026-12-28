@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "params.h"
+#include <cmath>
 
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams &params);
@@ -73,18 +74,35 @@ sparse_attn_prefill_interface(
     CHECK_CONTIGUOUS(max_logits);
     CHECK_CONTIGUOUS(lse);
 
+    // Both kernels index lengths by query row without a stride. Keep the
+    // contiguous copy alive through the launch, including for expanded views.
+    at::Tensor lengths;
+    if (topk_length) lengths = topk_length->contiguous();
+
+    // The online softmax masks with -inf before scaling and assumes a
+    // positive multiplier. Move a zero or negative sign into Q instead.
+    at::Tensor scaled_q;
+    if (d_qk == 576 && (h_q == 16 || h_q == 32)) {
+        TORCH_CHECK(std::isfinite(sm_scale), "sm_scale must be finite");
+        if (sm_scale <= 0) {
+            scaled_q = sm_scale == 0 ? at::zeros_like(q) : q.neg();
+            sm_scale = sm_scale == 0 ? 1.0f : -sm_scale;
+        }
+    }
+    const auto& query = scaled_q.defined() ? scaled_q : q;
+
     SparsePrefillParams params = {
         s_q, s_kv, h_q, h_kv, d_qk, d_v, topk,
         sm_scale, sm_scale * 1.44269504f,
 
-        (void*)q.data_ptr(),
+        query.data_ptr(),
         (void*)kv.data_ptr(),
         (int*)indices.data_ptr(),
 
         get_optional_tensor_ptr<float>(attn_sink),
-        get_optional_tensor_ptr<int>(topk_length),
+        lengths.defined() ? lengths.data_ptr<int>() : nullptr,
 
-        int64_stride_to_int(q.stride(0)), int64_stride_to_int(q.stride(1)),
+        int64_stride_to_int(query.stride(0)), int64_stride_to_int(query.stride(1)),
         int64_stride_to_int(kv.stride(0)), int64_stride_to_int(kv.stride(1)),
         int64_stride_to_int(indices.stride(0)), int64_stride_to_int(indices.stride(1)),
 

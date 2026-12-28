@@ -13,7 +13,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import NamedTuple
 import math
+import os
 import random
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -1139,14 +1142,73 @@ def test_v32_partial_heads_sparse_prefill(heads, sq, sk):
             ids[1, :-1] = -1
             ids[1, -1] = sk - sq + 1
         t = _lib.Testcase(p, torch.empty(0), q, kv, ids[:, None], p.d_qk**-0.5, None, None)
-        out, maximum, lse = _lib.run_flash_mla_sparse_fwd(p, t, False)
-        _, expected, expected_max, expected_lse = _ref.ref_sparse_attn_fwd(p, t)
-        assert out.dtype == torch.bfloat16
-        assert kk.check_is_allclose(
-            "out", out.float(), expected, abs_tol=8e-4, rel_tol=3.01 / 128, cos_diff_tol=7e-6,
-        )
-        for name, actual, target in [("max_logits", maximum, expected_max), ("lse", lse, expected_lse)]:
-            assert kk.check_is_allclose(name, actual, target, abs_tol=1e-6, rel_tol=2.01 / 65536)
+        _check_v32_partial_prefill(t)
+
+
+def _check_v32_partial_prefill(t):
+    out, maximum, lse = _lib.run_flash_mla_sparse_fwd(t.p, t, False)
+    _, expected, expected_max, expected_lse = _ref.ref_sparse_attn_fwd(t.p, t)
+    assert out.dtype == torch.bfloat16
+    assert kk.check_is_allclose(
+        "out", out.float(), expected, abs_tol=8e-4, rel_tol=3.01 / 128, cos_diff_tol=7e-6,
+    )
+    for name, actual, target in [("max_logits", maximum, expected_max), ("lse", lse, expected_lse)]:
+        assert kk.check_is_allclose(name, actual, target, abs_tol=1e-6, rel_tol=2.01 / 65536)
+
+
+@torch.inference_mode()
+def _run_v32_partial_swa():
+    def check(heads, width, *, offset=0, scale=576**-0.5, fixed=False):
+        # Cross multiple 39-SM waves with short, empty and full rows.
+        rows = 80 if width == 192 else 8
+        p = _lib.TestParam(rows, rows + width, width, h_q=heads, d_qk=576, is_fp8=False, num_runs=0)
+        q = torch.randn(rows * heads * 576 + offset).div_(10)[offset:].view(rows, heads, 576)
+        kv = torch.randn(p.s_kv, 1, 576).div_(10)
+        ids = torch.arange(rows, dtype=torch.int32)[:, None] + torch.arange(width, dtype=torch.int32)
+        ids[:, 7::17] = -1
+        ids[-1].fill_(-1)
+        lengths = None
+        if not fixed:
+            # Leave valid indices past the live prefix. The stride-2 view has
+            # zeroes between lengths to expose accidental unit-stride reads.
+            lengths = torch.tensor([0, 1, 63, 64, min(65, width), width - 1, width, width],
+                                   dtype=torch.int32).repeat(rows // 8)
+            if width == 192:
+                lengths = torch.stack((lengths, torch.zeros_like(lengths)), dim=1)[:, 0]
+        _check_v32_partial_prefill(_lib.Testcase(p, torch.empty(0), q, kv, ids[:, None], scale, None, lengths))
+
+    with _cuda_case(torch.bfloat16):
+        for heads in (16, 32):
+            for width in (64, 192, 1024):
+                check(heads, width)
+            check(heads, 192, fixed=True)
+        # A contiguous view with an offset fails the WIPC alignment check.
+        check(16, 64, offset=1)
+        check(32, 192, offset=1)
+        check(32, 192, scale=0.)
+        check(16, 64, scale=-0.125)
+        check(24, 2048, fixed=True)
+        check(24, 1024)
+        # The opt-in must not extend the legacy H24 schedule to K64.
+        with pytest.raises(RuntimeError, match="divisible by 128"):
+            check(24, 64)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_v32_partial_swa_prefill(enabled):
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires SM89 sparse attention")
+    # WIPC caches the environment flag on first use in each process.
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    flag = "FLASHMLA_SM89_WIPC_PARTIAL_SWA"
+    if enabled:
+        env[flag] = "1"
+    else:
+        env.pop(flag, None)
+    script = f"import runpy; runpy.run_path({__file__!r})['_run_v32_partial_swa']()"
+    result = subprocess.run([sys.executable, "-c", script], env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("heads", [96, 48, 24, 12, 6])
