@@ -26,6 +26,7 @@ def get_sources():
         "csrc/ppu/sparse/fused_v41_projection.cu",
         "csrc/ppu/decode/sparse/instantiations/fused_v32_native_fp8.cu",
         "csrc/ppu/decode/sparse/instantiations/fused_v41_native_fp8.cu",
+        "csrc/ppu/prefill/sparse/instantiations/fused_v41_native_fp8.cu",
         "csrc/ppu/prefill/sparse/native_fp8.cu",
         "csrc/ppu/decode/sparse/native_fp8.cu",
         "csrc/ppu/decode/dense/instantiations/hdim576_512_bf16.cu",

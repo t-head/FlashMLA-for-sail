@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 
-def build_config(tmp_path, value):
+def build_config(tmp_path, value, *, distance=1):
     setup_file = Path(__file__).resolve().parents[1] / "setup.py"
     (tmp_path / "setup.py").write_bytes(setup_file.read_bytes())
     (tmp_path / "csrc/actlize").mkdir(parents=True)
@@ -25,7 +25,7 @@ def build_config(tmp_path, value):
         ),
         "setuptools_scm": SimpleNamespace(Configuration=object),
         "setuptools_scm.git": SimpleNamespace(
-            parse=lambda *args, **kwargs: SimpleNamespace(distance=1, node="g12345678")
+            parse=lambda *args, **kwargs: SimpleNamespace(distance=distance, node="g12345678")
         ),
     }
     env = {"PPU_SDK": str(tmp_path)}
@@ -54,7 +54,13 @@ def build_config(tmp_path, value):
 def test_compiler_targets_and_wheel_version(tmp_path, value, targets, version_suffix):
     flags, version = build_config(tmp_path, value)
     assert flags == [f"-arch={target}" for target in targets]
-    assert version == f"2.1.0.dev1+v1.0.0.ppu2.2.1{version_suffix}"
+    assert version == f"2.1.0.dev1+v1.2.0.ppu2.2.1{version_suffix}"
+
+
+@pytest.mark.parametrize("value, suffix", [(None, ""), ("ppu_15", ".arch.ppu15")])
+def test_release_wheel_version(tmp_path, value, suffix):
+    _, version = build_config(tmp_path, value, distance=0)
+    assert version == f"2.1.0+v1.2.0.ppu2.2.1{suffix}"
 
 
 @pytest.mark.parametrize("value", ["ppu_16", "ppu_10,ppu_15", "ppu_15;"])
