@@ -13,6 +13,7 @@ This repository contains the following implementations:
 - Token-level sparse attention for the prefill stage, with BF16 KV cache
 - Token-level sparse attention for the decoding stage,with BF16 / FP8 / FP4 / INT8 / INT4 KV cache
 - Token-level sparse attention with native FP8
+- [Paged H32 D256 block-sparse attention on M890P](docs/moba.md) with FP8 or NVFP4 KV
 
 **Dense Attention Kernels**
 
