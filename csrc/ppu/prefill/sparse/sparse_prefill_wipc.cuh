@@ -36,7 +36,7 @@
 //   6     : WG0 intra-WG TSM sync (256 threads)
 //   7     : WG1 intra-WG TSM sync (256 threads)
 //   8..11 : WG0 64-thread cross-N softmax / Q-norm reduction per warp_m (0..3)
-//   12    : CTA initialization, then output scale ready for overlapped final PV (512 threads)
+//   12,14 : CTA initialization, then alternating output-scale ready barriers for overlapped final PV (512 threads)
 //   13    : WG0 <-> WG1 180-deg anti-phase lock & steady-state sP[s] fence (512 threads)
 
 #include <hggc.h>
@@ -1017,7 +1017,7 @@ __forceinline__ __device__ void wg0_qk_full_regQ(
     });
 }
 
-template <uint32_t SP_BASE, bool ENABLE_NORM, bool EARLY_P = false, typename SmemPlan, typename FragP>
+template <uint32_t SP_BASE, bool ENABLE_NORM, bool EARLY_P = false, bool SPEC_BEFORE_BAR = false, typename SmemPlan, typename FragP>
 __forceinline__ __device__ void wg0_online_softmax_lazy8_fast(
     FragP& rP, const uint8_t* valid_slot, uint64_t warp_bad_mask, SmemPlan& smem,
     int stage, float scale_log2, int tid_wg,
@@ -1074,9 +1074,6 @@ __forceinline__ __device__ void wg0_online_softmax_lazy8_fast(
     if (lane4 == 0) smem.sCrossN[warp_n][row_pair] = make_float2(lmax[0], lmax[1]);
     const float sc0_log2 = ENABLE_NORM ? hoisted_sc0 : scale_log2;
     const float sc1_log2 = ENABLE_NORM ? hoisted_sc1 : scale_log2;
-    __ppu_barrier_sync(8 + warp_m, 64, kTsmBarFc);
-
-    const float2 peer = smem.sCrossN[1 - warp_n][row_pair];
     auto probabilities = [&](auto& rPb, float& sum0, float& sum1,
                              float eff_sc0, float eff_sc1, float eff_m0, float eff_m1) {
         auto rPb_u32 = recast<uint32_t>(rPb);
@@ -1103,18 +1100,33 @@ __forceinline__ __device__ void wg0_online_softmax_lazy8_fast(
         auto sP = make_sP_buf(SP_BASE + __ppu_read_firstlane(stage) * kSPStride);
         cute::copy(r2s, thr.retile_S(rPb), thr.partition_D(sP));
     };
-    // Use the previous shift while the peer maximum is in flight.
-    // Only the final P is published to WG1. Recompute on a shift or
-    // whenever the exact (non-FMA) path is active.
     float2 provisional;
-    // The compact D512 loop includes the first tile, which always takes
-    // the exact path. Skip speculative work until the shift is usable.
-    if (EARLY_P && (SmemPlan::kHeadDim != 512 || !exact_mode)) {
-        Tensor rPb = make_tensor<InputT>(rP.layout());
-        float sum0, sum1;
-        probabilities(rPb, sum0, sum1, sc0_log2, sc1_log2, rM[0], rM[1]);
-        store_p(rPb);
-        provisional = make_float2(sum0, sum1);
+    float2 peer;
+    if constexpr (SPEC_BEFORE_BAR) {
+        // Run speculative probabilities + sP store before waiting on the cross-warp
+        // sCrossN barrier so exp2f and TSM writes overlap barrier arrival skew.
+        if (EARLY_P && (SmemPlan::kHeadDim != 512 || !exact_mode)) {
+            Tensor rPb = make_tensor<InputT>(rP.layout());
+            float sum0, sum1;
+            probabilities(rPb, sum0, sum1, sc0_log2, sc1_log2, rM[0], rM[1]);
+            store_p(rPb);
+            provisional = make_float2(sum0, sum1);
+        }
+        __ppu_barrier_sync(8 + warp_m, 64, kTsmBarFc);
+        peer = smem.sCrossN[1 - warp_n][row_pair];
+    } else {
+        __ppu_barrier_sync(8 + warp_m, 64, kTsmBarFc);
+        peer = smem.sCrossN[1 - warp_n][row_pair];
+        // Use the previous shift while the peer maximum is in flight.
+        // Only the final P is published to WG1. Recompute on a shift or
+        // whenever the exact (non-FMA) path is active.
+        if (EARLY_P && (SmemPlan::kHeadDim != 512 || !exact_mode)) {
+            Tensor rPb = make_tensor<InputT>(rP.layout());
+            float sum0, sum1;
+            probabilities(rPb, sum0, sum1, sc0_log2, sc1_log2, rM[0], rM[1]);
+            store_p(rPb);
+            provisional = make_float2(sum0, sum1);
+        }
     }
     const float raw_m0 = fmaxf(lmax[0], peer.x);
     const float raw_m1 = fmaxf(lmax[1], peer.y);
@@ -1435,6 +1447,101 @@ __forceinline__ __device__ void wg1_pv_full_512(
     }
 }
 
+template <bool APPLY_OROPE, typename FragO>
+__forceinline__ __device__ void wg1_channel4096_pre_amax(
+    const FragO& rO_lo, const FragO& rO_hi, float (&raw_max)[4])
+{
+    auto rc_lo = make_tensor(rO_lo.data(), flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO_lo.layout()));
+    auto rc_hi = make_tensor(rO_hi.data(), flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO_hi.layout()));
+    cute::for_each(cute::make_int_sequence<4>{}, [&](auto m_slot) {
+        constexpr int m = decltype(m_slot)::value;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (int n = 0; n < 16; n += 4) {
+            a0 = fmaxf(a0, fabsf(rc_lo(m, n)));
+            a1 = fmaxf(a1, fabsf(rc_lo(m, n + 1)));
+            a2 = fmaxf(a2, fabsf(rc_lo(m, n + 2)));
+            a3 = fmaxf(a3, fabsf(rc_lo(m, n + 3)));
+        }
+        #pragma unroll
+        for (int n = 0; n < 16; n += 4) {
+            if constexpr (APPLY_OROPE) {
+                if (n == 8) {
+                    a0 = fmaxf(a0, fabsf(rc_hi(m, 8)));
+                    a1 = fmaxf(a1, fabsf(rc_hi(m, 9)));
+                } else if (n == 12) {
+                    a0 = fmaxf(a0, fabsf(rc_hi(m, 12)));
+                    a1 = fmaxf(a1, fabsf(rc_hi(m, 13)));
+                } else {
+                    a0 = fmaxf(a0, fabsf(rc_hi(m, n)));
+                    a1 = fmaxf(a1, fabsf(rc_hi(m, n + 1)));
+                    a2 = fmaxf(a2, fabsf(rc_hi(m, n + 2)));
+                    a3 = fmaxf(a3, fabsf(rc_hi(m, n + 3)));
+                }
+            } else {
+                a0 = fmaxf(a0, fabsf(rc_hi(m, n)));
+                a1 = fmaxf(a1, fabsf(rc_hi(m, n + 1)));
+                a2 = fmaxf(a2, fabsf(rc_hi(m, n + 2)));
+                a3 = fmaxf(a3, fabsf(rc_hi(m, n + 3)));
+            }
+        }
+        raw_max[m] = fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
+    });
+}
+
+template <bool APPLY_OROPE, typename FragO, typename SmemPlan>
+__forceinline__ __device__ void wg1_channel4096_finish_prepare(
+    FragO& rO_hi, const float (&raw_max)[4], int q_ring, SmemPlan& smem, int tid_wg)
+{
+    auto rc_hi = make_tensor(rO_hi.data(), flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<Base512>(rO_hi.layout()));
+    const int w      = __ppu_read_firstlane(tid_wg >> 5);
+    const int n_grp  = __ppu_read_firstlane(w >> 1);
+    const int w_m    = __ppu_read_firstlane(w & 1);
+    const int st_row = w_m * 16 + ((tid_wg & 31) >> 2);
+    const float facs[4] = {
+        smem.sSinkScale[q_ring][st_row],
+        smem.sSinkScale[q_ring][st_row + 8],
+        smem.sSinkScale[q_ring][st_row + 32],
+        smem.sSinkScale[q_ring][st_row + 40]
+    };
+
+    if constexpr (APPLY_OROPE) {
+        const float* rope = smem.sRope[q_ring];
+        const unsigned lane = tid_wg & 3;
+        const int pair = 16 * (tid_wg >> 7) + 8 * ((tid_wg >> 6) & 1) + lane;
+        const float c0 = rope[pair],     s0 = -rope[32 + pair];
+        const float c1 = rope[pair + 4], s1 = -rope[36 + pair];
+        cute::for_each(cute::make_int_sequence<4>{}, [&](auto m_slot) {
+            constexpr int m = decltype(m_slot)::value;
+            const float2 r0 = wg1_orope_rot(rc_hi(m, 10), rc_hi(m, 11), facs[m], c0, s0);
+            const float2 r1 = wg1_orope_rot(rc_hi(m, 14), rc_hi(m, 15), facs[m], c1, s1);
+            rc_hi(m, 10) = r0.x; rc_hi(m, 11) = r0.y;
+            rc_hi(m, 14) = r1.x; rc_hi(m, 15) = r1.y;
+        });
+    }
+
+    float mxs[4];
+    cute::for_each(cute::make_int_sequence<4>{}, [&](auto m_slot) {
+        constexpr int m = decltype(m_slot)::value;
+        const float fac = facs[m];
+        const bool fac_ok = is_pos_finite(fac);
+        float mx = fac_ok ? (raw_max[m] * fac) : 0.0f;
+        if constexpr (APPLY_OROPE) {
+            const float mr = fmaxf(fmaxf(fabsf(rc_hi(m, 10)), fabsf(rc_hi(m, 11))),
+                                   fmaxf(fabsf(rc_hi(m, 14)), fabsf(rc_hi(m, 15))));
+            mx = fmaxf(mx, mr);
+        }
+        mxs[m] = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(mx)));
+    });
+    if ((tid_wg & 31) == 0) {
+        const int base_g = n_grp * 8 + w_m * 2;
+        smem.sGroupPartials[base_g + 0] = mxs[0];
+        smem.sGroupPartials[base_g + 1] = mxs[1];
+        smem.sGroupPartials[base_g + 4] = mxs[2];
+        smem.sGroupPartials[base_g + 5] = mxs[3];
+    }
+}
+
 template <bool APPLY_OROPE, typename FragO, typename SmemPlan>
 __forceinline__ __device__ void wg1_channel4096_prepare(
     FragO& rO_lo, FragO& rO_hi, int q_ring, SmemPlan& smem, int tid_wg)
@@ -1522,12 +1629,11 @@ __forceinline__ __device__ void wg1_channel4096_prepare(
 // Zero-SMEM register-direct FP8 channel4096 epilogue: eliminates 128 KiB TSM staging +
 // 2 epilogue barriers, releases bank[b_last] immediately after PV[N-1], and keeps the
 // compiled binary under the 32 KiB L1 I-cache threshold via 7-inst packed FP8 quad stores.
-template <bool APPLY_OROPE, int H_Q_STATIC, typename FragO, typename SmemPlan>
-__forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
+template <bool APPLY_OROPE, int H_Q_STATIC, bool USE_CACHED_STORE = false, typename FragO, typename SmemPlan>
+__forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k_body(
     FragO& rO_lo, FragO& rO_hi, int q_ring, SmemPlan& smem,
     const WipcParams& params, int batch_idx, int h_offset, int tid_wg)
 {
-    wg1_channel4096_prepare<APPLY_OROPE>(rO_lo, rO_hi, q_ring, smem, tid_wg);
     __ppu_barrier_sync(7, 256, kTsmBarFc);
 
     auto rc_lo = make_tensor(rO_lo.data(),
@@ -1578,7 +1684,11 @@ __forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
         ok_masks[m] = ok ? 0xffffffffu : 0u;
         comb[m]     = ok ? (facs[m] * g_inv[m]) : 0.0f;
         if (n_grp == 0 && lane == 0) {
-            __stcs(sf_base + int64_t(g) * params.stride_out_sf_group, g_scale);
+            if constexpr (USE_CACHED_STORE) {
+                sf_base[int64_t(g) * params.stride_out_sf_group] = g_scale;
+            } else {
+                __stcs(sf_base + int64_t(g) * params.stride_out_sf_group, g_scale);
+            }
         }
     }
 
@@ -1598,7 +1708,11 @@ __forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
         const uint32_t q = uint32_t(__ppu_f322e4m3_rtte(x0.x, x0.y, hi, 1));
         const uint32_t r = __shfl_xor_sync(0xffffffffu, q, 1);
         const uint32_t p = __byte_perm(q, r, perm_sel) & om;
-        __stcs(reinterpret_cast<uint32_t*>(dst_u8), p);
+        if constexpr (USE_CACHED_STORE) {
+            *reinterpret_cast<uint32_t*>(dst_u8) = p;
+        } else {
+            __stcs(reinterpret_cast<uint32_t*>(dst_u8), p);
+        }
     };
 
     cute::for_each(cute::make_int_sequence<4>{}, [&](auto m_slot) {
@@ -1625,6 +1739,26 @@ __forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
             }
         });
     });
+}
+
+template <bool APPLY_OROPE, int H_Q_STATIC, typename FragO, typename SmemPlan>
+__forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
+    FragO& rO_lo, FragO& rO_hi, int q_ring, SmemPlan& smem,
+    const WipcParams& params, int batch_idx, int h_offset, int tid_wg)
+{
+    wg1_channel4096_prepare<APPLY_OROPE>(rO_lo, rO_hi, q_ring, smem, tid_wg);
+    wg1_epilogue_reg_direct_ch4k_body<APPLY_OROPE, H_Q_STATIC, false>(
+        rO_lo, rO_hi, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+}
+
+template <bool APPLY_OROPE, int H_Q_STATIC, typename FragO, typename SmemPlan>
+__forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k_pre(
+    FragO& rO_lo, FragO& rO_hi, const float (&raw_max)[4], int q_ring, SmemPlan& smem,
+    const WipcParams& params, int batch_idx, int h_offset, int tid_wg)
+{
+    wg1_channel4096_finish_prepare<APPLY_OROPE>(rO_hi, raw_max, q_ring, smem, tid_wg);
+    wg1_epilogue_reg_direct_ch4k_body<APPLY_OROPE, H_Q_STATIC, true>(
+        rO_lo, rO_hi, q_ring, smem, params, batch_idx, h_offset, tid_wg);
 }
 
 // The ordinary BF16 output is row-major. Store each adjacent pair from
@@ -2022,7 +2156,7 @@ enum class WipcSchedule { Default, SingleWave, Short, Peeled };
 
 template <int HEAD_DIM, bool FUSED, bool ENABLE_NORM, OutputFormat OUT_FMT, bool PER_TOKEN_SCALE,
           int H_Q_STATIC, bool KV_I64 = false, WipcSchedule SCHEDULE = WipcSchedule::Default,
-          int LOGICAL_HEADS = H_Q_STATIC>
+          int LOGICAL_HEADS = H_Q_STATIC, bool V4_FP8_PTPC_OPT = false>
 __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
 {
     using SmemPlan = WipcSmemPlan<HEAD_DIM, FUSED, ENABLE_NORM, PER_TOKEN_SCALE, H_Q_STATIC>;
@@ -2039,6 +2173,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr bool     kV4Pipeline = kSparseV4 || kV4Fp8;
     constexpr bool     kGroupQueryRuns = kV4Pipeline && H_Q_STATIC == 64;
     constexpr bool     kSparseV4H64 = kSparseV4 && H_Q_STATIC == 64;
+    constexpr bool     kV4Fp8PtpcH64 = V4_FP8_PTPC_OPT && kV4Fp8 && PER_TOKEN_SCALE && H_Q_STATIC == 64;
     constexpr bool     kV32Narrow = HEAD_DIM == 576 && !KV_I64 && (H_Q_STATIC == 64 || H_Q_STATIC == 128);
     constexpr bool     kV32H128 = kV32Narrow && H_Q_STATIC == 128;
     constexpr bool     kLongH64 = kV32Narrow && H_Q_STATIC == 64 && SCHEDULE == WipcSchedule::Peeled;
@@ -2061,15 +2196,19 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
     constexpr bool     kPeeled = kV32H128 || SCHEDULE == WipcSchedule::Peeled
                                          || SCHEDULE == WipcSchedule::SingleWave;
     constexpr bool     kCompact = HEAD_DIM == 512 || (kV32Narrow && !kPeeled);
-    constexpr bool     kPairStartup = (kV4Pipeline && kDirectOutput) || kShort || kPeeled;
+    // For V4 FP8 PTPC H64 (sparse prefill with L2 misses), deferring KV2 until after QK0
+    // avoids blocking QK0 on the previous query's final PV bank release.
+    constexpr bool     kPairStartup = ((kV4Pipeline && !kV4Fp8PtpcH64) && kDirectOutput) || kShort || kPeeled;
     constexpr bool     kDeepVPipe = kV32Narrow || (kV4Fp8 && !PER_TOKEN_SCALE);
-    constexpr bool     kEarlyVSync = (kDeepVPipe && kCompact) || kSparseV4;
-    static_assert(!kSparseV4H64 || !kDeepVPipe, "Early KV publication requires the three-stage PV loop");
-    // Group four neighboring query waves for narrow V4 H64 BF16.
-    // A fifth K slot hides a longer load latency without changing MMA order.
-    constexpr bool     kNarrowH64 = kSparseV4H64 && !KV_I64;
-    constexpr bool     kVoteIndex = kGroupQueryRuns && !KV_I64 && !PER_TOKEN_SCALE;
-    constexpr int      kQueriesPerCu = kNarrowH64 ? 4 : 2;
+    constexpr bool     kEarlyVSync = (kDeepVPipe && kCompact) || kSparseV4 || kV4Fp8PtpcH64;
+    constexpr bool     kEarlyKvPub = kSparseV4H64 || kV4Fp8PtpcH64;
+    static_assert(!kEarlyKvPub || !kDeepVPipe, "Early KV publication requires the three-stage PV loop");
+    // Group four neighboring query waves for narrow V4 H64 BF16; keep two-query runs for
+    // V4 FP8 PTPC to preserve variable-length CTA balance while carrying next-row length.
+    // A fifth K slot hides a longer load latency without changing MMA order on V4 H64 BF16.
+    constexpr bool     kNarrowH64 = (kSparseV4H64 || kV4Fp8PtpcH64) && !KV_I64;
+    constexpr bool     kVoteIndex = (kGroupQueryRuns && !KV_I64) && (!PER_TOKEN_SCALE || kV4Fp8PtpcH64);
+    constexpr int      kQueriesPerCu = (kSparseV4H64 && !KV_I64) ? 4 : 2;
     // The 16- and 32-row PV tiles leave less work to hide KV latency.
     constexpr int      kKvCopyPolicy = (kV4Pipeline || kPvRows <= 32) ? 1 : 4;
     constexpr int      kStartupPolicy = kShort ? 1 : kKvCopyPolicy;
@@ -2275,6 +2414,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
         uint32_t bank_in_use = 0;
         int q_ring_iter = 0;
         bool q_prefetched = false;
+        int stats_parity = 0;
 
         auto acquire_bank = [&](int s) {
             const int su = __ppu_read_firstlane(s);
@@ -2335,7 +2475,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 int pre_idx0[2] = {-1, -1};
                 const bool need_kv0 = !was_pref;
                 if (need_kv0) prefetch_idx_row(idx_row, 0, seqlen_k, tid_wg, pre_idx0);
-                if (!kSparseV4H64 || !was_pref) {
+                if (!(kSparseV4H64 || kV4Fp8PtpcH64) || !was_pref) {
                     if (was_pref) __ppu_barrier_sync(3 + b1, 512, kConsBarFc);
                     else          acquire_bank(b1);
                     if constexpr (FUSED) {
@@ -2352,9 +2492,11 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                         smem.sValid[b0], &smem.sHasInvalid[b0], tid_wg, pre_idx0);
                 }
                 if constexpr (FUSED) {
-                    issue_load_q_part_fast<HEAD_DIM, true, H_Q_STATIC, false>(
-                        params, batch_idx, h_offset, tok_pos, q_ring, b1_off, smem, tid_wg);
-                    FLASH_MLA_PIPE_COMMIT();
+                    if (!kV4Fp8PtpcH64 || !was_pref) {
+                        issue_load_q_part_fast<HEAD_DIM, true, H_Q_STATIC, false>(
+                            params, batch_idx, h_offset, tok_pos, q_ring, b1_off, smem, tid_wg);
+                        FLASH_MLA_PIPE_COMMIT();
+                    }
                 }
                 if (has_next) {
                     hoisted_next_sk = row_length(next_b);
@@ -2480,12 +2622,12 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     cute::clear(rP);
                     // Past startup, waiting for the current KV bank already
                     // implies that WG1 consumed P[t-2]. Publish P[t-1] early.
-                    constexpr int kPvLead = kV4Pipeline ? 4 : 0;
-                    constexpr int kKStages = kNarrowH64 ? 5 : 4;
+                    constexpr int kPvLead = (kV4Pipeline && !kV4Fp8PtpcH64) ? 4 : 0;
+                    constexpr int kKStages = (kSparseV4H64 && !KV_I64) ? 5 : (kV4Fp8PtpcH64 ? 3 : 4);
                     wg0_qk_full_regQ<HEAD_DIM, kPvLead, kKStages>(rQ, s_off, rP, tid_wg, t >= 3);
                     const uint64_t bad_mask = smem.sHasInvalid[s];
                     if (t >= 1 && (kPvLead == 0 || t < 3)) __ppu_barrier_sync(13, 512, kTsmBarFc);
-                    wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM, kSparseV4>(
+                    wg0_online_softmax_lazy8_fast<kSPBase, ENABLE_NORM, kSparseV4 || kV4Fp8PtpcH64, kV4Fp8PtpcH64>(
                         rP, smem.sValid[s], bad_mask, smem, s, scale_log2, tid_wg,
                         rM, rM_true, rL, exact_mode, rSc0, rSc1);
                     if constexpr (!kPairStartup) {
@@ -2563,7 +2705,8 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
             // statistics. Join on barrier 12 before reading the output scale.
             // For wide H64, overlap as soon as all three KV banks are used,
             // including the final row or a row followed by an empty query.
-            const bool overlap_stats = kOverlapPv || (kSparseV4H64 && (KV_I64 ? num_blocks >= 3 : do_xquery));
+            const bool overlap_stats = kOverlapPv || (kV4Fp8PtpcH64 && num_blocks >= 3)
+                                     || (kSparseV4H64 && (KV_I64 ? num_blocks >= 3 : do_xquery));
             if (overlap_stats) __ppu_barrier_arrive(last_s, 512, kTsmBarFc);
             if constexpr (kSparseV4H64 || kPartialHeads) {
                 // The penultimate PV frees the next Q bank before waiting for last_s.
@@ -2575,9 +2718,31 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                         params, next_b, next_h_off, __ppu_read_firstlane(next_q_bank * kBankStride), tid_wg);
                     FLASH_MLA_PIPE_COMMIT();
                 }
+            } else if constexpr (kV4Fp8PtpcH64) {
+                if (do_xquery) {
+                    const int next_q_bank = adv_stage(stage, 1);
+                    const uint32_t next_q_off = __ppu_read_firstlane(next_q_bank * kBankStride);
+                    const int next_q_ring = __ppu_read_firstlane((q_ring_iter + 1) & 3);
+                    __ppu_barrier_sync(3 + next_q_bank, 512, kConsBarFc);
+                    issue_load_q_part_fast<HEAD_DIM, true, H_Q_STATIC, true>(
+                        params, next_b, 0, hoisted_next_pos, next_q_ring, next_q_off, smem, tid_wg);
+                    FLASH_MLA_PIPE_COMMIT();
+                    issue_load_q_part_fast<HEAD_DIM, true, H_Q_STATIC, false>(
+                        params, next_b, 0, hoisted_next_pos, next_q_ring, next_q_off, smem, tid_wg);
+                    FLASH_MLA_PIPE_COMMIT();
+                }
             }
             wg0_finalize_stats_direct<LOGICAL_HEADS>(params, batch_idx, h_offset, q_ring, smem, tid_wg, rM, rM_true, rL);
-            __ppu_barrier_arrive(overlap_stats ? 12 : last_s, 512, kTsmBarFc);
+            if constexpr (kV4Fp8PtpcH64) {
+                int done_bar = last_s;
+                if (overlap_stats) {
+                    done_bar = stats_parity ? 14 : 12;
+                    stats_parity ^= 1;
+                }
+                __ppu_barrier_arrive(done_bar, 512, kTsmBarFc);
+            } else {
+                __ppu_barrier_arrive(overlap_stats ? 12 : last_s, 512, kTsmBarFc);
+            }
             bank_in_use |= (1u << last_s);
             if (!do_xquery) {
                 if (num_blocks >= 2) bank_in_use |= (1u << adv_stage(stage, 1));
@@ -2596,6 +2761,7 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
         Tensor rO_hi = partition_fragment_C(mma_pv, Shape<Int<kPvRows>, _256>{});
 
         int base_stage = 0, q_ring_iter = 0;
+        int stats_parity = 0;
         // Carry the length already checked for the cross-query prefetch.
         // Empty rows skip prefetch, so invalidate the cached length on consumption.
         constexpr bool kCarryLength = (kLongH64 && FUSED) || kNarrowH64 || kPartialHeads;
@@ -2684,11 +2850,11 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                     else                     __ppu_barrier_sync(13, 512, kConsBarFc);
                     const uint32_t need_sc = smem.sNeedScale[s];
                     wg1_pv_full_512<true, kDeepVPipe, kEarlyVSync>(p_off, s_off, smem.sScale[s], need_sc, rO_lo, rO_hi, tid_wg,
-                        kSparseV4H64 && has_inflight ? inflight_s : -1);
+                        kEarlyKvPub && has_inflight ? inflight_s : -1);
                     if constexpr (!kDirectOutput && !kEarlyVSync) {
                         if (t + 1 == num_blocks) __ppu_barrier_sync(7, 256, kConsBarFc);
                     }
-                    if (!kSparseV4H64 && has_inflight) {
+                    if (!kEarlyKvPub && has_inflight) {
                         FLASH_MLA_PIPE_WAIT_PRIOR(0);
                         __ppu_barrier_arrive(__ppu_read_firstlane(3 + inflight_s), 512, kTsmBarFc);
                     }
@@ -2805,10 +2971,26 @@ __forceinline__ __device__ void wipc_prefill_body(const WipcParams& params)
                 wg1_store_bf16_half<LOGICAL_HEADS>(rO_lo, 0, q_ring, smem, params, batch_idx, h_offset, tid_wg);
                 wg1_store_bf16_half<LOGICAL_HEADS>(rO_hi, 256, q_ring, smem, params, batch_idx, h_offset, tid_wg);
             } else if constexpr (kUseRegDirectCh4k) {
-                // Release bank[b_last] immediately after PV[N-1] (zero TSM staging).
-                __ppu_barrier_arrive(free_bar, 512, kTsmBarFc);
-                wg1_epilogue_reg_direct_ch4k<kApplyORope, H_Q_STATIC>(
-                    rO_lo, rO_hi, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+                if constexpr (kV4Fp8PtpcH64) {
+                    // Release bank[b_last] immediately after PV[N-1]; alternating stats barriers
+                    // (12/14) prevent WG0 from lapping WG1 on the same barrier before epilogue.
+                    // Single epilogue instantiation keeps the kernel under the 32 KiB I-cache cliff.
+                    __ppu_barrier_arrive(free_bar, 512, kTsmBarFc);
+                    float raw_max[4];
+                    wg1_channel4096_pre_amax<kApplyORope>(rO_lo, rO_hi, raw_max);
+                    if (num_blocks >= 3) {
+                        const int stats_bar = stats_parity ? 14 : 12;
+                        stats_parity ^= 1;
+                        __ppu_barrier_sync(stats_bar, 512, kConsBarFc);
+                    }
+                    wg1_epilogue_reg_direct_ch4k_pre<kApplyORope, H_Q_STATIC>(
+                        rO_lo, rO_hi, raw_max, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+                } else {
+                    // Release bank[b_last] immediately after PV[N-1] (zero TSM staging).
+                    __ppu_barrier_arrive(free_bar, 512, kTsmBarFc);
+                    wg1_epilogue_reg_direct_ch4k<kApplyORope, H_Q_STATIC>(
+                        rO_lo, rO_hi, q_ring, smem, params, batch_idx, h_offset, tid_wg);
+                }
             } else {
                 if constexpr (FUSED && PER_TOKEN_SCALE) {
                     wg1_channel4096_prepare<kApplyORope>(rO_lo, rO_hi, q_ring, smem, tid_wg);
@@ -4876,6 +5058,15 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const WipcParams params) {
     } else {
         FLASH_MLA_WIPC_DISPATCH(params, HEAD_DIM, false, false, OutputFormat::BF16, false, H_Q_STATIC, KV_I64);
     }
+#endif
+}
+
+template<int H_Q_STATIC, bool KV_I64 = false>
+__global__ void __launch_bounds__(512, 1, 1)
+flash_sparse_prefill_v4_fp8_ptpc_kernel(__grid_constant__ const WipcParams params) {
+#if ACOMPUTE_VERSION >= 10500
+    wipc_prefill_body<512, true, false, OutputFormat::FP8, true, H_Q_STATIC, KV_I64,
+                      WipcSchedule::Default, H_Q_STATIC, true>(params);
 #endif
 }
 

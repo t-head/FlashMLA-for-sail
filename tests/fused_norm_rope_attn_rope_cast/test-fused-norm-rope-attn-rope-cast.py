@@ -195,7 +195,7 @@ def get_wb_weight(n_wv_group: int, wv_group_size: int, d_o: int, scale_gran: int
 
 _counter = kk.Counter()
 
-def bench_fused(fn, num_runs):
+def bench_fused(fn, num_runs, expected_symbol=None):
     result = kk.bench_kineto(fn, num_tests=num_runs)
     if kk.is_using_profiling_tools():
         return 1.0
@@ -217,12 +217,18 @@ def bench_fused(fn, num_runs):
         "fused_norm_rope_attn_rope_cast_prefill_smallq_1b_kernel",
         "flash_sparse_prefill_fwd_wg_kernel",
         "flash_sparse_prefill_fwd_kernel",
+        "flash_sparse_prefill_v4_fp8_ptpc_kernel",
         "flash_sparse_decode_wg_kernel",
         "sparse_quant_wi_kernel",
     )
     matched = [symbol for symbol in main_symbols if has_symbol(symbol)]
     split = "fused_norm_rope_attn_rope_cast_decode_splitkv_kernel"
     combine = "fused_norm_rope_attn_rope_cast_combine_kernel"
+    if expected_symbol is not None:
+        if matched != [expected_symbol] or has_symbol(split):
+            raise AssertionError(
+                f"Expected fused kernel {expected_symbol}, got matched={matched}, names={names}"
+            )
     if len(matched) == 1 and not has_symbol(split):
         return result.get_kernel_time(matched[0])
     if not matched and has_symbol(split) and not has_symbol(combine):
@@ -233,7 +239,8 @@ def bench_fused(fn, num_runs):
 
 
 @torch.inference_mode()
-def run_test(p: TestParam, *, scale_gran=None, enable_q_norm=None) -> bool:
+def run_test(p: TestParam, *, scale_gran=None, enable_q_norm=None, expected_kernel=None) -> bool:
+    assert expected_kernel is None or p.num_runs > 0, "expected_kernel requires num_runs > 0"
     if p.seed == -1:
         global _counter
         p.seed = _counter.next()
@@ -295,7 +302,9 @@ def run_test(p: TestParam, *, scale_gran=None, enable_q_norm=None) -> bool:
 
     if p.num_runs > 0:
         flops_and_mem_vol = lib.count_flop_and_mem_vol(p, t)
-        fused_time = bench_fused(run_fused_norm_rope_attn_rope_cast_fwd, p.num_runs)
+        fused_time = bench_fused(
+            run_fused_norm_rope_attn_rope_cast_fwd, p.num_runs, expected_symbol=expected_kernel
+        )
         fused_flops = flops_and_mem_vol.fwd_flop/fused_time/1e12
         fused_mem_bw = flops_and_mem_vol.fwd_prefill_with_fp8_out_mem_vol/fused_time/1e12
         print(f"Fused:    {fused_time*1e6:4.0f} us, {fused_flops:6.1f} TFlops, {fused_mem_bw:4.2f} TBps")
@@ -623,13 +632,22 @@ def run_native_tests(run_to_finish):
             failed.append(case)
             if not run_to_finish:
                 return failed
+    # Exercise and assert dispatch to flash_sparse_prefill_v4_fp8_ptpc_kernel with Q norm disabled.
+    ptpc_case = TestParam(64, 1024, 512, 64, d_qk=512, seed=439, num_runs=2,
+                          have_attn_sink=True, have_topk_length=True,
+                          contiguous_inputs=True)
+    if not run_test(ptpc_case, scale_gran=4096, enable_q_norm=False,
+                    expected_kernel="flash_sparse_prefill_v4_fp8_ptpc_kernel"):
+        failed.append(ptpc_case)
+        if not run_to_finish:
+            return failed
     with pytest.raises(RuntimeError, match="V3.2 fused Prefill requires SM89"):
         flash_mla.fused_norm_rope_attn_rope_cast.prefill(
             False, rms_norm_eps, torch.zeros(1, dtype=torch.int32), False, 64, cos_sin_cache,
             8, 32, True, True, True, torch.zeros((1, 64, 576)), torch.zeros((1, 1, 576)),
             torch.zeros((1, 1, 1), dtype=torch.int32), sm_scale=1.0,
         )
-    total = len(decode_cases) + len(prefill_cases) + len(wipc_fused_cases)
+    total = len(decode_cases) + len(prefill_cases) + len(wipc_fused_cases) + 1
     print(f"{total - len(failed)}/{total} extra numerical cases passed, plus 5 admission checks")
     return failed
 
