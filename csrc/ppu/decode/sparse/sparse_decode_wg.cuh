@@ -5122,22 +5122,37 @@ struct SparseDecodeV41BoundedPrefixScheduler {
         int query=tile/head_tiles;
         int head_tile=tile%head_tiles;
         if constexpr (std::is_same_v<T, SparseDecodeV40PairedTraits>) {
-            if (gridDim.z == 1 && gridDim.x > p.q_orig && !p.tile_scheduler_metadata_ptr) {
-                // The flat CSA grid adds three CTAs per split tail row.
-                const int rows = p.b * p.q_orig;
-                const int full = rows - (int(gridDim.x) - rows) / 3;
-                const int row = tile < full ? tile : full + (tile - full) / 4;
-                head_tile = tile < full ? -1 : (tile - full) % 4;
-                ordinal = row / p.q_orig;
-                query = row % p.q_orig;
+            if (gridDim.z == 1 && !p.tile_scheduler_metadata_ptr) {
+                if (p.extra_k_ptr && gridDim.x > p.q_orig) {
+                    // The flat CSA grid adds three CTAs per split tail row.
+                    const int rows = p.b * p.q_orig;
+                    const int full = rows - (int(gridDim.x) - rows) / 3;
+                    const int row = tile < full ? tile : full + (tile - full) / 4;
+                    head_tile = tile < full ? -1 : (tile - full) % 4;
+                    ordinal = row / p.q_orig;
+                    query = row % p.q_orig;
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-                const auto task = v40_csa::row_task(p, ordinal, query);
-                if (v40_csa::try_run(task, head_tile)) return;
+                    const auto task = v40_csa::row_task(p, ordinal, query);
+                    if (v40_csa::try_run(task, head_tile)) return;
 #endif
-                // For a masked or high-scale tail row the original paired
-                // pipeline processes all heads once on the first CTA.
-                if (head_tile > 0) return;
-                head_tile = 0;
+                    // For a masked or high-scale tail row the original paired
+                    // pipeline processes all heads once on the first CTA.
+                    if (head_tile > 0) return;
+                    head_tile = 0;
+                } else if (!p.extra_k_ptr && p.extra_topk == -2) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+                    const int rows = p.b * p.q_orig;
+                    const int ctas = int(gridDim.x);
+                    const int per = rows / ctas;
+                    const int rem = rows % ctas;
+                    const int begin = tile * per + min(tile, rem);
+                    const int end = begin + per + (tile < rem);
+                    v40_csa::run_swa_range<v40_csa::Task>(begin, end, [&](int r) {
+                        return v40_csa::swa_row_task(p, r / p.q_orig, r % p.q_orig);
+                    });
+#endif
+                    return;
+                }
             }
         }
         // On a full V4 grid the saved metadata belongs to the next layer.
@@ -5198,7 +5213,16 @@ void launch_sparse_decode_wg_v41_main(typename T::KernelParams &p,hggcStream_t s
         ?int64_t(p.b)+p.num_sm_parts-1:p.num_sm_parts;
     dim3 grid(m_blocks,p.h,unsigned(z_blocks));
     if constexpr (std::is_same_v<T, SparseDecodeV40PairedTraits>) {
-        if (const int flat = v40_csa::grid_size(p)) grid = dim3(flat,1,1);
+        if (const int flat = v40_csa::grid_size(p)) {
+            grid = dim3(flat,1,1);
+        } else if (const int swa = v40_csa::swa_grid_size(p)) {
+            auto lp = p;
+            lp.extra_topk = -2;
+            hggcLaunchConfig_t swa_config={dim3(swa,1,1),dim3(T::NUM_THREADS,1,1),bytes,stream,attributes,1};
+            hggcLaunchKernelEx(&swa_config,kernel,lp);
+            CHECK_CUDA_KERNEL_LAUNCH();
+            return;
+        }
     }
     hggcLaunchConfig_t config={grid,dim3(T::NUM_THREADS,1,1),bytes,stream,attributes,1};
     hggcLaunchKernelEx(&config,kernel,p);
