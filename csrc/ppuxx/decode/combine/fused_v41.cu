@@ -116,13 +116,15 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
         ? INFINITY : log2f(sum_lse) + max_lse;
     if (lane == 0 && warp < valid_rows)
         params.lse[int64_t(token) * heads + head] = global_lse / float(M_LOG2E);
+    // A large peak can round away log2(sum_lse) in global_lse.
+    const float correction = params.v4_splitkv && global_lse == max_lse && sum_lse > 1.f ? 1.f / sum_lse : 1.f;
     #pragma unroll
     for (int i = 0; i < kLsePerLane; ++i) {
         const int split = i * 32 + lane;
         if (split < num_splits) {
             // V3.2 quantizes an empty or NaN row as zero, like unsplit decode.
             lse_scale[warp][split] = !OutputRoPE && global_lse == INFINITY
-                ? 0.f : exp2f(local_lse[i] - global_lse);
+                ? 0.f : exp2f(local_lse[i] - global_lse) * correction;
         }
     }
     __syncwarp();

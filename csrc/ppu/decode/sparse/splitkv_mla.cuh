@@ -51,7 +51,7 @@ inline constexpr bool kNativeWideDequant<KT, std::void_t<decltype(KT::kNativeWid
 
 template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, bool CheckKvCapacity = false,
          bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv,
-         bool V32Extra = false, typename Params>
+         bool V32Extra = false, bool RefinePV = false, typename Params>
 __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     const Params &params, const int batch_id, const int bidh, const int m_block,
     const int n_split_idx, const int n_block_min, int n_block_max, const bool NoSplit,
@@ -450,7 +450,8 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     smem_valid_indices(0, col_in_indices) = valid;
 
     constexpr bool ForceUseTsm = (kNWarps0 != kNWarps) || (AtomLayoutQ != AtomLayoutP);
-    flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ, ForceUseTsm> softmax;
+    flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ,
+                               ForceUseTsm, kV4 && FloatKV && ACOMPUTE_VERSION >= 10500> softmax;
 
     Tensor acc_s = partition_fragment_C(tiled_mma_s, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
     Tensor tSrRowScale = make_tensor<float>(Int<kFusedSplitKVNorm ? decltype(size(acc_s))::value : 1>{});
@@ -522,7 +523,28 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
 
         auto sK_cvt = make_tensor(sK.data() + buf_idx * size(sK), layout(sK));
-        if constexpr (IsExtraFP4) {
+        if constexpr (RefinePV && ACOMPUTE_VERSION >= 10500) {
+            auto src = make_tensor(make_smem_ptr(reinterpret_cast<ElementKVCache*>(sK_cvt.data().get())),
+                                   typename KVCacheGmem::SmemLayoutKNopeFP8{});
+            auto packed = kvload_gmem.s2r_tile_copy_K_nope.get_thread_slice(tidx).partition_D(src);
+            auto output = kvload_gmem.r2s_tile_copy_K_nope.get_thread_slice(tidx).partition_D(sK_cvt);
+            // Read the whole FP8 row before expanding in place. Each warp owns four rows.
+            constexpr int groups = KVCacheGmem::kHeadDimNope / 64;
+            uint2 data[groups];
+            #pragma unroll
+            for (int j = groups - 1; j >= 0; --j) data[j] = recast<uint2>(packed(_, _, j))(0);
+            __syncwarp();
+            const uint64_t scales = static_cast<uint64_t>(tKrScale(0));
+            #pragma unroll
+            for (int j = groups - 1; j >= 0; --j) {
+                // Preserve the UE8M0 subnormal and NaN encodings when broadcasting the scale.
+                const uint32_t code = uint8_t(scales >> (8 * j));
+                const uint32_t bits = (code << 7) | (((code + 1u) >> 8) * 0x7fu) | (((256u - code) >> 8) << 6);
+                const auto scale = cutlass::platform::bit_cast<__ppu_bfloat162>(bits | (bits << 16));
+                recast<uint4>(output(_, _, j))(0) =
+                    flash::fp8_e4m3x8_to_scaled_bf16x8_bits_with_scale2(data[j], scale);
+            }
+        } else if constexpr (IsExtraFP4) {
             if (block_idx < ori_block_max) {
                 kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4, FloatKV>(
                     sK_cvt, sK_cvt, tKrScale);
@@ -551,6 +573,12 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                         params.real_heads == 64 && params.extra_topk <= 0 && ori_klen >= 2 && ori_klen <= 4;
         }
         auto sP_low = make_tensor(sK_double.data(), sP.layout());
+#else
+        constexpr bool refine_pv = RefinePV;
+        // Q's first K64 panel stays in registers. Reuse its storage for P - bf16(P).
+        static_assert(!RefinePV || (Kernel_traits::Is_Q_in_regs && !Kernel_traits::Share_Q_K_smem &&
+                                   Kernel_traits::KEEP_Q_NUM * 16 >= kBlockN));
+        auto sP_low = make_tensor(sQ.data(), sP.layout());
 #endif
 
         auto qk_softmax_fused = [&]() {
@@ -597,7 +625,6 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
             Tensor rS = flash::convert_type<Element>(acc_s);
             Tensor tSaS = smem_thr_copy_S.retile_S(rS);     // ((Atom,AtomNum), MMA_N, MMA_N)
             cute::copy(smem_tiled_copy_S, tSaS, tSsS);
-#if ACOMPUTE_VERSION == 10000
             if (refine_pv) {
                 #pragma unroll
                 for (int i = 0; i < size(acc_s); ++i) acc_s(i) -= float(rS(i));
@@ -605,7 +632,6 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 auto dst = smem_thr_copy_S.partition_D(sP_low);
                 cute::copy(smem_tiled_copy_S, smem_thr_copy_S.retile_S(low), dst);
             }
-#endif
         };
 
         if (warp_idx < kNWarps0) {
@@ -621,8 +647,22 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
 
         auto tOsVt_curr = make_tensor(tOsVt.data() + buf_idx * size(sK), layout(tOsVt));
-        flash::gemm(acc_o, tOrP, tOrVt, tOsP, tOsVt_curr, tiled_mma_o, smem_tiled_copy_P, smem_tiled_copy_V,
-                smem_thr_copy_P, smem_thr_copy_V);
+        if constexpr (RefinePV) {
+            auto src = smem_thr_copy_P.partition_S(make_mix_tensor_like(sP_low));
+            auto p = smem_thr_copy_P.retile_D(tOrP);
+            auto v = smem_thr_copy_V.retile_D(tOrVt);
+            #pragma unroll
+            for (int i = 0; i < size<2>(tOrP); ++i) {
+                cute::copy(smem_tiled_copy_P, tOsP(_, _, i), p(_, _, i));
+                cute::copy(smem_tiled_copy_V, tOsVt_curr(_, _, i), v(_, _, i));
+                cute::gemm(tiled_mma_o, tOrP(_, _, i), tOrVt(_, _, i), acc_o);
+                cute::copy(smem_tiled_copy_P, src(_, _, i), p(_, _, i));
+                cute::gemm(tiled_mma_o, tOrP(_, _, i), tOrVt(_, _, i), acc_o);
+            }
+        } else {
+            flash::gemm(acc_o, tOrP, tOrVt, tOsP, tOsVt_curr, tiled_mma_o, smem_tiled_copy_P, smem_tiled_copy_V,
+                        smem_thr_copy_P, smem_thr_copy_V);
+        }
 #if ACOMPUTE_VERSION == 10000
         if constexpr (kShortPV) {
             if (refine_pv) {
@@ -1134,7 +1174,7 @@ __forceinline__ __device__ void compute_attn_bf16_sparse_splitkv(
 
 template<typename Kernel_traits, bool IsFP8 = false, bool IsV41FP8 = false,
          bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN,
-         bool FloatKV = kDefaultV41FloatKv, bool V32Extra = false>
+         bool FloatKV = kDefaultV41FloatKv, bool V32Extra = false, bool RefinePV = false>
 __global__ void __launch_bounds__(Kernel_traits::kNThreads, 1, 1)
 flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) {
     constexpr int kBlockN = Kernel_traits::kBlockN;
@@ -1197,7 +1237,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
 
             if constexpr (IsFP8) {
                 compute_attn_fp8_sparse_splitkv<Kernel_traits, IsV41FP8, IsExtraFP4,
-                                                 V32Extra, false, FloatKV, V32Extra>(
+                                                 V32Extra, false, FloatKV, V32Extra, RefinePV && ACOMPUTE_VERSION >= 10500>(
                     params, batch_id, bidh, m_block, n_split_idx,
                     n_block_min, n_block_max, NoSplit, seqlen_k,
                     ori_block_max, extra_seqlen_k);
@@ -1255,6 +1295,12 @@ void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream,
             if (params.v41_float_kv != kDefaultV41FloatKv) {
                 kernel = &flash::flash_sparse_decode_fwd_kernel<
                     Kernel_traits, IsFP8, IsV41FP8, IsExtraFP4, MetadataBlockN, !kDefaultV41FloatKv>;
+            }
+        }
+        if constexpr (IsFP8 && !IsV41FP8 && Kernel_traits::kHeadDim == 512 && Kernel_traits::kBlockM == 64) {
+            if (params.ngroups == 64 && params.v41_float_kv && is_sm89_or_newer()) {
+                kernel = &flash::flash_sparse_decode_fwd_kernel<
+                    Kernel_traits, true, false, false, MetadataBlockN, true, false, true>;
             }
         }
         if constexpr (IsFP8 && Kernel_traits::kHeadDim == 576) {

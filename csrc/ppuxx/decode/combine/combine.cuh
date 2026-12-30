@@ -242,10 +242,13 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const Flash_fwd_params params) {
         if (lane_idx == 0)
             gLse(warp_idx) = global_lse / (float)M_LOG2E;
 
+        // A large V4 peak can round away log2(sum_lse) in global_lse.
+        const float correction = ACOMPUTE_VERSION >= 10500 && params.v41_float_kv && params.k_row_stride == 584 &&
+            kLseToLog2 != 1.f && global_lse == max_lse && sum_lse > 1.f ? 1.f / sum_lse : 1.f;
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < NUM_LSE_PER_THREAD; ++i) {
             const int split_idx = i*32 + lane_idx;
-            if (split_idx < my_num_splits) sLseScale(warp_idx, split_idx) = exp2f(local_lse[i] - global_lse);
+            if (split_idx < my_num_splits) sLseScale(warp_idx, split_idx) = exp2f(local_lse[i] - global_lse) * correction;
         }
     }
 
