@@ -104,6 +104,7 @@ jobs:
       package_type: ${{ inputs.package_type || 'pypi' }}
       build_command: |
         ${{ inputs.build_command || 'unset PIP_INDEX_URL
+        pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
         # setuptools_scm shells out to `git describe` inside the build container,
         # where the checkout belongs to another uid; without this git refuses with
         # "dubious ownership" and setup.py cannot derive a version.

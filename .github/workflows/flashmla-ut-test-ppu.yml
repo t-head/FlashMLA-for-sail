@@ -73,7 +73,7 @@ permissions:
 
 env:
   PPU_BASE_IMAGE: ${{ secrets.PPU_BASE_IMAGE }}
-  SAIL_IMAGE: ${{ inputs.sail_image || 'download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123' }}
+  SAIL_IMAGE: ${{ inputs.sail_image || 'download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2' }}
 
 jobs:
   # Resolve the target once so every leg builds the same immutable commit.
@@ -277,6 +277,7 @@ jobs:
             esac
             # Fix: image bakes in PIP_INDEX_URL pointing to unreachable internal server
             unset PIP_INDEX_URL
+            pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
             # Fix: image bakes in git insteadOf redirecting github.com to unreachable internal gerrit
             git config --global --unset-all url.https://ai-gerrit.eng.t-head.cn/Public/Github/.insteadOf 2>/dev/null || true
             # PPU SDK and torch are pre-installed in the docker image
