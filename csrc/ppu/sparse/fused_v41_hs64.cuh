@@ -231,7 +231,7 @@ struct FusedHs64Traits : Base {
             const auto* src0 = src + (col / 16) * (64 * 16) + row * 16 + col % 16;
             auto* dst0 = dst + paired_q_offset<64>(row, col);
             auto issue_atom = [](const typename T::InputT* source, typename T::InputT* destination) {
-                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(source),
                     *reinterpret_cast<cute::uint128_t*>(destination));
             };
@@ -246,7 +246,7 @@ struct FusedHs64Traits : Base {
             for (int chunk = tidx; chunk < 64 * (T::kHeadDim / 8); chunk += T::kQBarrierThreads) {
                 const int row = chunk % 64;
                 const int dim = (chunk / 64) * 8;
-                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + row * 16 + dim % 16),
                     *reinterpret_cast<cute::uint128_t*>(dst + q_offset(row, dim)));
             }
@@ -282,7 +282,7 @@ struct FusedHs64Traits : Base {
                 const int head = kFusedPackedFp4 ? paired_head : chunk % 64;
                 const int dim = kFusedPackedFp4
                     ? (chunk / 128) * 16 + (chunk % 2) * 8 : (chunk / 64) * 8;
-                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + head * 16 + dim % 16),
                     *reinterpret_cast<cute::uint128_t*>(dst + q_offset(head, dim)));
             }
@@ -310,7 +310,7 @@ struct FusedHs64Traits : Base {
                     #pragma unroll
                     for(int i = 0; i < 128; i += kCopyStep) {
                         const int dim = dim_begin + (kCoalesceQ ? i * 4 : i);
-                        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + copy_row * 16 + dim % 16),
                             *reinterpret_cast<cute::uint128_t*>(dst + q_offset(copy_row, dim)));
                     }

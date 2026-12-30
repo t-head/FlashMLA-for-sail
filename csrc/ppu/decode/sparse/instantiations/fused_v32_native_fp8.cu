@@ -129,7 +129,7 @@ __device__ __forceinline__ void issue_v32_k(
     // NoPE lands in its final swizzled tile. Only the FP32 scales and BF16
     // tail need extra storage until the in-place conversion.
     auto copy = [valid](const uint8_t* from, void* to) {
-        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(from),
             *reinterpret_cast<cute::uint128_t*>(to), valid);
     };
@@ -525,7 +525,7 @@ __device__ __forceinline__ void issue_raw_k(
     const E4M3* src = base + int64_t(index >= 0 ? index : 0) * p.stride_kv_s_kv;
     CUTE_UNROLL
     for (int dim = stripe; dim < V32HeadDim; dim += 64)
-        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(src + dim),
             *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)), index >= 0);
 }
@@ -708,12 +708,12 @@ __device__ __forceinline__ void v32_compact_attention(const CompactV32Params& p)
                     : reinterpret_cast<cute::uint128_t*>(&tail(row, dim - Prefix * 32));
                 if constexpr (LogicalHeads == BM && !runtime_heads) {
                     const auto* src = q_src + int64_t(row) * V32HeadDim + dim;
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t*>(src), *dst, true);
                 } else {
                     const bool valid = row < active_heads;
                     const auto* src = q_src + int64_t(valid ? row : 0) * V32HeadDim + dim;
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t*>(src), *dst, valid);
                 }
             }
@@ -1141,7 +1141,7 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
         const auto* src = static_cast<const E4M3*>(p.kv) + uint64_t(safe_id) * D + col;
         auto* dst = pK + slot_idx * KHalfTile + sKHalf.layout()(row_in_half, col);
         auto copy = [&](int j) {
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(src + j * 64),
                 *reinterpret_cast<cute::uint128_t*>(dst + j * 64 * KHalfRows), valid);
         };
@@ -1179,12 +1179,12 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
                     auto* qt = qt_ptr + pass * (64 * 64);
                     #pragma unroll 1
                     for (int j = 0; j < QPrefix / 2; ++j)
-                        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t*>(q_src + j * 64),
                             *reinterpret_cast<cute::uint128_t*>(qp + j * (64 * BM)));
                     CUTE_UNROLL
                     for (int j = 0; j < QTailDims / 64; ++j)
-                        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t*>(q_src + QPrefix * 32 + j * 64),
                             *reinterpret_cast<cute::uint128_t*>(qt + j * (64 * BM)));
                 }
@@ -1197,7 +1197,7 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
                     auto* dst = j < QPrefix / 2
                         ? qp_ptr + pass * (64 * 64) + j * (64 * BM)
                         : qt_ptr + pass * (64 * 64) + (j - QPrefix / 2) * (64 * BM);
-                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t*>(q_base + pass * (64 * D) + j * 64),
                         *reinterpret_cast<cute::uint128_t*>(dst));
                     if (++j == D / 64) { j = 0; ++pass; }
@@ -1239,7 +1239,7 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
                         for (int i = load_tid; i < p.topk / 4; i += RoleThreads) {
                             unsigned offset = (unsigned(i) & 1023u) * sizeof(uint128_t);
                             asm volatile("" : "+r"(offset));
-                            PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>::copy(
+                            PPU_CP_ASYNC_CACHEREADONLY<uint128_t>::copy(
                                 *reinterpret_cast<const uint128_t*>(src + offset),
                                 *reinterpret_cast<uint128_t*>(dst + offset));
                         }
@@ -1550,7 +1550,7 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
             const auto* src = static_cast<const E4M3*>(p.kv) + uint64_t(safe_id) * D + col;
             auto* dst = pK + slot_idx * KHalfTile + sKHalf.layout()(row_in_half, col);
             auto copy = [&](int j) {
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(src + j * 64),
                     *reinterpret_cast<cute::uint128_t*>(dst + j * 64 * KHalfRows), valid);
             };
@@ -1562,15 +1562,15 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
                 const int src_size = valid ? 16 : 0;
                 static_assert(D == 576 && KHalfRows == 64);
                 asm volatile(
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+0], [%1+0], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+4096], [%1+64], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+8192], [%1+128], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+12288], [%1+192], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+16384], [%1+256], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+20480], [%1+320], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+24576], [%1+384], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+28672], [%1+448], 16, %2; "
-                    "ppu.cp.async.cg.shared.global.LLC::128B [%0+32768], [%1+512], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+0], [%1+0], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+4096], [%1+64], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+8192], [%1+128], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+12288], [%1+192], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+16384], [%1+256], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+20480], [%1+320], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+24576], [%1+384], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+28672], [%1+448], 16, %2; "
+                    "ppu.cp.async" CUTE_PPU_CP_ASYNC_RO_MODIFIER ".shared.global.LLC::128B [%0+32768], [%1+512], 16, %2; "
                     :: "r"(dst_addr), "l"(src), "r"(src_size));
             }
         };
@@ -1710,7 +1710,7 @@ void v32_wide_kimi96_wi_kernel(V32Params p) {
                             for (int i = int(cold_ctid); i < nvec; i += RoleThreads) {
                                 unsigned offset = (unsigned(i) & 1023u) * sizeof(uint128_t);
                                 asm volatile("" : "+r"(offset));
-                                PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>::copy(
+                                PPU_CP_ASYNC_CACHEREADONLY<uint128_t>::copy(
                                     *reinterpret_cast<const uint128_t*>(src + offset),
                                     *reinterpret_cast<uint128_t*>(dst + offset));
                             }
@@ -1911,7 +1911,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
         auto* dst = reinterpret_cast<uint128_t*>(sIdx);
 #pragma unroll 1
         for (int i = tid; i < p.topk / 4; i += NTHR)
-            PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>::copy(src[i], dst[i]);
+            PPU_CP_ASYNC_CACHEREADONLY<uint128_t>::copy(src[i], dst[i]);
 #pragma unroll 1
         for (int i = p.topk + tid; i < tiles * BN; i += NTHR)
             sIdx[i] = -1;
@@ -1951,7 +1951,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
     const int cwp = wp % GatherWarps;
     const int gather_row = (lane / GatherLanes) * GatherWarps + cwp;
     const int gather_col = (lane % GatherLanes) * 16;
-    using GCopy = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>;
+    using GCopy = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>;
     auto issue_K_row = [&](int tile, int row, int col, E4M3* stage, const int* idx) {
         const int id = idx[tile * BN + row];
         const bool valid = unsigned(id) < unsigned(p.s_kv);
@@ -1991,7 +1991,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
     CUTE_UNROLL
     for (int dim = (tid / BM) * 16; dim < D; dim += (NTHR / BM) * 16) {
         const int row = tid % BM;
-        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(q + row * D + dim),
             *reinterpret_cast<cute::uint128_t*>(&sQTmp(row, dim)));
     }
@@ -2182,7 +2182,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
                 auto* q_smem = &sQNext(q_row, q_dim0);
                 CUTE_UNROLL
                 for (int k = 0; k < D / 64; ++k) {
-                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t*>(q_src + k * 64),
                         *reinterpret_cast<cute::uint128_t*>(q_smem + k * 64 * BM));
                 }
@@ -2222,7 +2222,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
                     auto* dst = reinterpret_cast<uint128_t*>(sIdx_next);
 #pragma unroll 1
                     for (int i = cold_gt; i < p.topk / 4; i += RoleThreads)
-                        PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>::copy(src[i], dst[i]);
+                        PPU_CP_ASYNC_CACHEREADONLY<uint128_t>::copy(src[i], dst[i]);
                     cp_async_fence();
                 } else {
 #pragma unroll 1
@@ -2323,7 +2323,7 @@ void v32_wide_h64_wi_kernel(V32Params p) {
                             const int nvec = p.topk / 4;
 #pragma unroll 1
                             for (int i = int(cold_ctid); i < nvec; i += RoleThreads)
-                                PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>::copy(src[i], dst[i]);
+                                PPU_CP_ASYNC_CACHEREADONLY<uint128_t>::copy(src[i], dst[i]);
                         } else {
                             const unsigned slow_ntok = unsigned(UNIF((token - grid) + cold_z));
                             const auto* next_ids = p.indices + int64_t(slow_ntok) * p.stride_indices_s_q;

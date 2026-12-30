@@ -748,7 +748,7 @@ __forceinline__ __device__ void launch_kv_pair_copy(
         : (START & ~1) * T::kBlockN * 64 + (row / 16) * 2048
             + (START & 1) * 1024 + (row % 16) * 64 + col;
     auto *dst = reinterpret_cast<cute::uint128_t*>(sK.data().get() + offset);
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(src[0], *dst, tiled_copy.pred);
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(src[0], *dst, tiled_copy.pred);
     if constexpr (START + 1 < END) {
         launch_kv_pair_copy<START + 1, END, T>(tiled_copy, gKV, sK, tidx);
     }

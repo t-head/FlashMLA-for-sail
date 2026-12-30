@@ -1002,11 +1002,11 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 auto& dst = *reinterpret_cast<cute::uint128_t *>(&sQt(r, g * 16));
                 if constexpr (WideH48 && !SkipDeadHeads) {
                     const bool valid = r < LogicalHeads;
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t *>(&gQt(valid ? r : 0, g * 16)), dst, valid);
                 } else {
                     // Q and full-width indices share one committed startup group.
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t *>(&gQt(r, g * 16)), dst);
                 }
             } else {
@@ -1072,7 +1072,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
             (reinterpret_cast<uintptr_t>(gIdx) & 15u) == 0;
         if (vector_indices) {
             for (int i = tid * 4; i < active_tiles * BN; i += NTHR * 4)
-                cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                cute::PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t *>(gIdx + i),
                     *reinterpret_cast<cute::uint128_t *>(sIdx + i));
         } else {
@@ -1198,12 +1198,12 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 CUTE_UNROLL
                 for (int j = 0; j < KSEGS; ++j) {
                     if (col0 + j * GATHER_WIDTH < DQK) {
-                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t *>(src0 + j * GATHER_WIDTH),
                             *reinterpret_cast<cute::uint128_t *>(
                                 kdst + kdst0 + j * GATHER_WIDTH * BN),
                             ok0);
-                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t *>(src1 + j * GATHER_WIDTH),
                             *reinterpret_cast<cute::uint128_t *>(
                                 kdst + kdst1 + j * GATHER_WIDTH * BN),
@@ -1226,7 +1226,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     CUTE_UNROLL
                     for (int j = 0; j < KSEGS; ++j)
                         if (col0 + j * GATHER_WIDTH < DQK)
-                            cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                            cute::PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                                 *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                                 *reinterpret_cast<cute::uint128_t *>(
                                     kdst + kdst0 + j * GATHER_WIDTH * BN));
@@ -1237,7 +1237,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                     CUTE_UNROLL
                     for (int j = 0; j < KSEGS; ++j)
                         if (col0 + j * GATHER_WIDTH < DQK)
-                            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                            cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                                 *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                                 *reinterpret_cast<cute::uint128_t *>(
                                     kdst + kdst0 + j * GATHER_WIDTH * BN),
@@ -1254,7 +1254,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM, DenseThreads, KeyTilePol
                 CUTE_UNROLL
                 for (int j = 0; j < KSEGS; ++j)
                     if (col0 + j * GATHER_WIDTH < DQK)
-                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                             *reinterpret_cast<cute::uint128_t *>(kdst + kdst0 + j * GATHER_WIDTH * BN),
                             ok);
@@ -2156,7 +2156,7 @@ struct Pipeline {
             CUTE_UNROLL
             for (int j = 0; j < (D + Width - 1) / Width; ++j) {
                 if (col + j * Width < D)
-                    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                         *reinterpret_cast<const uint128_t *>(src + j * Width),
                         *reinterpret_cast<uint128_t *>(dst + j * Width * N), valid);
             }
@@ -2250,7 +2250,7 @@ struct Pipeline {
                 CUTE_UNROLL
                 for (int j = 0; j < (D + GW - 1) / GW; j++)
                     if (col0 + j * GW < D)
-                        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                             *reinterpret_cast<const uint128_t *>(src + j * GW),
                             *reinterpret_cast<uint128_t *>(
                                 dst + (Policy::FullHeadTile ? j * GW * N

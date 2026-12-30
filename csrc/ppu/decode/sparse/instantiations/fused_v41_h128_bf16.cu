@@ -137,7 +137,7 @@ struct FusedRow : csa::Task {
         for (int i = 0; i < 16; ++i) {
             auto* base = i < 12 ? s.q + (i / 2) * 8192 : s.k + 16384 + ((i - 12) / 2) * 8192;
             auto* dst = base + head * 64 + ((col + (i & 1) * 32) ^ swizzle);
-            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(src + i * 4096),
                 *reinterpret_cast<cute::uint128_t*>(dst), true);
         }

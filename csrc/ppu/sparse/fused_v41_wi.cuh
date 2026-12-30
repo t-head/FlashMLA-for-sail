@@ -632,7 +632,7 @@ __forceinline__ __device__ void CacheSupplier::load(
                 : native_offset<T::kBlockN>(row, dim);
             if(!valid || (reinterpret_cast<uintptr_t>(bf16) & 15) == 0) {
                 const auto* source = valid ? bf16 + dim : static_cast<const typename T::InputT*>(p.kv);
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(source),
                     *reinterpret_cast<cute::uint128_t*>(dst + offset), valid);
             } else {
@@ -754,7 +754,7 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
                     : native_offset<T::kBlockM>(head, dim);
                 const auto* source = live
                     ? src + (dim / 16) * (p.real_heads * 16) + head * 16 + dim % 16 : src;
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(source),
                     *reinterpret_cast<cute::uint128_t*>(dst + offset), live);
             }
@@ -896,7 +896,7 @@ __forceinline__ __device__ int Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, P
                 const int offset = paired_q_offset<T::kBlockM>(head, dim);
                 const auto* source = live
                     ? src + (dim / 16) * (p.real_heads * 16) + head * 16 + dim % 16 : src;
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(source),
                     *reinterpret_cast<cute::uint128_t*>(dst + offset), live);
             }
