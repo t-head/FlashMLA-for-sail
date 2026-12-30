@@ -10,6 +10,7 @@ namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 struct FusedNativeDecodeParams : Flash_fwd_params {
     core_attn::Params fused;
     bool v4_csa = false;
+    bool v4_swa = false;
 };
 
 struct FusedNativeScheduler;
@@ -166,17 +167,168 @@ struct FusedRow : csa::Task {
     }
 
     __device__ __forceinline__ void store(Storage& s, const Lane& t, const float* sums, float* acc) const {
+        store_fp8_channel4096(reinterpret_cast<float2*>(s.prob), t, sums, acc, rope(), []() {});
+    }
+
+    template<int Rows>
+    static __device__ __forceinline__ void copy_aiu_swzl(void* dst, const void* src) {
+        const auto target = cute::cast_smem_ptr_to_uint(dst);
+        asm volatile(
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.swzl.b16"
+            " [%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;"
+            :: "r"(target), "l"(src), "r"(64), "r"(Rows), "r"(1),
+               "l"(uint64_t(128)), "l"(uint64_t(128 * Rows)), "r"(0) : "memory");
+    }
+
+    __device__ __forceinline__ void start_q_lo(csa::SwaStorage& s) const {
+        const int wp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+        if (wp < 7) {
+            const auto* src = static_cast<const uint8_t*>(q) + wp * 16384;
+            auto* dst = wp < 6 ? reinterpret_cast<uint8_t*>(s.q) + wp * 16384
+                               : reinterpret_cast<uint8_t*>(s.q_hi);
+            copy_aiu_swzl<128>(dst, src);
+        }
+        cute::cp_async_fence();
+    }
+
+    static __device__ __forceinline__ void start_q_hi_ptr(csa::SwaStorage& s, const void* q_ptr, int /*anchor*/ = 0) {
+        const int wp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+        if (wp == 7) {
+            const auto* src = static_cast<const uint8_t*>(q_ptr) + 112 * 1024;
+            auto* dst = reinterpret_cast<uint8_t*>(s.q_hi + 8192);
+            copy_aiu_swzl<128>(dst, src);
+        }
+        cute::cp_async_fence();
+    }
+
+    __device__ __forceinline__ void start_q_hi(csa::SwaStorage& s) const {
+        start_q_hi_ptr(s, q, token);
+    }
+
+    static __device__ __forceinline__ void prefetch_rope(const float* r, const Lane& t,
+                                                         float4& c0, float4& c1, float4& s0, float4& s1) {
+        const int slice = t.wg * 2 + int(t.lane >> 4);
+        c0 = __ldg(reinterpret_cast<const float4*>(r + slice * 8));
+        c1 = __ldg(reinterpret_cast<const float4*>(r + slice * 8 + 4));
+        s0 = __ldg(reinterpret_cast<const float4*>(r + 32 + slice * 8));
+        s1 = __ldg(reinterpret_cast<const float4*>(r + 32 + slice * 8 + 4));
+    }
+
+    static __device__ __forceinline__ void rotate_q_hi(csa::SwaStorage& s, const Lane& t,
+                                                       const float4& c0, const float4& c1,
+                                                       const float4& s0, const float4& s1) {
+        const int slice = t.wg * 2 + int(t.lane >> 4);
+        const float cs[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        const float sn[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+        const unsigned h = t.w * 16u + (t.lane & 15u);
+        const unsigned idx0 = unsigned(slice) * 256u + ((h * 2u) ^ ((h >> 2) & 7u));
+        const unsigned idx1 = idx0 ^ 1u;
+        auto* base = reinterpret_cast<uint4*>(s.q_hi + 8192);
+        uint4 raw0 = base[idx0];
+        uint4 raw1 = base[idx1];
+        unsigned* w0 = reinterpret_cast<unsigned*>(&raw0);
+        unsigned* w1 = reinterpret_cast<unsigned*>(&raw1);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const auto bf0 = cutlass::platform::bit_cast<__nv_bfloat162>(w0[j]);
+            const auto y0 = apply_rope(FLASH_MLA_BF1622FLOAT2(bf0), cs[j], sn[j]);
+            w0[j] = cutlass::platform::bit_cast<unsigned>(FLASH_MLA_FLOAT22BF162_RN(y0));
+            const auto bf1 = cutlass::platform::bit_cast<__nv_bfloat162>(w1[j]);
+            const auto y1 = apply_rope(FLASH_MLA_BF1622FLOAT2(bf1), cs[j + 4], sn[j + 4]);
+            w1[j] = cutlass::platform::bit_cast<unsigned>(FLASH_MLA_FLOAT22BF162_RN(y1));
+        }
+        base[idx0] = raw0;
+        base[idx1] = raw1;
+        t.sync();
+    }
+
+    template<class OnHiFree>
+    __device__ __forceinline__ void store_fp8_channel4096(float2* peaks, const Lane& t, const float* sums,
+                                                          float* acc, const float* r, OnHiFree on_hi_free) const {
         namespace paired = flashmla::dsa::paired;
-        const float* r = rope();
-        auto frag = paired::normalized_output<1>(acc, sums);
-        // The last PV may omit its CTA fence. Only reuse this warp pair's
-        // retired P slots after the denominator exchange.
-        auto* peaks = reinterpret_cast<float2*>(s.prob);
+        namespace fused = flashmla::fused_norm_rope_attn_rope_cast_fwd;
+        auto frag = paired::output_fragment(acc);
+        if (t.wg == 1) {
+            const float c_lane = __ldg(r + t.lane);
+            const float s_lane = -__ldg(r + 32 + t.lane);
+            #pragma unroll
+            for (int c = 24; c < 32; ++c) {
+                const int pair = (c - 24) * 4 + (t.lane & 3);
+                const float cv = __shfl_sync(0xffffffffu, c_lane, pair);
+                const float sv = __shfl_sync(0xffffffffu, s_lane, pair);
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const auto xy = apply_rope(make_float2(frag(0, g, c), frag(1, g, c)), cv, sv);
+                    frag(0, g, c) = xy.x;
+                    frag(1, g, c) = xy.y;
+                }
+            }
+        }
+        float peak[2];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
+            #pragma unroll
+            for (int c = 0; c < 32; c += 2) {
+                h0 = fmaxf(h0, fabsf(frag(0, g, c)));
+                h1 = fmaxf(h1, fabsf(frag(1, g, c)));
+                h2 = fmaxf(h2, fabsf(frag(0, g, c + 1)));
+                h3 = fmaxf(h3, fabsf(frag(1, g, c + 1)));
+            }
+            const float lp = fmaxf(1e-4f, fmaxf(fmaxf(h0, h1), fmaxf(h2, h3)) * sums[g]);
+            peak[g] = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(lp)));
+        }
         const int warp = t.tid / 32;
-        paired::store_channel4096(frag, t, t.wg, peaks + warp * 64, peaks + (warp ^ 8) * 64,
-            *params, int64_t(token) * 16 + 2 * t.w,
-            [=](float2 x, int pair) { return apply_rope(x, r[pair], -r[pair + 32]); },
-            [](float x, float y) { return fp8_pair_from_float(x, y); });
+        if (t.lane == 0) peaks[warp * 64] = make_float2(peak[0], peak[1]);
+        t.sync();
+        const auto other = peaks[(warp ^ 8) * 64];
+        __ppu_sched_bound();
+        on_hi_free();
+        __ppu_sched_bound();
+        const int64_t first_group = int64_t(token) * 16 + 2 * t.w;
+        auto* dst = reinterpret_cast<uint2*>(params->out_fp8) + first_group * 512 + t.wg * 256;
+        const float scale0 = fused::output::quant_scale(
+            fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8);
+        const float scale1 = fused::output::quant_scale(
+            fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8);
+        if (t.wg == 0 && t.lane == 0) {
+            *reinterpret_cast<uint2*>(params->out_sf + first_group) =
+                make_uint2(__float_as_uint(scale0), __float_as_uint(scale1));
+        }
+        const float eff_inv[2] = {sums[0] * __fdividef(1.f, scale0), sums[1] * __fdividef(1.f, scale1)};
+        const bool odd = (t.lane & 1u) != 0u;
+        const bool hi2 = (t.lane & 2u) != 0u;
+        const uint32_t prmt_sel = odd ? 0x3276u : 0x5410u;
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            auto* dst_g = dst + g * 512;
+            const float inv = eff_inv[g];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                __ppu_sched_bound();
+                const uint32_t p0 = fp8_pair_from_float(frag(0, g, k * 4 + 0) * inv, frag(1, g, k * 4 + 0) * inv);
+                const uint32_t p1 = fp8_pair_from_float(frag(0, g, k * 4 + 1) * inv, frag(1, g, k * 4 + 1) * inv);
+                const uint32_t p2 = fp8_pair_from_float(frag(0, g, k * 4 + 2) * inv, frag(1, g, k * 4 + 2) * inv);
+                const uint32_t p3 = fp8_pair_from_float(frag(0, g, k * 4 + 3) * inv, frag(1, g, k * 4 + 3) * inv);
+                const uint32_t a = p0 | (p1 << 16);
+                const uint32_t b = p2 | (p3 << 16);
+                const uint32_t a1 = __shfl_xor_sync(0xffffffffu, a, 1);
+                const uint32_t b1 = __shfl_xor_sync(0xffffffffu, b, 1);
+                const uint32_t lo = __byte_perm(a, a1, prmt_sel);
+                const uint32_t hi = __byte_perm(b, b1, prmt_sel);
+                const uint32_t recv = __shfl_xor_sync(0xffffffffu, hi2 ? lo : hi, 2);
+                const uint2 packed = make_uint2(hi2 ? recv : lo, hi2 ? hi : recv);
+                dst_g[unsigned(k * 32) + t.lane] = packed;
+            }
+        }
+    }
+
+    template<class OnHiFree>
+    __device__ __forceinline__ void store_swa(csa::SwaStorage& s, const Lane& t, const float* sums,
+                                              float* acc, const float* r, OnHiFree on_hi_free) const {
+        // Place peaks in the upper 12 KiB of s.q_hi+8192 (disjoint from s.stats[0..1023]
+        // and from s.q_hi[0..8191], which start_q_lo already preloads for the next row).
+        store_fp8_channel4096(s.peaks, t, sums, acc, r, on_hi_free);
     }
 };
 #endif
@@ -191,6 +343,18 @@ struct FusedNativeScheduler {
             return;
         }
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        if (p.v4_swa) {
+            const int ctas = int(gridDim.z);
+            const int cta = int(blockIdx.z);
+            const int per = p.b / ctas;
+            const int rem = p.b % ctas;
+            const int begin = cta * per + min(cta, rem);
+            const int end = begin + per + (cta < rem);
+            csa::run_swa_range<FusedRow>(begin, end, [&](int tok) {
+                return FusedRow{csa::swa_row_task(p, tok, 0), &p.fused, tok};
+            });
+            return;
+        }
         const int token = blockIdx.z;
         if (p.v4_csa) {
             const FusedRow row{csa::row_task(p, token, 0), &p.fused, token};
@@ -226,6 +390,12 @@ bool run_fused_norm_rope_attn_rope_cast_decode_native_wi_impl(
             p.num_sm_parts = p.b;
             // Output strides here count BF16 units, even for FP8 storage.
             p.v4_csa = csa::grid_size(p, 256) != 0;
+            if (!p.v4_csa) {
+                if (const int swa_ctas = csa::swa_grid_size(p, 256, 1)) {
+                    p.v4_swa = true;
+                    p.num_sm_parts = swa_ctas;
+                }
+            }
             flashmla::dsa::v41::launch_sparse_decode_wg_v41_main<T>(p, params.stream);
             return true;
         }

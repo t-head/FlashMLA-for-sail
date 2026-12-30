@@ -832,7 +832,7 @@ sparse_attn_decode_interface(
         !params.extra_topk_len_ptr && (params.q_orig == 4 || params.q_orig == 5) &&
         params.b >= 2 * v40_cores;
     const bool use_v40_head_split = v40_wg && ngroups == 64 &&
-        (topk == 128 || (topk == 256 && extra_indices)) &&
+        (topk == 128 || topk == 256) &&
         queries > 0 && queries <= 65535 &&
         (params.topk_len_ptr || params.extra_topk_len_ptr || fixed_mtp) &&
         q.is_contiguous() && params.scale_softmax > 0.f && params.scale_softmax <= 1.f &&

@@ -3483,7 +3483,7 @@ __device__ __forceinline__ void publish(Element *dst, const Lane &t, const Packe
     }
 }
 
-template<bool Pro, class Params>
+template<bool Pro, class T, class Params>
 __device__ __forceinline__ void mainloop(const Params &p, Plan &s, const Lane &t, float (&acc)[16][8],
                                          float (&maximum)[2], float (&sum)[2], int main_steps, int extra_len) {
     const int active_steps = main_steps + (extra_len + Plan::kTokens - 1) / Plan::kTokens;
@@ -3491,18 +3491,36 @@ __device__ __forceinline__ void mainloop(const Params &p, Plan &s, const Lane &t
     const auto *main = static_cast<const unsigned *>(p.k_ptr);
     const auto *extra = static_cast<const unsigned *>(p.extra_k_ptr);
     auto *kv = s.tiles + Plan::kQPrefix;
-    auto next = fetch(main, s.first[32 + t.row], t.lane & 7);
+    // Overlap K0+K1 global loads + publish_first(K0 -> kv[1]) with Q (64 KiB) cp.async!
+    // Issue K0 (first) BEFORE K1 (next) so FIFO vldcnt lets publish_first(K0) run
+    // without waiting for K1 to return from DRAM.
     const auto first = fetch(main, s.first[t.row], t.lane & 7);
-    auto publish_first = [&](auto normalize) {
-        cute::for_each(cute::make_seq<8>{}, [&](auto i) {
-            publish<decltype(i)::value, decltype(normalize)::value>(kv + Plan::kBank, t, first);
-        });
-    };
-    if (__builtin_expect(paired::needs_normalization(first.scale), false))
-        publish_first(std::true_type{});
-    else
-        publish_first(std::false_type{});
+    auto next = fetch(main_steps > 1 ? main : extra,
+                      active_steps > 1 ? s.first[32 + t.row] : make_int2(-1, 0),
+                      t.lane & 7);
+    {
+        auto publish_first = [&](auto normalize) {
+            cute::for_each(cute::make_seq<8>{}, [&](auto i) {
+                publish<decltype(i)::value, decltype(normalize)::value>(kv + Plan::kBank, t, first);
+            });
+        };
+        if (__builtin_expect(paired::needs_normalization(first.scale), false))
+            publish_first(std::true_type{});
+        else
+            publish_first(std::false_type{});
+    }
+    cute::cp_async_wait<0>();
     __syncthreads();
+    if (p.token_positions) {
+        // Partner warps (group=0,1 with same m) rotate their own 16 heads (t.m*16..t.m*16+15)
+        // and synchronize via a 64-thread partner barrier t.sync() before loading resident[0..7],
+        // keeping resident[0..7] unfragmented (0 register copies in mainloop, 128 SRegs)!
+        const int rot_head = t.head + 8 * t.group;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            rotate_query<T>(s.tiles, s.rope, rot_head, (t.lane & 3) * 16 + i * 8);
+        t.sync();
+    }
     // Copy the last 128 columns of Q out before reusing their bank for K/V.
     uint4 resident[8];
     const uint32_t q_base = matrix_base(s.tiles) + t.m * 128;
@@ -3543,10 +3561,24 @@ __device__ __forceinline__ void mainloop(const Params &p, Plan &s, const Lane &t
                 load_qk(j + 4);
             });
         };
-        if (__builtin_expect(__any_sync(full, paired::needs_normalization(next.scale)), false))
-            qk_first(std::true_type{});
-        else
-            qk_first(std::false_type{});
+        if constexpr (!Pro) {
+            if (step + 1 >= active_steps) {
+                cute::for_each(cute::make_seq<interleaved>{}, [&](auto index) {
+                    constexpr int j = decltype(index)::value;
+                    bf16_mma(scores, q[j % 4], k[j % 4]);
+                    load_qk(j + 4);
+                });
+            } else if (__builtin_expect(__any_sync(full, paired::needs_normalization(next.scale)), false)) {
+                qk_first(std::true_type{});
+            } else {
+                qk_first(std::false_type{});
+            }
+        } else {
+            if (__builtin_expect(__any_sync(full, paired::needs_normalization(next.scale)), false))
+                qk_first(std::true_type{});
+            else
+                qk_first(std::false_type{});
+        }
         #pragma unroll
         for (int j = interleaved; j < 32; ++j) {
             if (j < 24)
@@ -3644,32 +3676,120 @@ __device__ __forceinline__ void store(const Params &p, int query, const Lane &t,
         if (t.group == 1 && (t.lane & 3) == 0) s.stats[t.head + 8 * g] = sum[g];
     }
     t.sync();
-    float unused;
-    #pragma unroll
-    for (int g = 0; g < 2; ++g)
-        write_head_normalizer<false, true, false>(p, query, maximum[g], sum[g], s.stats,
-            s.stats + kRows, t.head + 8 * g, t.group, t.lane, unused);
+    auto frag = paired::output_fragment(&acc[0][0]);
+    if (t.group == 0) {
+        float unused;
+        #pragma unroll
+        for (int g = 0; g < 2; ++g)
+            write_head_normalizer<false, true, false>(p, query, maximum[g], sum[g], s.stats,
+                s.stats + kRows, t.head + 8 * g, 0, t.lane, unused);
+    } else if (p.token_positions) {
+        // Overlap group==1 inverse O-RoPE with group==0 write_head_normalizer (linear in inv_sum).
+        #pragma unroll
+        for (int c = 24; c < 32; ++c) {
+            const int pair = (c - 24) * 4 + (t.lane & 3);
+            const float cos_v = s.rope[pair];
+            const float sin_v = -s.rope[pair + 32];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const auto xy = splitkv::apply_rope(make_float2(frag(0, g, c), frag(1, g, c)), cos_v, sin_v);
+                frag(0, g, c) = xy.x;
+                frag(1, g, c) = xy.y;
+            }
+        }
+    }
     t.sync();
 
-    auto out = paired::normalized_output<8>(&acc[0][0], s.stats + kRows + t.head);
+    const float inv_sum[2] = {s.stats[kRows + t.head], s.stats[kRows + t.head + 8]};
     if (!p.token_positions) {
-        auto *dst = static_cast<__ppu_bfloat162 *>(p.o_ptr) + int64_t(query) * p.o_batch_stride / 2;
+        auto *dst = reinterpret_cast<uint32_t *>(
+            static_cast<Element *>(p.o_ptr) + int64_t(query) * p.o_batch_stride);
+        const int base_word = t.head * 256 + t.group * 128 + (t.lane & 3) * 4;
         #pragma unroll
         for (int g = 0; g < 2; ++g) {
-            const int head = t.head + 8 * g;
+            const float inv = inv_sum[g];
             #pragma unroll
-            for (int c = 0; c < 32; ++c) {
-                const int pair = t.group * 128 + c * 4 + (t.lane & 3);
-                dst[head * 256 + pair] = FLASH_MLA_FLOAT22BF162_RN(make_float2(out(0, g, c), out(1, g, c)));
+            for (int k = 0; k < 8; ++k) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+                __ppu_sched_bound();
+#endif
+                uint32_t v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = k * 4 + j;
+                    const auto bf2 = FLASH_MLA_FLOAT22BF162_RN(
+                        make_float2(frag(0, g, c) * inv, frag(1, g, c) * inv));
+                    v[j] = cutlass::platform::bit_cast<uint32_t>(bf2);
+                }
+                paired::transpose4_lane(v, t.lane);
+                *reinterpret_cast<uint4 *>(dst + base_word + g * 2048 + k * 16) =
+                    make_uint4(v[0], v[1], v[2], v[3]);
             }
         }
         return;
     }
-    auto* peaks = reinterpret_cast<float2*>(s.stats + 2 * kRows);
-    paired::store_channel4096(out, t, t.group, peaks + t.warp, peaks + (t.warp ^ 4),
-        p, unsigned(query) * 8 + 2 * t.m,
-        [&](float2 x, int pair) { return splitkv::apply_rope(x, s.rope[pair], -s.rope[pair + 32]); },
-        [](float x, float y) { return splitkv::fp8_pair_from_float(x, y); });
+    float peak[2];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        float hmax = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 32; ++c)
+            hmax = fmaxf(hmax, fmaxf(fabsf(frag(0, g, c)), fabsf(frag(1, g, c))));
+        float lp = fmaxf(1e-4f, hmax * inv_sum[g]);
+        lp = fmaxf(lp, __shfl_xor_sync(full, lp, 1));
+        lp = fmaxf(lp, __shfl_xor_sync(full, lp, 2));
+        lp = fmaxf(lp, __shfl_xor_sync(full, lp, 4));
+        lp = fmaxf(lp, __shfl_xor_sync(full, lp, 8));
+        lp = fmaxf(lp, __shfl_xor_sync(full, lp, 16));
+        peak[g] = lp;
+    }
+    auto *peaks = reinterpret_cast<float2 *>(s.stats + 2 * kRows);
+    if (t.lane == 0) peaks[t.warp] = make_float2(peak[0], peak[1]);
+    t.sync();
+    const float2 other = peaks[t.warp ^ 4];
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    __ppu_sched_bound();
+#endif
+    const unsigned first_group = unsigned(query) * 8 + 2 * t.m;
+    auto *dst = reinterpret_cast<uint16_t *>(p.out_fp8) + first_group * 2048;
+    const int head_off = (t.lane / 4) * 16 + (t.lane & 3) * 4;
+    const float scale0 = fused::output::quant_scale(
+        fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8);
+    const float scale1 = fused::output::quant_scale(
+        fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8);
+    if (t.group == 0 && t.lane == 0) {
+        *reinterpret_cast<uint2 *>(p.out_sf + first_group) =
+            make_uint2(__float_as_uint(scale0), __float_as_uint(scale1));
+    }
+    const float inv[2] = {__fdividef(inv_sum[0], scale0), __fdividef(inv_sum[1], scale1)};
+    // Pack g=0 (lo16) and g=1 (hi16) FP8 pairs into one 32-bit word before transpose4_lane
+    // to halve shuffles (64->32), halve csel (192->96), and eliminate u16->u32 zero-extends!
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        __ppu_sched_bound();
+#endif
+        uint32_t w[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = k * 4 + j;
+            uint32_t packed;
+            asm("{ .reg .b16 lo, hi; "
+                "ppu.cvt.rtte.satfinite.e4m3x2.f32 lo, %1, %2; "
+                "ppu.cvt.rtte.satfinite.e4m3x2.f32 hi, %3, %4; "
+                "ppu.mov.b32 %0, {lo, hi}; }"
+                : "=r"(packed)
+                : "f"(frag(1, 0, c) * inv[0]), "f"(frag(0, 0, c) * inv[0]),
+                  "f"(frag(1, 1, c) * inv[1]), "f"(frag(0, 1, c) * inv[1]));
+            w[j] = packed;
+        }
+        paired::transpose4_lane(w, t.lane);
+        const uint2 out0 = make_uint2(__byte_perm(w[0], w[1], 0x5410u), __byte_perm(w[2], w[3], 0x5410u));
+        const uint2 out1 = make_uint2(__byte_perm(w[0], w[1], 0x7632u), __byte_perm(w[2], w[3], 0x7632u));
+        const int off = (t.group * 8 + k) * 128 + head_off;
+        *reinterpret_cast<uint2 *>(dst + off) = out0;
+        *reinterpret_cast<uint2 *>(dst + 2048 + off) = out1;
+    }
 }
 } // namespace k32
 
@@ -3682,57 +3802,73 @@ __device__ __forceinline__ void run_query_k32(const typename T::FusedParams &p, 
         ? __ldg(p.indices_ptr + int64_t(query) * p.indices_batch_stride + t.tid) : -1;
     const int batch = query / p.q_orig;
     const int len = p.topk_len_ptr ? __ldg(p.topk_len_ptr + batch) : p.topk;
-    const int extra = p.extra_topk_len_ptr ? __ldg(p.extra_topk_len_ptr + batch) : p.extra_topk;
+    const bool has_extra = p.extra_topk > 0;
+    const int extra = has_extra ? (p.extra_topk_len_ptr ? __ldg(p.extra_topk_len_ptr + batch) : p.extra_topk) : 0;
     const bool plain = !p.token_positions;
-    // Cover the existing HeadSplit Q layout in two 256-thread passes.
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int tid = t.tid + pass * T::NUM_THREADS;
-        if (plain) {
-            stage_plain_q<T>(p, query, s.tiles, tid, kHeadDim);
-        } else {
-            stage_query<T, true, false>(p, query, s.tiles, s.rope, tid, (tid / 2) & 63,
-                (tid / 128) * 16 + (tid & 1) * 8, nullptr, nullptr, false);
+    // Stage ALL 64 KiB of Q FIRST (without stalling on token_positions!), then RoPE, then single commit.
+    if (plain) {
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass)
+            stage_plain_q<T>(p, query, s.tiles, t.tid + pass * T::NUM_THREADS, kHeadDim);
+    } else {
+        const auto *q = reinterpret_cast<const Element *>(p.q_ptr) + int64_t(query) * p.stride_q_s_q;
+        const int q_head = (t.tid >> 1) & 63;
+        const int sub_lo = (t.tid >> 7) * 16 + (t.tid & 1) * 8;
+        auto *out_lo = s.tiles + T::q_offset(q_head, sub_lo);
+        auto *out_hi = s.tiles + T::q_offset(q_head, sub_lo + 32);
+        const auto *in_base = q + t.tid * 8;
+        #pragma unroll
+        for (int cube = 0; cube < kHeadDim / 64; ++cube) {
+            const int off = cube * (kRows * 64);
+            copy_async<7>(out_lo + off, in_base + off);
+            copy_async<7>(out_hi + off, in_base + off + 2048);
+        }
+        if (t.tid < 64) {
+            const int pos = __ldg(p.token_positions + query);
+            const auto *rope = p.cos_sin_cache + int64_t(pos) * 64;
+            if ((reinterpret_cast<uintptr_t>(rope) & 15) == 0) {
+                if (t.tid < 16) copy_async<1>(s.rope + 4 * t.tid, rope + 4 * t.tid);
+            } else {
+                s.rope[t.tid] = __ldg(rope + t.tid);
+            }
         }
     }
-    if (plain) {
-        cute::cp_async_fence();
-    }
-    const auto *extra_ids = p.extra_indices_ptr + int64_t(query) * p.extra_indices_batch_stride;
-    int tokens[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int slot = t.tid + i * T::NUM_THREADS;
-        tokens[i] = slot < p.extra_topk ? __ldg(extra_ids + slot) : -1;
-    }
-    // Keep a partial main tile separate from the extra pool, including ragged queries.
-    const int main_steps = p.topk == 128 ? 4 : (min(max(len, 128), 256) + 31) / 32;
-    if (p.topk == 128)
-        k32::prepare<128>(s, 0, token, t.tid, 128, len, p.num_blocks * 128);
+    FLASH_MLA_PIPE_COMMIT();
+
+    const int clamped_len = min(max(len, 0), p.topk);
+    const int main_steps = !has_extra
+        ? max(1, (clamped_len + 31) / 32)
+        : (p.topk == 128 ? 4 : (min(max(len, 128), 256) + 31) / 32);
+    if (p.page_block_size == 128)
+        k32::prepare<128>(s, 0, token, t.tid, max(64, main_steps * 32), clamped_len, p.num_blocks * 128);
     else
-        k32::prepare<256>(s, 0, token, t.tid, main_steps * 32, len, p.num_blocks * 256);
-    const int extra_len = min(max(extra, 0), p.extra_topk);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int slot = t.tid + i * T::NUM_THREADS;
-        if (p.extra_page_block_size == 2)
-            k32::prepare<2>(s, main_steps * 32, tokens[i], slot, p.extra_topk, extra_len, p.extra_num_blocks * 2);
-        else
-            k32::prepare<64>(s, main_steps * 32, tokens[i], slot, p.extra_topk, extra_len, p.extra_num_blocks * 64);
-    }
-    cute::cp_async_wait<0>();
-    __syncthreads();
-    if (!plain) {
+        k32::prepare<256>(s, 0, token, t.tid, max(64, main_steps * 32), clamped_len, p.num_blocks * 256);
+    int extra_len = 0;
+    if (has_extra) {
+        const auto *extra_ids = p.extra_indices_ptr + int64_t(query) * p.extra_indices_batch_stride;
+        int tokens[4];
         #pragma unroll
-        for (int i = 0; i < 2; ++i)
-            rotate_query<T>(s.tiles, s.rope, t.tid / 4, (t.tid & 3) * 16 + i * 8);
+        for (int i = 0; i < 4; ++i) {
+            const int slot = t.tid + i * T::NUM_THREADS;
+            tokens[i] = slot < p.extra_topk ? __ldg(extra_ids + slot) : -1;
+        }
+        extra_len = min(max(extra, 0), p.extra_topk);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int slot = t.tid + i * T::NUM_THREADS;
+            if (p.extra_page_block_size == 2)
+                k32::prepare<2>(s, main_steps * 32, tokens[i], slot, p.extra_topk, extra_len, p.extra_num_blocks * 2);
+            else
+                k32::prepare<64>(s, main_steps * 32, tokens[i], slot, p.extra_topk, extra_len, p.extra_num_blocks * 64);
+        }
     }
+    hs64_scoped_barrier_sync<Hs64BarrierScope::Shared>(0, T::NUM_THREADS);
     alignas(16) float acc[16][8] = {};
     float maximum[2] = {kInitialCenter, kInitialCenter}, sum[2] = {};
     if (p.extra_topk > 512)
-        k32::mainloop<true>(p, s, t, acc, maximum, sum, main_steps, extra_len);
+        k32::mainloop<true, T>(p, s, t, acc, maximum, sum, main_steps, extra_len);
     else
-        k32::mainloop<false>(p, s, t, acc, maximum, sum, main_steps, extra_len);
+        k32::mainloop<false, T>(p, s, t, acc, maximum, sum, main_steps, extra_len);
     k32::store(p, query, t, s, acc, maximum, sum);
 }
 
@@ -4024,6 +4160,36 @@ struct V4Hs64K32 : V4Hs64WithExtra {
             p.k_ptr && p.extra_k_ptr && p.indices_ptr && p.extra_indices_ptr && p.q_orig > 0 &&
             p.q_row_stride == 512 && p.q_batch_stride == 64 * 512 && (alignment & 15) == 0 &&
             p.b >= 8 * kFusedHs64PackedSmCount<89> && p.b <= 65535 && p.b == grid_rows && packed;
+    }
+
+    static bool supports_swa(const FusedParams &p) {
+        if (p.extra_topk > 0 || (p.topk != 128 && p.topk != 256) ||
+            (p.page_block_size != 128 && p.page_block_size != 256) ||
+            p.k_row_stride != 584)
+            return false;
+        const int main_pitch = p.page_block_size * 585;
+        if (p.k_batch_stride != main_pitch ||
+            p.num_blocks <= 0 || p.num_blocks > INT_MAX / (main_pitch / 4) ||
+            !p.k_ptr || !p.indices_ptr || p.q_orig <= 0 ||
+            p.b < 1 || p.b > 65535 ||
+            (p.topk == 128 && p.b <= kFusedHs64PackedSmCount<89>))
+            return false;
+        const auto alignment = reinterpret_cast<uintptr_t>(p.q_ptr) |
+            reinterpret_cast<uintptr_t>(p.k_ptr);
+        if ((alignment & 15) != 0) return false;
+        if (p.token_positions) {
+            return p.output_format == OutputFormat::FP8 && !p.enable_q_norm && p.cos_sin_cache &&
+                p.out_sf && p.stride_out_sf_token == 8 && p.stride_out_sf_group == 1 &&
+                p.stride_out_sf_word == 1 && (p.stride_q_s_q % 8) == 0 &&
+                (reinterpret_cast<uintptr_t>(p.out_fp8) & 15) == 0;
+        }
+        return p.q_row_stride == 512 && p.o_row_stride == 512 &&
+            (p.q_batch_stride % 8) == 0 && (p.o_batch_stride % 8) == 0 &&
+            (reinterpret_cast<uintptr_t>(p.o_ptr) & 15) == 0;
+    }
+
+    static int swa_grid_rows(const FusedParams &p) {
+        return p.b;
     }
 };
 
@@ -5191,14 +5357,20 @@ static bool try_shared_fp8_decode(const Params& p);
 bool try_fused_decode_hs64_head_split_wi(const Params& p, bool extra_fp4) {
     if (p.cache_bytes == 584) {
         if (p.num_blocks <= 0 || (p.extra_topk > 0 && p.extra_num_blocks <= 0)) return false;
-        if (p.extra_topk <= 0 && p.topk <= 128) {
-            using Packed = FusedHs64PackedTraits<false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Flat,
-                                                89, true, true, false, false>;
-            using T = FusedHs64HeadSplitWiTraits<Packed, true, false, false, false>;
+        if (p.extra_topk <= 0 && (p.topk <= 128 || p.topk == 256)) {
             auto params = make_fused_hs64_decode_params<false>(OutputParams<true>{p});
             params.k_row_stride = p.cache_bytes;
-            launch_fused_hs64_wi<T>(params, params.b, p.stream);
-            return true;
+            if (V4Hs64K32::supports_swa(params)) {
+                launch_fused_hs64_wi<V4Hs64K32>(params, V4Hs64K32::swa_grid_rows(params), p.stream);
+                return true;
+            }
+            if (p.topk <= 128) {
+                using Packed = FusedHs64PackedTraits<false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Flat,
+                                                    89, true, true, false, false>;
+                using T = FusedHs64HeadSplitWiTraits<Packed, true, false, false, false>;
+                launch_fused_hs64_wi<T>(params, params.b, p.stream);
+                return true;
+            }
         }
         return launch_fused_hs64_head_split_wi<true, false, false, false>(p);
     }
@@ -5313,8 +5485,26 @@ static void launch_v40_head_split(const Flash_fwd_params& p, hggcStream_t stream
 
 void run_v40_head_split(const Flash_fwd_params& p, hggcStream_t stream) {
     const bool extra = p.extra_topk > 0;
-    if (!extra && p.topk <= 128) launch_v40_head_split<true>(p, stream);
-    else launch_v40_head_split<false>(p, stream);
+    if (!extra && (p.topk <= 128 || p.topk == 256)) {
+        typename wi::V4Hs64K32::FusedParams view{};
+        static_cast<Flash_fwd_params&>(view) = p;
+        view.b *= p.q_orig;
+        view.seqlen_q = 64;
+        if (p.q_orig > 1) {
+            view.q_batch_stride = 64 * p.q_row_stride;
+            view.o_batch_stride = 64 * p.o_row_stride;
+            view.indices_batch_stride = p.indices_row_stride;
+        }
+        if (wi::V4Hs64K32::supports_swa(view)) {
+            wi::launch_fused_hs64_wi<wi::V4Hs64K32>(view, wi::V4Hs64K32::swa_grid_rows(view), stream);
+            return;
+        }
+        if (p.topk <= 128) {
+            launch_v40_head_split<true>(p, stream);
+            return;
+        }
+    }
+    launch_v40_head_split<false>(p, stream);
 }
 
 // Share the paired-warp PV layout across plain, BF16, block32 and channelwise stores.
