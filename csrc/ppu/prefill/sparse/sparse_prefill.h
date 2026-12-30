@@ -48,7 +48,7 @@ __forceinline__ __device__ void copy_paired_k(
     const int row = tid / 8;
     const int col = ((tid % 8) ^ (row % 8)) * 8;
     auto* destination = reinterpret_cast<Vector*>(base + paired_k_offset<Rows>(Tile, row, col));
-    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<Vector>::copy(word[0], *destination, valid);
+    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<Vector>::copy(word[0], *destination, valid);
     if constexpr (Tile + 1 < End) {
         copy_paired_k<Rows, Tile + 1, End>(source, base, tid, valid);
     }

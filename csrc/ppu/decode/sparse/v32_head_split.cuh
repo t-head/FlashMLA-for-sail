@@ -33,7 +33,7 @@ __device__ __forceinline__ void stage_v32_bf16_q_async(const cutlass::bfloat16_t
     for (int tile = 0; tile < 9; ++tile) {
         const auto* s = src + tile * 64;
         auto* d = sQ + wi::FusedHs64V32SwaK128Traits::q_offset(head, tile * 64 + dim);
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(*reinterpret_cast<const cute::uint128_t*>(s),
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(*reinterpret_cast<const cute::uint128_t*>(s),
                                                               *reinterpret_cast<cute::uint128_t*>(d), live);
     }
     FLASH_MLA_PIPE_COMMIT();
@@ -105,7 +105,7 @@ struct Panel {
         off = kv_pair_offset(r, lane);
         auto stage = [&](uint4* d, int k) {
             auto* s = reinterpret_cast<const cute::uint128_t*>(ptr + k);
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *s, *reinterpret_cast<cute::uint128_t*>(d), ok);
         };
 #pragma unroll
@@ -155,7 +155,7 @@ __device__ __forceinline__ void load_fused_q(const wi::FusedHs64Params<true>& p,
         const auto* s = src + tile * 4 * (q_heads * 16);
         auto* d = sQ + (Heads == 128 ? tile * 128 * 64 + head * 64 + (dim ^ ((head & 7) << 3))
                                       : wi::FusedHs64V32SwaK128Traits::q_offset(head, tile * 64 + dim));
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(s),
             *reinterpret_cast<cute::uint128_t*>(d), true);
     }
@@ -179,7 +179,7 @@ __device__ __forceinline__ void load_fused_q(const wi::FusedHs64Params<true>& p,
         }
         *reinterpret_cast<uint4*>(d8) = *reinterpret_cast<const uint4*>(rotated);
     } else {
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(s8),
             *reinterpret_cast<cute::uint128_t*>(d8), true);
     }

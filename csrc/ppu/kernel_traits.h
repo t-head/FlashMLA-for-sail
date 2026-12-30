@@ -437,11 +437,10 @@ struct Flash_fwd_kernel_traits : public Base {
     using GmemLayoutAtomV = Layout<Shape <Int<kNThreads / kGmemThreadsPerRowV>, Int<kGmemThreadsPerRowV>>,
                                   Stride<Int<kGmemThreadsPerRowV>, _1>>;
 
-    // We use CACHEGLOBAL instead of CACHEALWAYS for both Q and K/V, since we won't be reading
-    // from the same address by the same threadblock. This is slightly faster.
+    // Q and K/V are read-only for the duration of this kernel.
     using Gmem_copy_struct = std::conditional_t<
         Has_cp_async,
-        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>,
+        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>,
         AutoVectorizingCopyWithAssumedAlignment<128>
     >;
     using GmemTiledCopyQK = decltype(

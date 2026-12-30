@@ -68,7 +68,7 @@ __forceinline__ __device__ void prefill_copy_paired_k(
         : (Tile & ~1) * T::kBlockN * 64 + (row / 16) * 2048
             + (Tile & 1) * 1024 + (row % 16) * 64 + col;
     auto *dst = reinterpret_cast<cute::uint128_t*>(sK.data().get() + offset);
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(words[0], *dst, copy_op.pred);
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(words[0], *dst, copy_op.pred);
     if constexpr (Tile + 1 < End) {
         prefill_copy_paired_k<Tile + 1, End, T>(copy_op, src, sK, tidx);
     }

@@ -194,7 +194,7 @@ struct Traits {
     using GmemLayoutAtom = Layout<Shape <Int<NUM_THREADS / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
                                   Stride<Int<kGmemThreadsPerRow>, _1>>;
 
-    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
+    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>;
 
     using GmemTiledCopyQ = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct_Q, InputT>{},

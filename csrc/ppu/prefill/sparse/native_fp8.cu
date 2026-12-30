@@ -324,7 +324,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM>::Threads,
                 CUTE_UNROLL
                 for (int j = 0; j < KSEGS; ++j)
                     if (col0 + j * GATHER_WIDTH < DQK)
-                        cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                        cute::PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                             *reinterpret_cast<cute::uint128_t *>(kdst + kdst_off[j]));
             } else {
@@ -334,7 +334,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM>::Threads,
                 CUTE_UNROLL
                 for (int j = 0; j < KSEGS; ++j)
                     if (col0 + j * GATHER_WIDTH < DQK)
-                        cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                        cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                             *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                             *reinterpret_cast<cute::uint128_t *>(kdst + kdst_off[j]), ok);
             }
@@ -347,7 +347,7 @@ __global__ __launch_bounds__(Fp8SparsePrefillTraits<BM>::Threads,
             CUTE_UNROLL
             for (int j = 0; j < KSEGS; ++j)
                 if (col0 + j * GATHER_WIDTH < DQK)
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                         *reinterpret_cast<const cute::uint128_t *>(src + j * GATHER_WIDTH),
                         *reinterpret_cast<cute::uint128_t *>(kdst + kdst_off[j]), ok);
         }
@@ -663,7 +663,7 @@ __global__ __launch_bounds__(Threads, 1) void single_tile_kernel(
             if constexpr (QBF16)
                 *dst = flashmla::sparse_native_fp8::load_bf16_as_fp8_16(q + i * 16);
             else
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                     *reinterpret_cast<const uint128_t *>(q + i * 16), *dst, true);
         }
         cp_async_fence();
@@ -677,7 +677,7 @@ __global__ __launch_bounds__(Threads, 1) void single_tile_kernel(
                 F8 *dst = &sk(index, col);
                 CUTE_UNROLL
                 for (int j = first; j < last; ++j)
-                    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                         *reinterpret_cast<const uint128_t *>(src + j * GatherWidth),
                         *reinterpret_cast<uint128_t *>(dst + j * GatherWidth * Keys), valid);
             }
@@ -1061,7 +1061,7 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
             *reinterpret_cast<uint128_t *>(&sq(r, c)) =
                 flashmla::sparse_native_fp8::load_bf16_as_fp8_16(q + r * D + c);
         else if constexpr (Pipeline::AsyncInputStaging)
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                 *reinterpret_cast<const uint128_t *>(q + r * D + c),
                 *reinterpret_cast<uint128_t *>(&sq(r, c)), true);
         else {
@@ -1081,7 +1081,7 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
         const bool vector_indices = (reinterpret_cast<uintptr_t>(ids) & 15u) == 0;
         if (vector_indices) {
             for (int i = tid * 4; i < width; i += Threads * 4)
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint128_t>::copy(
                     *reinterpret_cast<const uint128_t *>(ids + i),
                     *reinterpret_cast<uint128_t *>(s.idx + i), true);
             cp_async_fence();

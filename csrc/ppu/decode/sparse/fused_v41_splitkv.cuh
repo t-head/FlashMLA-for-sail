@@ -128,10 +128,10 @@ __forceinline__ __device__ void load_q(
                     + int64_t(token) * p.stride_q_token + (live ? head : 0) * 16
                     + int64_t(chunk) * (real_heads * 16);
                 const auto* g = reinterpret_cast<const cute::uint128_t*>(source);
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     g[0], *reinterpret_cast<cute::uint128_t*>(
                         dst + native_offset<kBlockM>(row, chunk * 16)), live);
-                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     g[1], *reinterpret_cast<cute::uint128_t*>(
                         dst + native_offset<kBlockM>(row, chunk * 16 + 8)), live);
                 continue;

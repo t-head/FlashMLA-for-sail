@@ -258,7 +258,7 @@ __device__ __forceinline__ void issue_k(const Params& p, KTile& sk, const int* i
             const auto* src = second ? src1 : src0;
             const int row = second ? row1 : row0;
             const bool valid = second ? valid1 : valid0;
-            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(src + dim),
                 *reinterpret_cast<cute::uint128_t*>(&sk(row, dim)), valid);
         }
@@ -290,7 +290,7 @@ __device__ __forceinline__ void issue_k(const Params& p, KTile& sk, const int* i
         CUTE_UNROLL
         for (int j = 0; j < 4; ++j) {
             const int dim = lane * 16 + j * 128;
-            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(source + dim),
                 *reinterpret_cast<cute::uint128_t*>(&sk(row, dim)), valid);
         }
@@ -1326,7 +1326,7 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
             CUTE_UNROLL
             for (int j = 0; j < 32 / LanesPerRow; ++j) {
                 const int dim = ((lane % LanesPerRow) + LanesPerRow * j) * 16;
-                cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(data + dim),
                     *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)), id >= 0);
             }
@@ -1774,7 +1774,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
 #endif
         if (!bulk) {
             for (int i = tid; i < pitch / 4; i += DenseThreads)
-                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                     reinterpret_cast<const cute::uint128_t*>(snapshot)[i],
                     reinterpret_cast<cute::uint128_t*>(sIdx)[i]);
         }
@@ -1813,7 +1813,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
             } else {
                 CUTE_UNROLL
                 for (int chunk = Prefix * 2 * BM + tid; chunk < BM * DQK / 16; chunk += DenseThreads) {
-                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>::copy(
                         reinterpret_cast<const cute::uint128_t*>(row)[chunk],
                         *reinterpret_cast<cute::uint128_t*>(&query(chunk % BM, (chunk / BM) * 16)));
                 }

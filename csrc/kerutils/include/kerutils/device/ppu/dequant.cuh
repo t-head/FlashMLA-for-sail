@@ -343,8 +343,8 @@ struct KVCacheGmemBf16 {
 
     using GmemLayoutAtom = Layout<Shape <Int<kNThreads / kGmemThreadsPerRow>,
         Int<kGmemThreadsPerRow>>, Stride<Int<kGmemThreadsPerRow>, _1>>;
-    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>;
-    // using Gmem_copy_struct = PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
+    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>;
+    // using Gmem_copy_struct = PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>;
     using GmemTiledCopy = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVCache>{},
         GmemLayoutAtom{}, Layout<Shape<_1, _8>>{}));
@@ -388,7 +388,7 @@ struct KVCacheGmemBf16SimAIU {
 
     using GmemLayoutAtom = Layout<Shape <Int<kNThreads / kGmemThreadsPerRow>,
         Int<kGmemThreadsPerRow>>, Stride<Int<kGmemThreadsPerRow>, _1>>;
-    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>;
+    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>;
     using GmemTiledCopy = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVCache>{},
         GmemLayoutAtom{}, Layout<Shape<_1, _8>, Stride<_8, _1>>{}));
@@ -421,7 +421,7 @@ struct KVCacheGmemFP8 {
         make_layout(Shape<Int<kHeadDimV>, Int<kBlockN>>{}, GenRowMajor{})));
 
     // gmem -> register
-    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
+    using Gmem_copy_struct = PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>;
 
     // fp8
     static constexpr int kGmemElemsPerLoadNope = sizeof(cute::uint128_t) / sizeof(ElementKVCache); // 128/8=16
@@ -615,8 +615,8 @@ struct KVCacheG2SFP8 {
     static constexpr int kGmemElemsPerLoadRope = sizeof(cute::uint128_t) / sizeof(Element);
     static constexpr int kGmemThreadsPerRowRope = kHeadDimRope / kGmemElemsPerLoadRope;
 
-    using Gmem_copy_struct_nope = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>;
-    using Gmem_copy_struct_rope = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>;
+    using Gmem_copy_struct_nope = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>;
+    using Gmem_copy_struct_rope = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>;
     using GmemTiledCopyNope = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct_nope, ElementKVCache>{},
                         Layout<Shape<Int<kNThreads / kGmemThreadsPerRowNope>, Int<kGmemThreadsPerRowNope>>,
@@ -916,10 +916,10 @@ struct KVCacheG2SFP4 {
         #pragma unroll
         for (int w = 0; w < kWideTiles; ++w) {
             const uint64_t* g = reinterpret_cast<const uint64_t*>(data_row + w * 64 + lane_in_row * 8);
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint64_t>::copy(*g, sdata[tidx * kWideTiles + w], is_token_valid);
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint64_t>::copy(*g, sdata[tidx * kWideTiles + w], is_token_valid);
         }
         const uint32_t* gscale = reinterpret_cast<const uint32_t*>(scale_row + lane_in_row * 4);
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint32_t>::copy(*gscale, sscale[tidx], is_token_valid);
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint32_t>::copy(*gscale, sscale[tidx], is_token_valid);
         cute::cp_async_fence();
     }
 

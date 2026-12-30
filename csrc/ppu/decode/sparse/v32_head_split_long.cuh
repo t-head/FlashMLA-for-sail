@@ -708,7 +708,7 @@ __device__ __forceinline__ void stage_h128_q_async(const Element* q_base, int64_
         for (int c = 0; c < 2; ++c) {
             const int col = sub4 * 16 + c * 8;
             const int soff = tile * 128 * 64 + head * 64 + (col ^ row_swz);
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 *reinterpret_cast<const cute::uint128_t*>(src + tile * 64 + col),
                 *reinterpret_cast<cute::uint128_t*>(sQ + soff), live);
         }
@@ -717,7 +717,7 @@ __device__ __forceinline__ void stage_h128_q_async(const Element* q_base, int64_
     for (int c = 0; c < 2; ++c) {
         const int col = sub4 * 16 + c * 8;
         const int soff = head * 64 + (col ^ row_swz);
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             *reinterpret_cast<const cute::uint128_t*>(src + 8 * 64 + col),
             *reinterpret_cast<cute::uint128_t*>(tmp_t8 + soff), live);
     }

@@ -44,7 +44,7 @@ using HS64_CP_ASYNC_NO_PREF128_ZFILL = HS64_CP_ASYNC_ZFILL<1>;
 
 template<int CachePolicy, class Word>
 struct Copy_Traits<HS64_CP_ASYNC_ZFILL<CachePolicy, Word>>
-    : Copy_Traits<PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<Word>> {
+    : Copy_Traits<PPU_CP_ASYNC_CACHEREADONLY_ZFILL<Word>> {
     CUTE_HOST_DEVICE constexpr Copy_Traits with(bool valid) const {
         Copy_Traits traits;
         traits.pred = valid;
@@ -3346,7 +3346,7 @@ __forceinline__ __device__ void hs64_copy_k_tile(
         if constexpr (T::kHasExtraKTile) {
             __ppu_pipeline_memcpy_async_zfill(dst, &words[0], 16, copy_op.pred ? 0 : 16, 1);
         } else {
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 words[0], *static_cast<cute::uint128_t*>(dst), copy_op.pred);
         }
     } else {
@@ -3419,13 +3419,13 @@ __forceinline__ __device__ void hs64_copy_d512_low_bundle_pass(
     auto dst1 = __cvta_shared_to_generic(hs64_pair_k_dst<1, P>(base, tidx));
     auto dst2 = __cvta_shared_to_generic(hs64_pair_k_dst<2, P>(base, tidx));
     auto dst3 = __cvta_shared_to_generic(hs64_pair_k_dst<3, P>(base, tidx));
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
         src0[0], *static_cast<cute::uint128_t*>(dst0), copy_op.pred);
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
         src1[0], *static_cast<cute::uint128_t*>(dst1), copy_op.pred);
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
         src2[0], *static_cast<cute::uint128_t*>(dst2), copy_op.pred);
-    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+    PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
         src3[0], *static_cast<cute::uint128_t*>(dst3), copy_op.pred);
 }
 
@@ -3460,7 +3460,7 @@ __forceinline__ __device__ void hs64_copy_even_full_or_pass(
                 ? hs64_pair_k_dst<TILE - 4, P>(0x18000u | high_bank_mask, tidx)
                 : lane_offset | 0x18000u | (T::kArch == 80 ? 0u : P * 0x1000u) |
                     ((TILE - 4) * 0x2000u) | high_bank_mask;
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                 src[0], *static_cast<cute::uint128_t*>(__cvta_shared_to_generic(dst)),
                 tiled_copy.pred);
         }
@@ -3476,7 +3476,7 @@ __forceinline__ __device__ void hs64_copy_even_full_or_pass(
             ? hs64_pair_k_dst<TILE - 4, P>(0x18000u | high_bank_mask, tidx)
             : lane_offset | 0x18000u | (T::kArch == 80 ? 0u : P * 0x1000u) |
                 ((TILE - 4) * 0x2000u) | high_bank_mask;
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
             src[0], *static_cast<cute::uint128_t*>(__cvta_shared_to_generic(dst)),
             tiled_copy.pred);
     }
@@ -4531,7 +4531,7 @@ __forceinline__ __device__ void issue_K_load_bf16(
     using GmemTiledCopyKNoAiu = decltype(make_tiled_copy(
         Copy_Atom<std::conditional_t<T::kHasExtraKTile,
             HS64_CP_ASYNC_NO_PREF128_ZFILL,
-            PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>>, InputT>{},
+            PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>>, InputT>{},
         GmemLayoutAtomK{},
         Layout<Shape<_1, Int<T::kGmemElemsPerLoad>>>{}));
     GmemTiledCopyKNoAiu gmem_tiled_copy_K;
