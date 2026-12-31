@@ -1590,6 +1590,7 @@ void launch_fused_decode_splitkv(
         if (!split.tile_scheduler_metadata && !split.num_splits) return;
     }
     auto c = make_fused_combine<Heads, PerTokenScale, HeadDim>(params, split);
+    c.v4_splitkv = !IsV41 && HeadDim == 512;
     if constexpr (IsV41) {
         if (!split.tile_scheduler_metadata && Heads != 8) {
             const int leading_rows = params.s_q / split.num_sm_parts * split.num_sm_parts;

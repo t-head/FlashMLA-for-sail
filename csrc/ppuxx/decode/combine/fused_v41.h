@@ -20,6 +20,7 @@ struct Params {
     bool per_token_scale;
     bool apply_output_rope = true;
     core_attn::OutputFormat output_format = core_attn::OutputFormat::FP8;
+    bool v4_splitkv = false;
     int64_t stride_out_sf_token;
     int64_t stride_out_sf_group, stride_out_sf_word;
     hggcStream_t stream;

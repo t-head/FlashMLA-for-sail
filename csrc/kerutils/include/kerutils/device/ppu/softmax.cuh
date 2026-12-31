@@ -82,7 +82,7 @@ __device__ __forceinline__ void reduce_sum(Tensor<Engine0, Layout0> const& tenso
 }
 
 // Apply the exp to all the elements.
-template <bool Scale_max=true, typename Engine0, typename Layout0, typename Engine1, typename Layout1>
+template <bool Scale_max=true, bool UnfuseFma=false, typename Engine0, typename Layout0, typename Engine1, typename Layout1>
 __forceinline__ __device__ void scale_apply_exp2(Tensor<Engine0, Layout0> &tensor, Tensor<Engine1, Layout1> const &max, const float scale) {
     static_assert(Layout0::rank == 2, "Only support 2D Tensor");
     static_assert(Layout1::rank == 1, "Only support 1D Tensor");
@@ -104,7 +104,9 @@ __forceinline__ __device__ void scale_apply_exp2(Tensor<Engine0, Layout0> &tenso
             #ifdef UNFUSE_FMA
                 tensor(mi, ni) = exp2f(__fmul_rn(tensor(mi, ni), scale) - max_scaled);
             #else
-                tensor(mi, ni) = exp2f(tensor(mi, ni) * scale - max_scaled);
+                // Round both scaled operands before subtracting so the peak exponent is exactly zero.
+                const float x = tensor(mi, ni) * scale;
+                tensor(mi, ni) = exp2f(UnfuseFma ? __fsub_rn(x, max_scaled) : x - max_scaled);
             #endif
         }
     }
@@ -312,7 +314,8 @@ __device__ __forceinline__ void reduce_sum_between_warps(
 
 }
 
-template <bool USE_MMA_8, int kBlockM, int AtomLayoutQ, int AtomLayoutP, int WarpsK, bool ForceUseTsm = 0>
+template <bool USE_MMA_8, int kBlockM, int AtomLayoutQ, int AtomLayoutP, int WarpsK, bool ForceUseTsm = 0,
+          bool UnfuseFma = false>
 struct SoftmaxBetweenWarps {
 
     static constexpr int MMA_ATOM_M = USE_MMA_8 ? 8 : 16;
@@ -360,7 +363,7 @@ struct SoftmaxBetweenWarps {
                     group_barrier_id, group_num_threads);
             }
 
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
+            flash::scale_apply_exp2<true, UnfuseFma>(scores, row_max, softmax_scale_log2);
             flash::reduce_sum</*zero_init=*/true>(scores, row_sum);
         } else {
             Tensor scores_max_prev = make_fragment_like(row_max);
@@ -404,7 +407,7 @@ struct SoftmaxBetweenWarps {
                 }
             }
 
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
+            flash::scale_apply_exp2<true, UnfuseFma>(scores, row_max, softmax_scale_log2);
             // We don't do the reduce across threads here since we don't need to use the row_sum.
             // We do that reduce at the end when we need to normalize the softmax.
             flash::reduce_sum</*zero_init=*/false>(scores, row_sum);
