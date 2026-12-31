@@ -3754,9 +3754,9 @@ __device__ __forceinline__ void store(const Params &p, int query, const Lane &t,
     auto *dst = reinterpret_cast<uint16_t *>(p.out_fp8) + first_group * 2048;
     const int head_off = (t.lane / 4) * 16 + (t.lane & 3) * 4;
     const float scale0 = fused::output::quant_scale(
-        fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8);
+        fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8, p.round_sf);
     const float scale1 = fused::output::quant_scale(
-        fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8);
+        fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8, p.round_sf);
     if (t.group == 0 && t.lane == 0) {
         *reinterpret_cast<uint2 *>(p.out_sf + first_group) =
             make_uint2(__float_as_uint(scale0), __float_as_uint(scale1));

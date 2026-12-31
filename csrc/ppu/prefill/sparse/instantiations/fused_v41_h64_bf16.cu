@@ -417,6 +417,7 @@ static void run_fused_prefill_hs64_output(const OutputParams<PerTokenScale>& p) 
     params.token_positions = p.token_positions;
     params.cos_sin_cache = p.cos_sin_cache;
     params.output_format = p.output_format;
+    params.round_sf = p.round_sf;
     params.out_fp8 = p.out_fp8;
     params.out_sf = p.out_sf;
     params.max_logits = p.max_logits;
@@ -1058,12 +1059,12 @@ struct FusedSmallPrefillCore : Base {
         #pragma unroll
         for (int delta = KT::kNWarps / 2; delta > 0; delta /= 2)
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, KT::kNWarps));
-        const float scale = output::quant_scale(amax, format);
+        const float scale = output::quant_scale(amax, format, p.round_sf);
         float inverse;
         constexpr bool kDirectFp8Inverse = KT::kResidentHeadGroups && format == OutputFormat::FP8
             && (KT::kPairedTopK == 128 || (KT::kPairedTopK == 640 && InlineRowNorm));
         if constexpr (kDirectFp8Inverse)
-            inverse = 448.0f / amax;
+            inverse = p.round_sf ? 1.0f / scale : 448.0f / amax;
         else
             inverse = 1.0f / scale;
         if (warp == 0 && lane < kGroups * KT::kNWarps && lane % KT::kNWarps == 0) {
@@ -1244,7 +1245,7 @@ struct FusedSmallPrefillCore : Base {
                 #pragma unroll
                 for (int warp = 0; warp < KT::kNThreads / 32; ++warp)
                     amax = fmaxf(amax, partials[warp]);
-                const float scale = amax / 448.0f;
+                const float scale = output::quant_scale(amax, OutputFormat::FP8, p.round_sf);
                 inverse = 1.0f / scale;
                 if (tidx == 0)
                     reinterpret_cast<float*>(p.out_sf)[s_q_idx * p.stride_out_sf_token] = scale;

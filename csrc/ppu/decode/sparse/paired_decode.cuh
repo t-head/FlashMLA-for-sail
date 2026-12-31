@@ -149,7 +149,7 @@ __device__ __forceinline__ void store_channel4096(
     #pragma unroll
     for (int g = 0; g < 2; ++g) {
         const float scale = fused::output::quant_scale(
-            fmaxf(peak[g], g == 0 ? other.x : other.y), fused::core_attn::OutputFormat::FP8);
+            fmaxf(peak[g], g == 0 ? other.x : other.y), fused::core_attn::OutputFormat::FP8, p.round_sf);
         if (group == 0 && t.lane == 0) p.out_sf[first_group + g] = __float_as_uint(scale);
         const float inv = 1.f / scale;
         #pragma unroll

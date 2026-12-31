@@ -16,6 +16,7 @@ struct Params {
     float sm_scale, sm_scale_log2, rms_norm_eps;
     bool enable_q_norm;
     bool per_token_scale;
+    bool round_sf = false;
     OutputFormat output_format = OutputFormat::FP8;
     float q_scale = 1.f, kv_scale = 1.f; // Native E4M3 scalar dequantization scales.
     const void* q;

@@ -155,8 +155,10 @@ Params make_fused_params(
                 "D576 Kimi head counts require native FP8 compute (use_fp8_compute=True)");
     const bool per_token_scale = num_per_channels == 4096 || num_per_channels == -4096;
     if (per_token_scale) {
-        TORCH_CHECK(!use_tma_aligned_col_major_sf && !round_sf && !use_packed_ue8m0,
-                    "Per-token output requires row-major, unrounded FP32 scales");
+        TORCH_CHECK(!use_tma_aligned_col_major_sf && !use_packed_ue8m0,
+                    "Per-token output requires row-major FP32 scales");
+        TORCH_CHECK(!round_sf || (!v32 && output_format == OutputFormat::FP8),
+                    "Rounded per-token scales require D512 FP8 output");
     } else if (output_format != OutputFormat::BF16) {
         TORCH_CHECK(use_tma_aligned_col_major_sf && round_sf && use_packed_ue8m0);
     }
@@ -195,6 +197,7 @@ Params make_fused_params(
     p.sm_scale_log2 = static_cast<float>(sm_scale * LOG_2_E);
     p.enable_q_norm = enable_q_norm;
     p.per_token_scale = per_token_scale;
+    p.round_sf = per_token_scale && round_sf;
     p.output_format = output_format;
     p.rms_norm_eps = static_cast<float>(rms_norm_eps);
     p.q = q.data_ptr();

@@ -82,6 +82,7 @@ template<bool PerTokenScale>
 struct FusedHs64Params : Flash_fwd_mla_params {
     float rms_norm_eps;
     OutputFormat output_format = OutputFormat::FP8;
+    bool round_sf = false;
     const int32_t* token_positions;
     const float* cos_sin_cache;
     uint8_t* out_fp8;
@@ -755,7 +756,7 @@ struct FusedHs64Traits : Base {
             #pragma unroll
             for (int distance = 1; distance <= 4; distance *= 2)
                 amax = fmaxf(amax, __shfl_xor_sync(full, amax, distance, 8));
-            const float scale = output::quant_scale(amax, OutputFormat::FP8);
+            const float scale = output::quant_scale(amax, OutputFormat::FP8, p.round_sf);
             const float inv = __fdividef(1.f, scale);
             if (pv_warp == 0 && (lane & 7) == 0) {
                 const int group = wg * 4 + lane / 8;
@@ -1548,7 +1549,7 @@ struct FusedHs64Traits : Base {
                 #pragma unroll
                 for (int offset = 4; offset; offset >>= 1)
                     value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset, 8));
-                const float scale = output::quant_scale(fmaxf(value, 1e-4f), output_format);
+                const float scale = output::quant_scale(fmaxf(value, 1e-4f), output_format, fused.round_sf);
                 output_scale_inv = __fdividef(1.0f, scale);
                 if (threadIdx.x < 64 && !(head & 7))
                     reinterpret_cast<float*>(fused.out_sf)[int64_t(batch_idx) * fused.stride_out_sf_token
@@ -1562,7 +1563,7 @@ struct FusedHs64Traits : Base {
                 for (int tile_pair = 0; tile_pair < 8; ++tile_pair) {
                     group_amax = fmaxf(group_amax, group_partials[tile_pair * 8 + group]);
                 }
-                const float scale = output::quant_scale(group_amax, output_format);
+                const float scale = output::quant_scale(group_amax, output_format, fused.round_sf);
                 group_scales[group] = scale;
                 if constexpr (Norm) {
                     reinterpret_cast<float*>(fused.out_sf)[int64_t(batch_idx) * fused.stride_out_sf_token
@@ -1609,7 +1610,7 @@ struct FusedHs64Traits : Base {
                         #pragma unroll
                         for (int tile = 0; tile < 8; ++tile)
                             amax = fmaxf(amax, group_partials[tile * 8 + threadIdx.x]);
-                        const float scale = amax / 448.0f;
+                        const float scale = output::quant_scale(amax, OutputFormat::FP8, fused.round_sf);
                         group_scales[threadIdx.x] = scale;
                     }
                     __syncthreads();

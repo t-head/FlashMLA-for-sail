@@ -159,6 +159,7 @@ namespace flashmla::sparse_prefill::wipc {
 using InputT       = cutlass::bfloat16_t;
 using FusedParams  = flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::Params;
 using FusedFwdMode = flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::FwdMode;
+namespace output = flashmla::fused_norm_rope_attn_rope_cast_fwd::output;
 using OutputFormat = flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn::OutputFormat;
 
 struct WipcParams {
@@ -183,6 +184,7 @@ struct WipcParams {
     int64_t stride_q_h_q;
     uint32_t stride_kv_u32;
     bool per_token_scale;
+    bool round_sf;
     int64_t stride_kv_bytes;
     int64_t stride_indices_s_q;
     int64_t stride_out_sf_token;
@@ -317,6 +319,7 @@ inline WipcParams make_wipc_fused_params(const FusedParams& p) {
     wp.out_ptr             = p.out_fp8;
     wp.out_sf              = p.out_sf;
     wp.per_token_scale     = p.per_token_scale;
+    wp.round_sf            = p.round_sf;
     wp.max_logits          = p.max_logits;
     wp.lse                 = p.lse;
     wp.stride_q_s_q        = p.stride_q_s_q;
@@ -1266,8 +1269,7 @@ __forceinline__ __device__ void write_empty_row(
             params.out_ptr + (int64_t(batch_idx) * h_stride + h_offset) * 512);
         #pragma unroll
         for (int i = 0; i < 8; ++i) out_vec[i * 256 + tid_wg] = zero;
-        const float empty_scale = flashmla::fused_norm_rope_attn_rope_cast_fwd::output::quant_scale(
-            1e-4f, OutputFormat::FP8);
+        const float empty_scale = output::quant_scale(1e-4f, OutputFormat::FP8, params.round_sf);
         if constexpr (PER_TOKEN_SCALE) {
             if (tid_wg < 8) {
                 reinterpret_cast<float*>(params.out_sf)[
@@ -1572,7 +1574,8 @@ __forceinline__ __device__ void wg1_epilogue_reg_direct_ch4k(
         const float g_amax = fmaxf(1e-4f, fmaxf(
             fmaxf(smem.sGroupPartials[0 * 8 + g], smem.sGroupPartials[1 * 8 + g]),
             fmaxf(smem.sGroupPartials[2 * 8 + g], smem.sGroupPartials[3 * 8 + g])));
-        const float g_scale = __uint_as_float(__ppu_read_firstlane(__float_as_uint(g_amax * (1.0f / 448.0f))));
+        const float g_scale = output::round_scale(
+            __uint_as_float(__ppu_read_firstlane(__float_as_uint(g_amax * (1.0f / 448.0f)))), params.round_sf);
         g_inv[m]    = __uint_as_float(__ppu_read_firstlane(__float_as_uint(__fdividef(1.0f, g_scale))));
         const bool ok = is_pos_finite(facs[m]);
         ok_masks[m] = ok ? 0xffffffffu : 0u;
@@ -1913,7 +1916,7 @@ __forceinline__ __device__ void wg1_epilogue_half(
         const float p2 = smem.sGroupPartials[2 * 8 + group];
         const float p3 = smem.sGroupPartials[3 * 8 + group];
         const float g_amax = fmaxf(1e-4f, fmaxf(fmaxf(p0, p1), fmaxf(p2, p3)));
-        const float g_scale = g_amax / 448.0f;
+        const float g_scale = output::quant_scale(g_amax, OutputFormat::FP8, params.round_sf);
         group_scale_inv = __fdividef(1.0f, g_scale);
         if (lane == 0) {
             reinterpret_cast<float*>(params.out_sf)[
@@ -3415,8 +3418,10 @@ __forceinline__ __device__ void smallq_epilogue_fp8_ch4k(
         amax0 = fmaxf(amax0, fmaxf(fmaxf(g0v.x, g0v.y), fmaxf(g0v.z, g0v.w)));
         amax1 = fmaxf(amax1, fmaxf(fmaxf(g1v.x, g1v.y), fmaxf(g1v.z, g1v.w)));
     }
-    const float g_scale0 = __uint_as_float(__ppu_read_firstlane(__float_as_uint(amax0 * (1.0f / 448.0f))));
-    const float g_scale1 = __uint_as_float(__ppu_read_firstlane(__float_as_uint(amax1 * (1.0f / 448.0f))));
+    const float g_scale0 = output::round_scale(
+        __uint_as_float(__ppu_read_firstlane(__float_as_uint(amax0 * (1.0f / 448.0f)))), params.round_sf);
+    const float g_scale1 = output::round_scale(
+        __uint_as_float(__ppu_read_firstlane(__float_as_uint(amax1 * (1.0f / 448.0f)))), params.round_sf);
     const float g_inv0   = __uint_as_float(__ppu_read_firstlane(__float_as_uint(__fdividef(1.0f, g_scale0))));
     const float g_inv1   = __uint_as_float(__ppu_read_firstlane(__float_as_uint(__fdividef(1.0f, g_scale1))));
     const float comb0    = f0_ok ? (f0 * g_inv0) : 0.0f;

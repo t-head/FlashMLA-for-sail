@@ -582,7 +582,7 @@ __forceinline__ __device__ void store_per_token_output(
                     for (int warp = 0; warp < kWarpsPerGroup; ++warp)
                         amax = fmaxf(amax, partials[group * kWarpsPerGroup + warp]);
                 }
-                const float scale = output::quant_scale(amax, format);
+                const float scale = output::quant_scale(amax, format, p.round_sf);
                 inverse = 1.0f / scale;
                 if (group_lane == 0 && global_group < p.h_q / 8) {
                     reinterpret_cast<float*>(p.out_sf)[token * p.stride_out_sf_token
@@ -597,7 +597,7 @@ __forceinline__ __device__ void store_per_token_output(
                 #pragma unroll
                 for (int warp = 0; warp < kWarpsPerGroup; ++warp)
                     amax = fmaxf(amax, partials[group * kWarpsPerGroup + warp]);
-                const float scale = output::quant_scale(amax, format);
+                const float scale = output::quant_scale(amax, format, p.round_sf);
                 inverses[group] = 1.0f / scale;
                 if (global_group < p.h_q / 8) {
                     reinterpret_cast<float*>(p.out_sf)[token * p.stride_out_sf_token
@@ -1067,6 +1067,7 @@ struct FusedSplitKVParams : Flash_fwd_params {
     static constexpr bool kSm89Bf16Output = Sm89Bf16Output;
     float rms_norm_eps;
     OutputFormat output_format = OutputFormat::FP8;
+    bool round_sf = false;
     const int32_t* token_positions;
     const float* cos_sin_cache;
     uint8_t* out_fp8;

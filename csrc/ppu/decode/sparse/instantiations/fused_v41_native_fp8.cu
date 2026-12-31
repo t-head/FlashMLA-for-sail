@@ -1,4 +1,4 @@
-#include "ppu/sparse/fused_v41.h"
+#include "ppu/sparse/fused_v41_output.cuh"
 #include <c10/cuda/CUDAException.h>
 #include <cstdlib>
 #include <cstring>
@@ -418,7 +418,7 @@ __device__ __forceinline__ void store_channelwise_output(
     CUTE_UNROLL
     for (int delta = 16; delta > 0; delta /= 2)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
-    const float scale = fmaxf(maximum, 1e-4f) / 448.f;
+    const float scale = output::quant_scale(fmaxf(maximum, 1e-4f), OutputFormat::FP8, p.round_sf);
     const float inverse = 1.f / scale;
     if (lane == 0)
         reinterpret_cast<float*>(p.out_sf)[int64_t(token) * p.n_wv_group + actual_group] = scale;
@@ -1004,7 +1004,7 @@ __device__ __forceinline__ void store_channelwise_fragment(
         for (int d = 4; d > 0; d /= 2)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
         if ((lane & 7) == 0) {
-            const float scale = fmaxf(maximum, 1e-4f) / 448.f;
+            const float scale = output::quant_scale(fmaxf(maximum, 1e-4f), OutputFormat::FP8, p.round_sf);
             inverses[tid / 8] = 1.f / scale;
             reinterpret_cast<float*>(p.out_sf)[group_base + tid / 8] = scale;
         }
@@ -1142,7 +1142,7 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
     } else {
         maximum = __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(maximum)));
     }
-    const float scale = fmaxf(maximum, 1e-4f) / 448.f;
+    const float scale = output::quant_scale(fmaxf(maximum, 1e-4f), OutputFormat::FP8, p.round_sf);
     const float inverse = 1.f / scale;
     if (lane == 0) reinterpret_cast<float*>(p.out_sf)[group] = scale;
 
