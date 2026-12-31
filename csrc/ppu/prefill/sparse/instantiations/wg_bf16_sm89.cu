@@ -19,6 +19,19 @@ void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParam
         uint64_t(wp.stride_kv_bytes) <= kMaxRowStart / uint64_t(wp.s_kv - 1)) {
         kv_i64 = false;
     }
+    if constexpr (Heads == 64) {
+        if (wp.token_positions != nullptr && wp.per_token_scale &&
+            wp.s_q >= 64 && wp.topk > 128) {
+            if (kv_i64) {
+                launch_wipc_kernel<&flash_sparse_prefill_v4_fp8_ptpc_kernel<64, true>>(
+                    grid, 512, sizeof(Plan), device, stream, wp);
+            } else {
+                launch_wipc_kernel<&flash_sparse_prefill_v4_fp8_ptpc_kernel<64, false>>(
+                    grid, 512, sizeof(Plan), device, stream, wp);
+            }
+            return;
+        }
+    }
     if (kv_i64) {
         launch_wipc_kernel<&flash_sparse_prefill_fwd_kernel<512, Heads, true>>(
             grid, 512, sizeof(Plan), device, stream, wp);
