@@ -281,8 +281,9 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
     else
         stage_v32_bf16_q_async(q_base, p.q_row_stride, qtmp, tid, live_heads);
 
-    // Offsets are in 16-byte units (656 / 16 = 41). Fused inserts a 656-byte pad after
-    // each page of 64 rows. Fused single-pass mask + offset + last_tile computation.
+    // Both output modes can use a padding row after each 64-token page.
+    // Validate logical indices before converting to physical 16-byte offsets.
+    const bool padded = p.page_block_size == 64 && p.k_batch_stride == 65 * 656;
     const uint32_t max_rows = uint32_t(p.num_blocks) * p.page_block_size;
     int last_tile = 1;
 #pragma unroll
@@ -295,7 +296,7 @@ __device__ __forceinline__ void run(const View& p, char* storage, int batch, int
         if (word)
             last_tile = (i + tid) / 64 + 1;
         uint32_t row = uint32_t(id);
-        if (fused)
+        if (padded)
             row += row >> 6;
         plan.offsets[i + tid] = valid ? int(row * 41u) : -1;
     }

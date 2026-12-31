@@ -87,9 +87,10 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     constexpr bool kFusedSplitKV = is_fused_splitkv<Params>::value;
     constexpr bool kFusedSplitKVNorm = is_fused_splitkv_norm<Params>::value;
     constexpr bool kV32FP8 = kHeadDim == 576 && FloatKV;
+    constexpr bool kCompact = kV32FP8 && RefinePV;
     // A nonpositive scale can reverse the maximum or invalidate the -inf
     // mask. Apply it to the logits first and use unit scale thereafter.
-    const bool prescale = kV32FP8 && params.scale_softmax <= 0.f;
+    const bool prescale = !kCompact && kV32FP8 && params.scale_softmax <= 0.f;
     const float score_scale = prescale ? 1.f : params.scale_softmax;
     const float score_scale_log2 = prescale ? float(M_LOG2E) : params.scale_softmax_log2;
     constexpr bool RegisterFP4 = IsExtraFP4 && (kBlockM <= 32 || kFusedSplitKV);
@@ -179,18 +180,21 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     // Skip masked tail tiles in this CTA's slice. Its original split ID and output contract
     // remain unchanged, including when every index in the slice is masked.
     constexpr bool kTrimTail = ACOMPUTE_VERSION >= 10500 && kHeadDim == 576 && FloatKV;
-    if constexpr (kTrimTail) {
+    int compact_count = 0;
+    int* compact = reinterpret_cast<int*>(smem_ + Kernel_traits::kSmemSizeAccum) + 2 * kBlockN;
+    if constexpr (kTrimTail && !kCompact) {
         const int begin = n_block_min * kBlockN;
         const int length = min(min(ori_klen, params.topk) - begin, (n_block_max - n_block_min) * kBlockN);
         // The scan only sees primary indices. Never truncate a split reaching the extra pool.
         if ((!V32Extra || n_block_max <= ori_block_max) && length > kBlockN && length <= kV32MaxIndices) {
-            int* scratch = reinterpret_cast<int*>(smem_ + Kernel_traits::kSmemSizeAccum) + 2 * kBlockN;
             n_block_max = __builtin_ppu_to_uniform_b32(n_block_min + v32_live_tiles<Kernel_traits::kNThreads, kBlockN>(
-                gIndices - col_in_indices + begin, length, scratch, tidx));
+                gIndices - col_in_indices + begin, length, compact, tidx));
         }
     }
     auto load_token = [&](const int block_idx) {
-        if constexpr (kGuardIndex) {
+        if constexpr (kCompact) {
+            nxt_token_idx = compact[block_idx * kBlockN + col_in_indices];
+        } else if constexpr (kGuardIndex) {
             nxt_token_idx = block_idx * kBlockN + col_in_indices < idx_storage
                 ? __ldg(gIndices_ptr + block_idx * kBlockN) : -1;
         } else {
@@ -199,6 +203,14 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     };
 
     auto update_block = [&](const int block_idx, const bool extra_pool) {
+        if constexpr (kCompact) {
+            // Compaction already mapped logical indices to physical rows.
+            valid = nxt_token_idx >= 0;
+            batch_stride = 656;
+            block_index = valid ? nxt_token_idx : 0;
+            rel_idx_in_block = 0;
+            return;
+        }
         if constexpr (Kernel_traits::kPagePow2) {
             int kLog2 = __ffs(page_block_size) - 1;
             int kMask = page_block_size - 1;
@@ -269,7 +281,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 
     };
 
-    load_token(real_block);
+    if constexpr (!kCompact) load_token(real_block);
 
     // never has n_block_min >= n_block_max in tile scheduler mode
     assert(n_block_min < n_block_max);
@@ -277,7 +289,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     // We iterate over the blocks in reverse order. This is because the last block is the only one
     // that needs masking when we read K and V from global memory. Moreover, iterating in reverse
     // might save us 1 register (we just need n_block instead of both n_block and n_block_max).
-    using QOffset = std::conditional_t<kV4 && !kFusedSplitKV, index_t, int>;
+    using QOffset = std::conditional_t<kCompact || (kV4 && !kFusedSplitKV), index_t, int>;
     const QOffset row_offset_q = batch_id * params.q_batch_stride + bidh * params.q_head_stride
         + row_base * params.q_row_stride;
     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
@@ -361,6 +373,15 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     }
 
     if constexpr (Kernel_traits::Is_Q_in_regs) { cute::cp_async_fence(); }
+
+    if constexpr (kCompact) {
+        // Stage Q first to overlap its transfer with the scan.
+        static_assert(Kernel_traits::kNThreads == 512 && kBlockN == 64 && !V32Extra);
+        compact_count = v32_compact_indices(gIndices - col_in_indices, compact, tidx,
+                                            uint32_t(params.num_blocks) * 64u);
+        n_block_max = max(1, (compact_count + kBlockN - 1) / kBlockN);
+        load_token(0);
+    }
 
     if constexpr (Kernel_traits::Share_Q_K_smem) {
         flash::cp_async_wait<0>();
@@ -447,7 +468,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     }
 
     clear(acc_o);
-    smem_valid_indices(0, col_in_indices) = valid;
+    if constexpr (!kCompact) smem_valid_indices(0, col_in_indices) = valid;
 
     constexpr bool ForceUseTsm = (kNWarps0 != kNWarps) || (AtomLayoutQ != AtomLayoutP);
     flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ,
@@ -480,7 +501,9 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         FragScale scale_load;
         real_block++;
 
-        if constexpr (!IS_LAST_BLOCK) {
+        if constexpr (kCompact) {
+            flash::cp_async_wait<0>();
+        } else if constexpr (!IS_LAST_BLOCK) {
             k_ptr = gK_base;
             if constexpr (NXT_IS_EXTRA_BLOCK) {
                 k_ptr = gExK_base;
@@ -523,7 +546,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
 
         auto sK_cvt = make_tensor(sK.data() + buf_idx * size(sK), layout(sK));
-        if constexpr (RefinePV && ACOMPUTE_VERSION >= 10500) {
+        if constexpr (RefinePV && kHeadDim == 512 && ACOMPUTE_VERSION >= 10500) {
             auto src = make_tensor(make_smem_ptr(reinterpret_cast<ElementKVCache*>(sK_cvt.data().get())),
                                    typename KVCacheGmem::SmemLayoutKNopeFP8{});
             auto packed = kvload_gmem.s2r_tile_copy_K_nope.get_thread_slice(tidx).partition_D(src);
@@ -559,6 +582,15 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 sK_cvt, sK_cvt, tKrScale);
         }
         __syncthreads();
+        // All warps have now retired the previous PV reads from the other
+        // bank. Fill that bank while computing QK, softmax and PV.
+        if constexpr (kCompact && !IS_LAST_BLOCK) {
+            update_block(blk_update_idx, false);
+            auto next = make_tensor(sK.data() + nxt_buf_idx * size(sK), layout(sK));
+            kvload_gmem.template load_g2s_async(k_ptr, next, block_index, rel_idx_in_block,
+                                                batch_stride, row_stride, valid);
+            if (block_idx < n_block_max - 2) load_token(real_block);
+        }
 
 #if ACOMPUTE_VERSION == 10000
         // Short rows are sensitive to cancellation after rounding P to BF16.
@@ -614,7 +646,23 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                     acc_s(i) *= params.scale_softmax;
                 }
             }
-            flash::apply_indices_mask<kBlockN / 4>(acc_s, smem_valid_indices, warpN_idx, buf_idx);
+            if constexpr (kCompact) {
+                // Only the final tile can contain invalid entries. Use the
+                // same K16 lane mapping as apply_indices_mask on PPU 1.5.
+                if constexpr (IS_LAST_BLOCK) {
+                    auto scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+                    const int left = compact_count - block_idx * kBlockN;
+#pragma unroll
+                    for (int j = 0; j < size<1>(scores); ++j) {
+                        const int col = warpN_idx * 16 + 2 * (tidx & 3) + 8 * (j / 2) + (j % 2);
+#pragma unroll
+                        for (int i = 0; i < size<0>(scores); ++i)
+                            if (col >= left) scores(i, j) = -INFINITY;
+                    }
+                }
+            } else {
+                flash::apply_indices_mask<kBlockN / 4>(acc_s, smem_valid_indices, warpN_idx, buf_idx);
+            }
 
             if constexpr (IS_FIRST_BLOCK) {
                 softmax.template softmax_rescale_per_warp</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, score_scale_log2);
@@ -676,14 +724,14 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
 #endif
 
-        if constexpr (!IS_LAST_BLOCK) {
+        if constexpr (!IS_LAST_BLOCK && !kCompact) {
             smem_valid_indices(nxt_buf_idx, col_in_indices) = valid;
         }
 
         if constexpr (!IS_LAST_BLOCK) {
             tKrScale = scale_load;
         }
-        __syncthreads();
+        if constexpr (!kCompact || IS_LAST_BLOCK) __syncthreads();
     };
 
 
@@ -722,7 +770,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     if (warp_idx < kNWarps0) {
         if (NoSplit) {
             softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
-                smem_row_via_warp, smem_row_scale, score_scale, params.attn_sink_ptr,
+                smem_row_via_warp, smem_row_scale, score_scale, kCompact ? nullptr : params.attn_sink_ptr,
                 score_scale_log2, h_k_idx, (V32Extra || kBlockM == 16) ? params.ngroups : INT_MAX);
         } else {
             softmax.template normalize_softmax_lse_per_warp<true, /*UseTbSync=*/false>(
@@ -1197,6 +1245,15 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
     //extern __shared__ char shared_memory[];
     //auto &shared_storage = *reinterpret_cast<SharedStorage *>(shared_memory);
 
+    // This specialization always owns one complete H64 query per CTA.
+    if constexpr (IsFP8 && kHeadDim == 576 && RefinePV && ACOMPUTE_VERSION >= 10500) {
+        static_assert(FloatKV && !V32Extra && kBlockN == 64);
+        constexpr int tiles = kV32MaxIndices / kBlockN;
+        compute_attn_fp8_sparse_splitkv<Kernel_traits, false, false, false, false, true, false, true>(
+            params, partition_idx, bidh, m_block, 0, 0, tiles, true, kV32MaxIndices, tiles, 0);
+        return;
+    }
+
     // Direct V3.2 uses a fixed topk. V4 computes both pool lengths per request below.
     constexpr bool kCanDirect = IsFP8 && ((kHeadDim == 576 && FloatKV) || (kHeadDim == 512 && !IsV41FP8));
     const bool direct = kCanDirect && !params.tile_scheduler_metadata_ptr;
@@ -1279,15 +1336,16 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
 
 ////
 template<typename Kernel_traits, bool IsFP8, bool IsV41FP8 = false,
-         bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN>
+         bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN, bool CompactV32 = false>
 void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream,
                                  bool trim_v32_tail = false, bool v32_extra = false) {
     constexpr size_t base_smem_size = Kernel_traits::kSmemSizeAccum
         + Kernel_traits::kBlockN * 2 * sizeof(int)
         + (IsExtraFP4 && Kernel_traits::kBlockM > 32 ? flash::kFp4LutEntries * sizeof(uint32_t) : 0);
-    constexpr size_t trim_bytes = IsFP8 && Kernel_traits::kHeadDim == 576 ? flash::kV32IndexScratch : 0;
+    constexpr size_t trim_bytes = CompactV32 ? (flash::kV32MaxIndices + 64) * sizeof(int) :
+        IsFP8 && Kernel_traits::kHeadDim == 576 ? flash::kV32IndexScratch : 0;
     static_assert(base_smem_size + trim_bytes <= 256 * 1024);
-    const unsigned int smem_size = base_smem_size + (trim_v32_tail ? trim_bytes : 0);
+    const unsigned int smem_size = base_smem_size + (CompactV32 || trim_v32_tail ? trim_bytes : 0);
     const int num_m_block = (params.seqlen_q / params.ngroups) * cute::ceil_div(params.ngroups, Kernel_traits::kBlockM);
 
         auto kernel = &flash::flash_sparse_decode_fwd_kernel<Kernel_traits, IsFP8, IsV41FP8, IsExtraFP4, MetadataBlockN>;
@@ -1308,6 +1366,10 @@ void run_flash_sparse_decode_fwd(Flash_fwd_params &params, hggcStream_t stream,
                 kernel = &flash::flash_sparse_decode_fwd_kernel<
                     Kernel_traits, true, false, false, MetadataBlockN, true, true>;
             }
+        }
+        if constexpr (CompactV32) {
+            kernel = &flash::flash_sparse_decode_fwd_kernel<
+                Kernel_traits, true, false, false, MetadataBlockN, true, false, true>;
         }
         flash::printf_show_log<Kernel_traits>(reinterpret_cast<const void*>(kernel), params, smem_size, false, true, IsFP8);
         //CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));

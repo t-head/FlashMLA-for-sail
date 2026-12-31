@@ -55,6 +55,15 @@ def worker(gpu_id, fa_cases, output, device, is_local, backend, args):
 #     "ppu":  ["ce__cycles_elapsed.max", "cu__inst_executed_pipe_tensor_fp16.avg.pct_of_peak_sustained_active", "launch__waves_per_cu"],
 # }
 
+def _is_metadata_kernel(name):
+    return "get_mla_metadata_kernel" in name or "get_mla_uniform_sparse_metadata_kernel" in name
+
+
+def _is_main_kernel(name):
+    return not _is_metadata_kernel(name) and (
+        "sparse" in name or "splitkv_mla_kernel" in name or "v32_h64_head_split_long_kernel" in name)
+
+
 def read_cycle_from_nculog(filename):
     kernel_pattern = r"(.*)kernel(.*)Device(.*)"
     duration_pattern = "__time_duration.sum"
@@ -108,11 +117,11 @@ def read_cycle_from_nculog(filename):
         op = kernel_list[i]
         cycle = cycles_list[i]
         op_cycles[op] = [cycles_list[i], tc_list[i], l2_list[i], hbm_list[i], duration_list[i]]
-        assert ("fwd" in op.lower() or "mla" in op.lower())
-        if "fwd" in op.lower() or "mla" in op.lower(): # flashmla ppu / triton / flashinfer
-            fwd_cycle_sum += cycle
-        if "sparse" in op.lower() or "splitkv_mla_kernel" in op.lower():
-            # only sum: flash_fwd_splitkv_mla_kernel / flash_sparse_decode_fwd_kernel / flash_sparse_prefill_fwd_kernel
+        name = op.lower()
+        main_kernel = _is_main_kernel(name)
+        assert "fwd" in name or "mla" in name or main_kernel
+        fwd_cycle_sum += cycle
+        if main_kernel:
             fwd_cycle = cycles_list[i]
             fwd_tc = tc_list[i]
             fwd_l2 = l2_list[i]
@@ -128,7 +137,7 @@ def read_cycle_from_nculog(filename):
 
 def batch_read_cycle_from_nculog(filename, fa_cases):
     '''
-    type1: get_mla_metadata_kernel, flash_sparse_decode_fwd_kernel/flash_fwd_splitkv_mla_kernel, mla_combine_kernel
+    type1: get_mla_metadata_kernel, decode kernel, optional mla_combine_kernel
     type2: flash_sparse_prefill_fwd_kernel
     '''
     kernel_pattern = r"(.*)kernel(.*)Device(.*)"
@@ -171,17 +180,15 @@ def batch_read_cycle_from_nculog(filename, fa_cases):
     assert(len(kernel_list) == len(duration_list))
 
     output_list = list()
-    start_flag, end_flag = False, False
-
     j = 0
     fwd_cycle = fwd_cycle_sum = duration = fwd_tc = fwd_l2 = fwd_hbm = extra_duration = 0
     for i in range(len(kernel_list)):
-        op = kernel_list[i]
+        name = kernel_list[i].lower()
         cycle = cycles_list[i]
-        # op_cycles[op] = [cycles_list[i], tc_list[i], l2_list[i], hbm_list[i], duration_list[i]]
-        assert ("fwd" in op.lower() or "mla" in op.lower())
+        main_kernel = _is_main_kernel(name)
+        assert "fwd" in name or "mla" in name or main_kernel
         # find start flag
-        if "get_mla_metadata_kernel" in op.lower() or "flash_sparse_prefill_fwd_kernel" in op.lower():
+        if _is_metadata_kernel(name) or "flash_sparse_prefill_fwd_kernel" in name:
             # new case start
             # op_cycles = dict()
             fwd_cycle = 0
@@ -191,20 +198,23 @@ def batch_read_cycle_from_nculog(filename, fa_cases):
             fwd_l2 = 0
             fwd_hbm = 0
             extra_duration = 0
-        if "fwd" in op.lower(): # flashmla ppu / triton / flashinfer
+        if "fwd" in name or main_kernel:
             fwd_cycle_sum += cycle
             duration += duration_list[i]
-        elif "meta" in op.lower():
+        elif "meta" in name:
             extra_duration = duration_list[i]
 
-        if "sparse" in op.lower() or "splitkv_mla_kernel" in op.lower():
-            # only sum: flash_fwd_splitkv_mla_kernel / flash_sparse_decode_fwd_kernel / flash_sparse_prefill_fwd_kernel
+        if main_kernel:
             fwd_cycle = cycles_list[i]
             fwd_tc = tc_list[i]
             fwd_l2 = l2_list[i]
             fwd_hbm = hbm_list[i]
             # duration = duration_list[i]
-        if "mla_combine_kernel" in op.lower() or "flash_sparse_prefill_fwd_kernel" in op.lower():
+        # Whole-query decode writes its result directly, without a combine.
+        next_op = kernel_list[i + 1].lower() if i + 1 < len(kernel_list) else ""
+        direct_end = main_kernel and (not next_op or _is_metadata_kernel(next_op)
+                                      or "flash_sparse_prefill_fwd_kernel" in next_op)
+        if direct_end or "mla_combine_kernel" in name or "flash_sparse_prefill_fwd_kernel" in name:
             # a case end
             output_list.append({
                 "case name": fa_cases[j].strip(),
@@ -262,7 +272,7 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
     # output_lines.append(new_row)
     if not os.path.exists("./logs"):
         os.makedirs("./logs")
-    kernel_pattern="-k 'regex:fwd*|mla*'"
+    kernel_pattern="-k 'regex:fwd*|mla*|v32_h64_head_split_long_kernel'"
     if consecutive:
         timestamp = str(round(time.time() * 1000))
         log_file = f"./logs/gpu_cycles_single_case_{timestamp}.log"
