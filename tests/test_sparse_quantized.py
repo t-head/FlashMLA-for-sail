@@ -1180,6 +1180,36 @@ def test_v32_h64_page_stride_compaction():
     torch.testing.assert_close(lse, expected_lse.view(batch, 1, 1).expand_as(lse))
 
 
+def test_v32_h64_page_stride_compact_online_max():
+    # Compact 129 scattered keys into 64 + 64 + 1. The first channel rises
+    # from 1 to 3 to 8, so both later tiles must rescale the running sum and PV.
+    batch = 49
+    codes = torch.tensor([1., 2., 4.], dtype=torch.float32)
+    scales = torch.tensor([[1., 2., 1., 1.], [1.5, 0.5, 1., 1.], [2., 1., 0.5, 0.25]],
+                          dtype=torch.float32)
+    raw = _v32_packed_raw(3 * 65, fill=0x7f).view(3, 65, 1, 656)
+    raw[:, :64, :, :512] = codes.to(torch.float8_e4m3fn).view(torch.uint8)[:, None, None, None]
+    raw[:, :64, :, 512:528] = scales.view(torch.uint8)[:, None, None, :]
+    cache = raw.cuda().view(torch.float8_e4m3fn)[:, :64]
+    queries = torch.tensor([1., 0.5], dtype=torch.float32).repeat(32)
+    q = torch.zeros((batch, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = queries.cuda()
+    ids = torch.full((batch, 1, 2048), -1, dtype=torch.int32, device="cuda")
+    ids[..., ::16] = torch.arange(128, dtype=torch.int32, device="cuda")
+    ids[..., -1] = 128
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, flash_mla.get_mla_metadata()[0],
+        softmax_scale=1., is_fp8_kvcache=True, indices=ids)
+
+    # Independent FP32 attention with one value per 128-channel scale group.
+    values = (codes[:, None] * scales).repeat_interleave(64, dim=0)[:129]
+    scores = queries[:, None] * values[:, 0]
+    expected = (scores.softmax(-1) @ values).repeat_interleave(128, dim=-1)
+    expected_lse = scores.logsumexp(-1)[:, None]
+    torch.testing.assert_close(out.float(), expected.cuda().expand_as(out), rtol=0.01, atol=0)
+    torch.testing.assert_close(lse, expected_lse.cuda().expand_as(lse), rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("heads,batch", [
     (128, 2), (128, 4), (128, 10), (128, 14), (128, 32),
     (64, 30), (64, 39),
