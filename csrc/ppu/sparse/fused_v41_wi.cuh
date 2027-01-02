@@ -1057,7 +1057,7 @@ __forceinline__ __device__ void Config<Mode, Heads, EnableNorm, ExtraFP4, Arch, 
                 group_amax = fmaxf(group_amax, __shfl_xor_sync(0xffffffffu, group_amax, offset));
             }
             group_amax = fmaxf(1e-4f, group_amax);
-            const float scale = output::quant_scale(group_amax, format);
+            const float scale = output::quant_scale(group_amax, format, fused.round_sf);
             group_scale_inv = __fdividef(1.0f, scale);
             if((threadIdx.x & 31) == 0 && head < p.real_heads) {
                 reinterpret_cast<float*>(fused.out_sf)[int64_t(p.token_idx) * fused.stride_out_sf_token

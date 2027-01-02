@@ -193,7 +193,7 @@ fused_norm_rope_attn_rope_cast_combine_kernel(const OutputParams<PerTokenScale> 
         amax = 0.0f;
         #pragma unroll
         for (int row = 0; row < kBlockM; ++row) amax = fmaxf(amax, lse_scale[row][0]);
-        const float scale = output::quant_scale(fmaxf(1e-4f, amax), format);
+        const float scale = output::quant_scale(fmaxf(1e-4f, amax), format, params.round_sf);
         const float scale_inv = __fdividef(1.0f, scale);
         if (threadIdx.x == 0) {
             reinterpret_cast<float*>(params.out_sf)[int64_t(token) * params.stride_out_sf_token
@@ -458,7 +458,7 @@ fused_decode_h64_pair_combine(__grid_constant__ const Params params) {
     #pragma unroll
     for (int i = 0; i < kBlockM; ++i) amax = fmaxf(amax, head_max[i]);
 #endif
-    const float scale = output::quant_scale(fmaxf(1e-4f, amax), OutputFormat::FP8);
+    const float scale = output::quant_scale(fmaxf(1e-4f, amax), OutputFormat::FP8, params.round_sf);
     const float inv = __fdividef(1.f, scale);
     if (threadIdx.x == 0)
         reinterpret_cast<float*>(params.out_sf)[int64_t(token) * params.stride_out_sf_token +

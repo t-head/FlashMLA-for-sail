@@ -18,6 +18,7 @@ struct Params {
     uint32_t* out_sf;
     float* lse;
     bool per_token_scale;
+    bool round_sf = false;
     bool apply_output_rope = true;
     core_attn::OutputFormat output_format = core_attn::OutputFormat::FP8;
     bool v4_splitkv = false;

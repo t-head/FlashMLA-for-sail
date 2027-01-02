@@ -288,9 +288,9 @@ struct FusedRow : csa::Task {
         const int64_t first_group = int64_t(token) * 16 + 2 * t.w;
         auto* dst = reinterpret_cast<uint2*>(params->out_fp8) + first_group * 512 + t.wg * 256;
         const float scale0 = fused::output::quant_scale(
-            fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8);
+            fmaxf(peak[0], other.x), fused::core_attn::OutputFormat::FP8, params->round_sf);
         const float scale1 = fused::output::quant_scale(
-            fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8);
+            fmaxf(peak[1], other.y), fused::core_attn::OutputFormat::FP8, params->round_sf);
         if (t.wg == 0 && t.lane == 0) {
             *reinterpret_cast<uint2*>(params->out_sf + first_group) =
                 make_uint2(__float_as_uint(scale0), __float_as_uint(scale1));

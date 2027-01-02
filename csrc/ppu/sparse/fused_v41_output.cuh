@@ -6,8 +6,14 @@
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::output {
 
-__forceinline__ __device__ float quant_scale(float amax, core_attn::OutputFormat format) {
-    return format == core_attn::OutputFormat::INT8 ? amax / 127.0f : amax / 448.0f;
+// Channel4096 keeps FP32 scale storage. Round before computing the inverse
+// so the FP8 payload and its dequantization scale always agree.
+__forceinline__ __device__ float round_scale(float scale, bool round_sf) {
+    return round_sf ? __uint_as_float((__float_as_uint(scale) + 0x7fffffu) & 0xff800000u) : scale;
+}
+
+__forceinline__ __device__ float quant_scale(float amax, core_attn::OutputFormat format, bool round_sf = false) {
+    return format == core_attn::OutputFormat::INT8 ? amax / 127.0f : round_scale(amax / 448.0f, round_sf);
 }
 
 struct Block32Scale {

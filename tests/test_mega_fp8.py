@@ -613,3 +613,21 @@ def test_native_fp8_late_probability_peak():
                              args["extra_topk_length"][:4], args["token_positions"][:4],
                              angles, False, args["attn_sink"])
         check(tuple(x[:4] for x in result), expected, 64)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("heads,tokens,sparse", [(64, 4, 0), (64, 32, 512), (128, 4, 512)])
+@torch.inference_mode()
+def test_mega_channelwise_round_sf(native, heads, tokens, sparse):
+    _, _, args, oracle = make_case(tokens=tokens, heads=heads, window=128, sparse=sparse)
+    if not native:
+        args = bf16_args(args)
+    args.update(use_fp8_compute=native, num_per_channels=4096,
+                use_tma_aligned_col_major_sf=False, use_packed_ue8m0=False)
+    args["round_sf"] = False
+    _, raw, lse = decode(**args)
+    args["round_sf"] = True
+    result = decode(**args)
+    torch.testing.assert_close(result[1], torch.exp2(raw.log2().ceil()), rtol=0, atol=0)
+    torch.testing.assert_close(result[2], lse, rtol=0, atol=0)
+    check(result, oracle(), heads)

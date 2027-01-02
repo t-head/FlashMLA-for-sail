@@ -108,7 +108,9 @@ def prefill(
             0 selects BF16 with no scale. ±32 uses one packed UE8M0 scale per 32 values;
             ±4096 uses one FP32 scale per token and WV group.
         use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0: All True for ±32,
-            all False for ±4096, and ignored for BF16.
+            ignored for BF16. For ±4096 use False for all three, except that D512
+            FP8 output (4096) accepts round_sf=True to round each FP32 scale
+            up to a power of two before casting.
 
     Args (Core Attn):
         q: [s_q, h_q, d_qk], permuted BF16 from the Q projection, or for native
@@ -234,7 +236,9 @@ def decode(
             per WV group (4096 values).
             0 gives torch.bfloat16 with out_sf=None on either architecture. INT8 requires SM80.
         use_tma_aligned_col_major_sf: True for ±32. False for ±4096.
-        round_sf: True for ±32. False for ±4096.
+        round_sf: True for ±32. For D512 with 4096, True rounds each FP32
+            output scale up to a power of two before casting. Otherwise
+            False for ±4096. This does not affect Q or KV scales.
         use_packed_ue8m0: True for ±32. False for ±4096.
             For num_per_channels == 0, all three scale flags are ignored. Pass False for each.
 

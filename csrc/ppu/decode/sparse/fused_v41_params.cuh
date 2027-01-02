@@ -73,6 +73,7 @@ inline void init_fused_quantization(Output& p, const Params& params) {
     p.cos_sin_cache = params.cos_sin_cache;
     p.out_fp8 = params.out_fp8;
     p.output_format = params.output_format;
+    p.round_sf = params.round_sf;
     p.out_sf = params.out_sf;
     p.stride_out_sf_group = params.stride_out_sf_group;
     p.stride_out_sf_word = params.stride_out_sf_word;
@@ -89,6 +90,7 @@ inline combine::Params make_fused_combine(const Params& params, const SplitKVPar
     c.per_token_scale = PerTokenScale;
     c.apply_output_rope = HeadDim == 512;
     c.output_format = params.output_format;
+    c.round_sf = params.round_sf;
     c.num_splits = split.num_splits;
     c.lse_accum = split.lse_accum;
     c.o_accum = split.o_accum;

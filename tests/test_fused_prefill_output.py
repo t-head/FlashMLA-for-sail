@@ -150,3 +150,16 @@ def test_prefill_rejects_invalid_outputs(api, bad):
         scale = scale.contiguous()
     with pytest.raises(RuntimeError, match="out_data|out_scale|prefill outputs"):
         api.prefill(**args, out_data=data, out_scale=scale)
+
+
+def test_prefill_channelwise_round_sf(api):
+    args, data, scale = _case(per_token=True)
+    ref, raw, _, _ = api.prefill(**args)
+    args["round_sf"] = True
+    out, sf, _, _ = api.prefill(**args, out_data=data[:7], out_scale=scale[:7])
+    torch.testing.assert_close(sf, torch.exp2(raw.log2().ceil()), rtol=0, atol=0)
+    torch.testing.assert_close(out.float() * sf, ref.float() * raw, rtol=0.13, atol=1e-5)
+
+    args["num_per_channels"] = -4096
+    with pytest.raises(RuntimeError, match="Rounded per-token scales require D512 FP8 output"):
+        api.prefill(**args)
