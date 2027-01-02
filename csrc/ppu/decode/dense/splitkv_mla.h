@@ -50,6 +50,15 @@ void run_mha_fwd_splithd_splitkv_dispatch(Flash_fwd_params &params, hggcStream_t
     if (!is_sm89_or_newer()) {
         // FP8 is only supported on SM89+ architecture (see dense_decode.h check)
         if constexpr (!std::is_same_v<T, cutlass::float_e4m3_t>){
+            if constexpr (std::is_same_v<T, cutlass::bfloat16_t> && Headdim == 576 && Headdim_V == 512) {
+                if (params.block_table && (reinterpret_cast<uintptr_t>(params.o_ptr) & 3u) == 0 &&
+                        (params.o_row_stride & 1) == 0 && use_dense_wipc_m64n64(
+                            dprops, true, params.seqlen_q, params.page_block_size,
+                            params.b, int64_t(params.max_num_blocks_per_seq) * params.page_block_size)) {
+                    run_flash_splitkv_wipc_m64n64_bf16(params, stream);
+                    return;
+                }
+            }
             if (cross_cut) {
                 // support seqlen_q > 16.
                 // constexpr static int kBlockN= 32;
@@ -115,6 +124,18 @@ void run_mha_fwd_splithd_splitkv_dispatch(Flash_fwd_params &params, hggcStream_t
                     });
                 }
             } else {
+                if constexpr (std::is_same_v<T, cutlass::bfloat16_t> && Headdim == 576 && Headdim_V == 512) {
+                    if (params.block_table && use_dense_cpasync_m16n16_810e(
+                            dprops, true, params.seqlen_q, params.page_block_size, Headdim, Headdim_V,
+                            params.q_ptr, params.k_ptr, params.o_ptr,
+                            params.q_batch_stride, params.q_head_stride, params.q_row_stride,
+                            params.k_batch_stride, params.k_head_stride, params.k_row_stride,
+                            params.o_batch_stride, params.o_head_stride, params.o_row_stride)) {
+                        run_flash_splitkv_fwd<Flash_fwd_kernel_traits<
+                            576, 16, 16, 4, true, true, cutlass::bfloat16_t, 512, false, false>, false, false>(params, stream);
+                        return;
+                    }
+                }
                 constexpr bool USE_MMA_M8 = 1;
                 constexpr static int kBlockN = 16;  // == kBlockNPagedPerAiuLoad
                 SEQLENG_SWITCH_ALIGN(params.seqlen_q, [&] {
@@ -131,7 +152,7 @@ void run_mha_fwd_splithd_splitkv_dispatch(Flash_fwd_params &params, hggcStream_t
         if constexpr (std::is_same_v<T, cutlass::bfloat16_t> && Headdim == 576 && Headdim_V == 512) {
             if (params.block_table && (reinterpret_cast<uintptr_t>(params.o_ptr) & 3u) == 0 &&
                     (params.o_row_stride & 1) == 0 && use_dense_wipc_m64n64(
-                        dprops->major == 8 && dprops->minor == 9, true, params.seqlen_q, params.page_block_size,
+                        dprops, true, params.seqlen_q, params.page_block_size,
                         params.b, int64_t(params.max_num_blocks_per_seq) * params.page_block_size)) {
                 run_flash_splitkv_wipc_m64n64_bf16(params, stream);
                 return;

@@ -47,8 +47,30 @@ dense_attn_decode_interface(
         // TORCH_CHECK(seqlens_k.is_contiguous());
         TORCH_CHECK(seqlens_k.dtype() == torch::kInt32);
 
+        const auto *dprops = at::cuda::getCurrentDeviceProperties();
+        const bool sm89 = dprops->major == 8 && dprops->minor == 9;
+        const bool bf16 = q.dtype() == torch::kBFloat16;
+        const int head_size = sizes[3];
+        const int64_t kv_capacity = int64_t(block_table.size(1)) * page_block_size;
+        const void *o_ptr_chk = out_.has_value() ? out_->data_ptr() : nullptr;
+        const int64_t o_s0 = out_.has_value() ? out_->stride(0) : 0;
+        const int64_t o_s1 = out_.has_value() ? out_->stride(1) : 0;
+        const int64_t o_s2 = out_.has_value() ? out_->stride(2) : 0;
+        const bool use_cpasync_m16 = use_dense_cpasync_m16n16_810e(
+            dprops, bf16, seqlen_q, page_block_size, head_size, head_size_v,
+            q.data_ptr(), kcache.data_ptr(), o_ptr_chk,
+            q.stride(0), q.stride(2), q.stride(1),
+            kcache.stride(0), kcache.stride(2), kcache.stride(1),
+            o_s0, o_s2, o_s1);
+        const bool use_wipc = !use_cpasync_m16 &&
+            use_dense_wipc_m64n64(dprops, bf16, seqlen_q, page_block_size, batch_size, kv_capacity);
+
         int block_size_n;
-        if (!is_sm89_or_newer()) {
+        if (use_cpasync_m16) {
+            block_size_n = 16;
+        } else if (use_wipc) {
+            block_size_n = 64;
+        } else if (!is_sm89_or_newer()) {
             block_size_n = use_cross_cut(seqlen_q, batch_size)
                          ? (seqlen_q > 32 && seqlen_q <= 64 ? 64 : 32) : 16;
         } else {
@@ -56,21 +78,42 @@ dense_attn_decode_interface(
             block_size_n = dense_decode_block_size_n(qkv_fp8);
         }
 
-        const auto *dprops = at::cuda::getCurrentDeviceProperties();
-        const bool sm89 = dprops->major == 8 && dprops->minor == 9;
-        const bool bf16 = q.dtype() == torch::kBFloat16;
-        const int64_t kv_capacity = int64_t(block_table.size(1)) * page_block_size;
-        const bool use_wipc = use_dense_wipc_m64n64(
-            sm89, bf16, seqlen_q, page_block_size, batch_size, kv_capacity);
-
         int num_sm_parts = 0;
         int num_adaptive_tiers = 0;
         int adaptive_tier_parts[kMaxAdaptivePartTiers] = {};
         int adaptive_tier_max_blocks[kMaxAdaptivePartTiers] = {};
-        if (use_wipc) {
+        if (use_cpasync_m16) {
+            const int cu_count = get_logical_sm_count(dprops);
+            const int top_parts = std::max(1, (6 * cu_count) / num_heads_k);
+            if (num_heads_k == 1 && cu_count == 20) {
+                struct TierSpec { int max_blocks; int parts; };
+                const TierSpec lower_tiers[] = {
+                    {32, 4},
+                    {100, 20},
+                    {240, 40},
+                    {800, 60},
+                };
+                const int64_t max_kv_blocks = std::max<int64_t>(
+                    batch_size,
+                    int64_t(batch_size) * cutlass::ceil_div(kv_capacity, int64_t(block_size_n)));
+                num_sm_parts = top_parts;
+                for (const auto &tier : lower_tiers) {
+                    if (max_kv_blocks < tier.max_blocks) {
+                        num_sm_parts = tier.parts;
+                        break;
+                    }
+                    adaptive_tier_max_blocks[num_adaptive_tiers] = tier.max_blocks;
+                    adaptive_tier_parts[num_adaptive_tiers] = tier.parts;
+                    ++num_adaptive_tiers;
+                }
+            } else {
+                num_sm_parts = top_parts;
+            }
+        } else if (use_wipc) {
             const int tiles = (seqlen_q - 1) / kDenseWipcBlockM + 1;
-            const int cu_count = dprops->multiProcessorCount;
-            const bool sm89_39cu = cu_count == 39 && num_heads_k == 1;
+            const int cu_count = get_logical_sm_count(dprops);
+            const bool sm89_39cu = sm89 && cu_count == 39 && num_heads_k == 1;
+            const bool sm80_20cu = !sm89 && cu_count == 20 && num_heads_k == 1;
             if (sm89_39cu && (tiles == 2 || tiles == 3)) {
                 num_sm_parts = cu_count / tiles;
             } else if (sm89_39cu &&
@@ -140,6 +183,42 @@ dense_attn_decode_interface(
                 }
             } else if (sm89_39cu && tiles > 12 && batch_size <= 8 && kv_capacity <= 8192) {
                 num_sm_parts = std::max(1, cu_count / tiles);
+            } else if (sm80_20cu && (tiles == 1 || tiles == 2 || tiles == 4 || tiles == 5 || tiles == 10)) {
+                // Exact divisors of 20 CUs achieve 100% CU utilization in 1 wave.
+                num_sm_parts = cu_count / tiles;
+            } else if (sm80_20cu && (tiles == 8 || tiles == 6 || tiles == 3)) {
+                struct TierSpec { int max_blocks; int parts; };
+                TierSpec lower_tiers[kMaxAdaptivePartTiers];
+                int n_lower = 0;
+                int top_parts = 20;
+                if (tiles == 8) {
+                    // 2->16 CTAs (1W), 5->40 CTAs (2W, 100%), 15->120 CTAs (6W, 100%)
+                    lower_tiers[n_lower++] = {45, 2};
+                    lower_tiers[n_lower++] = {10000, 5};
+                    top_parts = 15;
+                } else if (tiles == 6) {
+                    // 3->18 CTAs (1W, 90%), 10->60 CTAs (3W, 100%)
+                    lower_tiers[n_lower++] = {280, 3};
+                    top_parts = 10;
+                } else {
+                    // tiles == 3: 6->18 CTAs (90%), 13->39 CTAs (97.5%), 20->60 CTAs (100%)
+                    lower_tiers[n_lower++] = {400, 6};
+                    lower_tiers[n_lower++] = {1400, 13};
+                    top_parts = 20;
+                }
+                const int64_t max_kv_blocks = std::max<int64_t>(
+                    batch_size,
+                    int64_t(batch_size) * cutlass::ceil_div(kv_capacity, int64_t(block_size_n)));
+                num_sm_parts = top_parts;
+                for (int t = 0; t < n_lower; ++t) {
+                    if (max_kv_blocks < lower_tiers[t].max_blocks) {
+                        num_sm_parts = lower_tiers[t].parts;
+                        break;
+                    }
+                    adaptive_tier_max_blocks[num_adaptive_tiers] = lower_tiers[t].max_blocks;
+                    adaptive_tier_parts[num_adaptive_tiers] = lower_tiers[t].parts;
+                    ++num_adaptive_tiers;
+                }
             } else {
                 num_sm_parts = get_num_sm_parts(seqlen_q, num_heads_k, batch_size, /*is_sparse_attn=*/false, kDenseWipcBlockM);
             }

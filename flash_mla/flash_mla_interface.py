@@ -29,6 +29,7 @@ class FlashMLASchedMeta:
         extra_topk: Optional[int]
 
         enable_batch_invariant: bool
+        q_dtype: Optional[torch.dtype] = None
 
     have_initialized: bool = False
 
@@ -209,6 +210,7 @@ def flash_mla_with_kvcache(
             extra_k_page_block_size,
             extra_topk,
             enable_batch_invariant,
+            q.dtype,
         )
         # Metadata will be generated lazily in C++ on first call
 
@@ -229,6 +231,12 @@ def flash_mla_with_kvcache(
         assert sched_meta.config.extra_topk == extra_topk, "sched_meta.config.extra_topk must be equal to the last dim of extra_indices_in_kvcache." + helper_msg
         if sched_meta.config.enable_batch_invariant != enable_batch_invariant:
             raise ValueError("sched_meta.config.enable_batch_invariant must match." + helper_msg)
+        if sched_meta.config.q_dtype != q.dtype:
+            sched_meta.tile_scheduler_metadata = None
+            sched_meta.num_splits = None
+            sched_meta.hs64_tile_scheduler_metadata = None
+            sched_meta.hs64_num_splits = None
+            sched_meta.config.q_dtype = q.dtype
 
     # Dispatch to appropriate C++ function based on whether indices are provided
     if topk is not None:

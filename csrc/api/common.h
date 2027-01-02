@@ -97,12 +97,59 @@ static inline int gcd(int a, int b) {
 
 inline constexpr int kDenseWipcBlockM = 64;
 
-inline bool use_dense_wipc_m64n64(bool sm89, bool bf16, int rows, int page_size,
+inline int get_logical_sm_count(const hggcDeviceProp *dprops) {
+    if (std::string(dprops->name).find("810E") != std::string::npos) {
+        return 20;
+    }
+    return dprops->multiProcessorCount;
+}
+
+inline bool is_810e_device(const hggcDeviceProp *dprops) {
+    return dprops->major == 8 && dprops->minor == 0 &&
+           std::string(dprops->name).find("810E") != std::string::npos;
+}
+
+inline bool use_dense_cpasync_m16n16_810e(
+    const hggcDeviceProp *dprops, bool bf16, int rows, int page_size,
+    int head_dim, int head_dim_v,
+    const void *q_ptr, const void *k_ptr, const void *o_ptr,
+    int64_t q_batch_stride, int64_t q_head_stride, int64_t q_row_stride,
+    int64_t k_batch_stride, int64_t k_head_stride, int64_t k_row_stride,
+    int64_t o_batch_stride, int64_t o_head_stride, int64_t o_row_stride) {
+    if (!is_810e_device(dprops) || !bf16 || page_size != 64 ||
+        head_dim != 576 || head_dim_v != 512 || rows < 1 || rows > 16) {
+        return false;
+    }
+    const char *env = std::getenv("FLASHMLA_DENSE_LOWM");
+    if (env && std::strcmp(env, "0") == 0) return false;
+    const char *wipc_env = std::getenv("FLASHMLA_DENSE_WIPC");
+    if (!env && wipc_env && std::strcmp(wipc_env, "0") == 0) return false;
+    return ((reinterpret_cast<uintptr_t>(o_ptr) & 3u) == 0) &&
+           ((o_batch_stride & 1) == 0) && ((o_head_stride & 1) == 0) && ((o_row_stride & 1) == 0) &&
+           ((reinterpret_cast<uintptr_t>(q_ptr) & 15u) == 0) &&
+           ((reinterpret_cast<uintptr_t>(k_ptr) & 15u) == 0) &&
+           ((q_batch_stride & 7) == 0) && ((q_head_stride & 7) == 0) && ((q_row_stride & 7) == 0) &&
+           ((k_batch_stride & 7) == 0) && ((k_head_stride & 7) == 0) && ((k_row_stride & 7) == 0);
+}
+
+inline bool is_dense_wipc_supported_arch(const hggcDeviceProp *dprops) {
+    if (dprops->major == 8 && dprops->minor == 9) return true;
+    if (dprops->major == 8 && dprops->minor == 0) {
+        return std::string(dprops->name).find("610") == std::string::npos;
+    }
+    return false;
+}
+
+inline bool use_dense_wipc_m64n64(const hggcDeviceProp *dprops, bool bf16, int rows, int page_size,
                                   int batch_size, int64_t kv_capacity) {
-    if (!sm89 || !bf16 || page_size != 64 || rows < 1) return false;
+    if (!is_dense_wipc_supported_arch(dprops) || !bf16 || page_size != 64 || rows < 1) return false;
     const char *mode = std::getenv("FLASHMLA_DENSE_WIPC");
     if (mode && std::strcmp(mode, "0") == 0) return false;
-    return rows >= 36 || (batch_size >= 2 && kv_capacity >= 2048) || kv_capacity >= 32768;
+    if (dprops->major == 8 && dprops->minor == 9) {
+        return rows >= 36 || (batch_size >= 2 && kv_capacity >= 2048) || kv_capacity >= 32768;
+    }
+    // On 810E (SM80, 20 CU), WIPC handles all M > 16 (2M x 4N for 17<=M<=32, 4M x 2N for M>32).
+    return rows > 16;
 }
 
 static inline int
@@ -118,19 +165,20 @@ get_num_sm_parts(
     int block_size_m;
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
-    int sm_count = dprops->multiProcessorCount;
+    int sm_count = get_logical_sm_count(dprops);
     // static set occupancy priori knowledge.
     int occupancy;
-    // #if ACOMPUTE_VERSION == 10000
-    if (std::string(dprops->name).find("810E") != std::string::npos) {
-        sm_count = 20;
-    }
     if (is_sparse_attn) {
         block_size_m = 64;
         occupancy = 1;
     } else if (!is_sm89_or_newer()) {
-        block_size_m = num_heads_per_head_k > 64 ? 128 : (num_heads_per_head_k <= 32 ? (num_heads_per_head_k + 16 - 1) / 16 * 16: 64);
-        occupancy = block_size_m == 8 ? 7 : block_size_m == 16 ? 7 : block_size_m == 32 ? 4 : 1;
+        if (dense_block_m) {
+            block_size_m = dense_block_m;
+            occupancy = 1;
+        } else {
+            block_size_m = num_heads_per_head_k > 64 ? 128 : (num_heads_per_head_k <= 32 ? (num_heads_per_head_k + 16 - 1) / 16 * 16: 64);
+            occupancy = block_size_m == 8 ? 7 : block_size_m == 16 ? 7 : block_size_m == 32 ? 4 : 1;
+        }
     } else {
         // btv105 small head size use cross split
         block_size_m = dense_block_m ? dense_block_m :
