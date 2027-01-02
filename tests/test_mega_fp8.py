@@ -520,6 +520,49 @@ def test_native_fp8_rotated_query_replay(window, sparse, stride_extra, tokens):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("tokens,sparse", [(256, 512), (256, 0), (512, 512)])
+def test_native_fp8_verify_pv_default(monkeypatch, tokens, sparse):
+    from flash_mla.fused_norm_rope_attn_rope_cast import NativeFP8SparseRows
+
+    _, projected, args, _ = make_case(
+        tokens=tokens, window=128, sparse=sparse, norm=False, ragged=False, q_scale=1.
+    )
+    packed = projected.contiguous().view(tokens, 32, 64, 16).to(torch.float8_e4m3fn)
+    args.update(q=packed, use_fp8_compute=True, num_per_channels=4096, round_sf=False,
+                use_tma_aligned_col_major_sf=False, use_packed_ue8m0=False)
+    args["topk_length"] = torch.full((tokens,), 128, dtype=torch.int32, device=packed.device)
+    prefer_fp32 = (tokens == 256 and sparse == 512
+                   and torch.cuda.get_device_properties(packed.device).multi_processor_count == 39)
+
+    def capture(setting):
+        if setting is None:
+            monkeypatch.delenv("FLASHMLA_NATIVE_FP8_HALF_PV", raising=False)
+        else:
+            monkeypatch.setenv("FLASHMLA_NATIVE_FP8_HALF_PV", setting)
+        decode(**args, sparse_rows=NativeFP8SparseRows() if sparse else None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = decode(**args, sparse_rows=NativeFP8SparseRows() if sparse else None)
+        return graph, result
+
+    arms = [capture(setting) for setting in (None, "0", "all", "1")]
+
+    def bitwise(a, b):
+        return all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(a, b))
+
+    for changed in (False, True):
+        if changed:
+            args["topk_length"][::2] = 73
+        for graph, _ in arms:
+            graph.replay()
+        default, fp32, half, mixed = [out for _, out in arms]
+        assert bitwise(default, fp32 if prefer_fp32 else half)
+        assert bitwise(mixed, half if sparse else fp32)
+        if prefer_fp32:
+            assert not bitwise(half, fp32)
+
+
+@torch.inference_mode()
 def test_native_fp8_verify_early_gather():
     from flash_mla.fused_norm_rope_attn_rope_cast import NativeFP8SparseRows
 
