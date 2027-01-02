@@ -55,8 +55,35 @@ def worker(gpu_id, fa_cases, output, device, is_local, backend, args):
 #     "ppu":  ["ce__cycles_elapsed.max", "cu__inst_executed_pipe_tensor_fp16.avg.pct_of_peak_sustained_active", "launch__waves_per_cu"],
 # }
 
-def read_cycle_from_nculog(filename):
-    kernel_pattern = r"(.*)kernel(.*)Device(.*)"
+# Match base names as well as the qualified names printed by ACU.
+_H64_SPLIT = "v32_h64_head_split_kernel"
+_HEAD_SPLIT_MAINS = (
+    "v32_h64_head_split_long_kernel",
+    _H64_SPLIT,
+    "v32_h128_head_split_long_w8_kernel",
+)
+_HEAD_SPLIT_COMBINE = "v32_h64_head_split_combine"
+_KERNEL_FILTER = "|".join(("fwd*", "mla*", *_HEAD_SPLIT_MAINS, _HEAD_SPLIT_COMBINE))
+
+
+def _is_metadata_kernel(name):
+    return "get_mla_metadata_kernel" in name or "get_mla_uniform_sparse_metadata_kernel" in name
+
+
+def _is_combine_kernel(name):
+    return "mla_combine_kernel" in name or _HEAD_SPLIT_COMBINE in name
+
+
+def _is_main_kernel(name):
+    if _is_metadata_kernel(name) or _is_combine_kernel(name):
+        return False
+    return ("sparse" in name or "splitkv_mla_kernel" in name
+            or any(kernel in name for kernel in _HEAD_SPLIT_MAINS))
+
+
+def _read_kernel_metrics(filename):
+    # The head-split combine entry point has no "kernel" suffix.
+    kernel_pattern = rf"(?:kernel|{_HEAD_SPLIT_COMBINE}).*Device"
     duration_pattern = "__time_duration.sum"
     cycles_pattern = "__cycles_elapsed.max"
     tc_pattern = "_tensor_(.*)avg.pct_of_peak_sustained" # cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed
@@ -89,125 +116,66 @@ def read_cycle_from_nculog(filename):
                     fwd_time = fwd_time/1000
                 duration_list.append(round(fwd_time,4))
 
-    assert len(kernel_list) == len(cycles_list), f"{len(kernel_list)}, {len(cycles_list)}"
-    assert len(kernel_list) == len(tc_list), f"{len(kernel_list)}, {len(tc_list)}"
-    assert(len(kernel_list) == len(l2_list))
-    assert(len(kernel_list) == len(hbm_list))
-    assert(len(kernel_list) == len(duration_list))
-
-
-    op_cycles = dict()
-    fwd_cycle = 0
-    fwd_cycle_sum = 0 # sum of 3 kernels
-    duration = 0
-    fwd_tc = 0
-    fwd_l2 = 0
-    fwd_hbm = 0
-
-    for i in range(len(kernel_list)):
-        op = kernel_list[i]
-        cycle = cycles_list[i]
-        op_cycles[op] = [cycles_list[i], tc_list[i], l2_list[i], hbm_list[i], duration_list[i]]
-        assert ("fwd" in op.lower() or "mla" in op.lower())
-        if "fwd" in op.lower() or "mla" in op.lower(): # flashmla ppu / triton / flashinfer
-            fwd_cycle_sum += cycle
-        if "sparse" in op.lower() or "splitkv_mla_kernel" in op.lower():
-            # only sum: flash_fwd_splitkv_mla_kernel / flash_sparse_decode_fwd_kernel / flash_sparse_prefill_fwd_kernel
-            fwd_cycle = cycles_list[i]
-            fwd_tc = tc_list[i]
-            fwd_l2 = l2_list[i]
-            fwd_hbm = hbm_list[i]
-            duration = duration_list[i]
-
-    # calculate statistics data
-    if fwd_cycle_sum != 0:
-        # fwd unit case
-        return fwd_cycle_sum, fwd_tc, fwd_l2, fwd_hbm, fwd_cycle, duration, op_cycles
-    else:
+    metrics = (kernel_list, cycles_list, tc_list, l2_list, hbm_list, duration_list)
+    if any(len(values) != len(kernel_list) for values in metrics):
+        raise RuntimeError(f"Incomplete profiler metrics in {filename}: {[len(v) for v in metrics]}")
+    if not kernel_list:
         raise RuntimeError(f"No profiler metrics found in {filename}")
+    # A truncated split launch must not look like a completed direct case.
+    for i, op in enumerate(kernel_list):
+        if _H64_SPLIT in op.lower() and (
+                i + 1 == len(kernel_list) or _HEAD_SPLIT_COMBINE not in kernel_list[i + 1].lower()):
+            raise RuntimeError(f"Missing head-split combine after {op}")
+    return list(zip(*metrics))
+
+
+def read_cycle_from_nculog(filename):
+    # Total cycles include metadata and combine. Inner cycles and duration
+    # cover every attention launch, including both the prefix and split tail.
+    op_cycles = {}
+    total_cycles = inner_cycles = duration = 0
+    peak_cycles = fwd_tc = fwd_l2 = fwd_hbm = 0
+    for op, cycle, tc, l2, hbm, time_us in _read_kernel_metrics(filename):
+        op_cycles[op] = [cycle, tc, l2, hbm, time_us]
+        total_cycles += cycle
+        if _is_main_kernel(op.lower()):
+            inner_cycles += cycle
+            duration += time_us
+            # Counter percentages have different denominators. Report the
+            # busiest main kernel's measurements, not the last short tail.
+            if cycle > peak_cycles:
+                peak_cycles, fwd_tc, fwd_l2, fwd_hbm = cycle, tc, l2, hbm
+    if not total_cycles or all(_is_metadata_kernel(op.lower()) for op in op_cycles):
+        raise RuntimeError(f"No profiler metrics found in {filename}")
+    return total_cycles, fwd_tc, fwd_l2, fwd_hbm, inner_cycles, duration, op_cycles
+
 
 def batch_read_cycle_from_nculog(filename, fa_cases):
-    '''
-    type1: get_mla_metadata_kernel, flash_sparse_decode_fwd_kernel/flash_fwd_splitkv_mla_kernel, mla_combine_kernel
-    type2: flash_sparse_prefill_fwd_kernel
-    '''
-    kernel_pattern = r"(.*)kernel(.*)Device(.*)"
-    duration_pattern = "__time_duration.sum"
-    cycles_pattern = "__cycles_elapsed.max"
-    tc_pattern = "_tensor_(.*)avg.pct_of_peak_sustained" # cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed
-    # "dram__throughput.avg.pct_of_peak_sustained_elapsed" or "ppu__dram_throughput.avg.pct_of_peak_sustained_elapsed"
-    l2_pattern = "hit_rate.pct"
-    hbm_pattern = "throughput.avg.pct_of_peak_sustained_elapsed"
+    """Sum the forward launches through combine, reporting metadata separately."""
+    metrics = _read_kernel_metrics(filename)
+    output_list = []
+    fwd_cycle_sum = duration = extra_duration = 0
+    peak_cycles = fwd_tc = fwd_l2 = fwd_hbm = 0
+    for i, (op, cycle, tc, l2, hbm, time_us) in enumerate(metrics):
+        name = op.lower()
+        if _is_metadata_kernel(name):
+            extra_duration = time_us
+            continue
 
-    kernel_list = []
-    duration_list = []
-    cycles_list = []
-    tc_list = []
-    l2_list = []
-    hbm_list = []
-
-    with open(filename, newline='') as log_file:
-        for line in log_file.read().split("\n"):
-            if re.search(kernel_pattern, line, re.IGNORECASE):
-                kernel_list.append(line.strip())
-            if re.search(cycles_pattern, line):
-                cycles_list.append(int(line.strip().split()[-1]))
-            if re.search(tc_pattern, line):
-                tc_list.append(float(line.strip().split()[-1]))
-            if re.search(l2_pattern, line):
-                l2_list.append(float(line.strip().split()[-1]))
-            if re.search(hbm_pattern, line):
-                hbm_list.append(float(line.strip().split()[-1]))
-            if re.search(duration_pattern, line):
-                fwd_time = float(line.strip().split()[-1])
-                if "ns" in line: # ppu return ns, gpu return us
-                    fwd_time = fwd_time/1000
-                duration_list.append(round(fwd_time,4))
-
-    assert(len(kernel_list) == len(cycles_list))
-    assert(len(kernel_list) == len(tc_list))
-    assert(len(kernel_list) == len(l2_list))
-    assert(len(kernel_list) == len(hbm_list))
-    assert(len(kernel_list) == len(duration_list))
-
-    output_list = list()
-    start_flag, end_flag = False, False
-
-    j = 0
-    fwd_cycle = fwd_cycle_sum = duration = fwd_tc = fwd_l2 = fwd_hbm = extra_duration = 0
-    for i in range(len(kernel_list)):
-        op = kernel_list[i]
-        cycle = cycles_list[i]
-        # op_cycles[op] = [cycles_list[i], tc_list[i], l2_list[i], hbm_list[i], duration_list[i]]
-        assert ("fwd" in op.lower() or "mla" in op.lower())
-        # find start flag
-        if "get_mla_metadata_kernel" in op.lower() or "flash_sparse_prefill_fwd_kernel" in op.lower():
-            # new case start
-            # op_cycles = dict()
-            fwd_cycle = 0
-            fwd_cycle_sum = 0 # sum of 3 kernels
-            duration = 0
-            fwd_tc = 0
-            fwd_l2 = 0
-            fwd_hbm = 0
-            extra_duration = 0
-        if "fwd" in op.lower(): # flashmla ppu / triton / flashinfer
+        main = _is_main_kernel(name)
+        combine = _is_combine_kernel(name)
+        if main or combine or "fwd" in name:
             fwd_cycle_sum += cycle
-            duration += duration_list[i]
-        elif "meta" in op.lower():
-            extra_duration = duration_list[i]
+            duration += time_us
+        if main and cycle > peak_cycles:
+            peak_cycles, fwd_tc, fwd_l2, fwd_hbm = cycle, tc, l2, hbm
 
-        if "sparse" in op.lower() or "splitkv_mla_kernel" in op.lower():
-            # only sum: flash_fwd_splitkv_mla_kernel / flash_sparse_decode_fwd_kernel / flash_sparse_prefill_fwd_kernel
-            fwd_cycle = cycles_list[i]
-            fwd_tc = tc_list[i]
-            fwd_l2 = l2_list[i]
-            fwd_hbm = hbm_list[i]
-            # duration = duration_list[i]
-        if "mla_combine_kernel" in op.lower() or "flash_sparse_prefill_fwd_kernel" in op.lower():
-            # a case end
+        # A direct prefix followed by split work belongs to the same case.
+        next_op = metrics[i + 1][0].lower() if i + 1 < len(metrics) else ""
+        direct_end = main and (not next_op or _is_metadata_kernel(next_op)
+                               or "flash_sparse_prefill_fwd_kernel" in next_op)
+        if direct_end or combine or "flash_sparse_prefill_fwd_kernel" in name:
             output_list.append({
-                "case name": fa_cases[j].strip(),
                 "op time in us": duration,
                 "pmu cycles": fwd_cycle_sum,
                 "pmu flops util": fwd_tc,
@@ -215,10 +183,14 @@ def batch_read_cycle_from_nculog(filename, fa_cases):
                 "pmu l2 util": fwd_l2,
                 "get_mla_metadata_kernel": extra_duration,
             })
-            j += 1
+            fwd_cycle_sum = duration = extra_duration = 0
+            peak_cycles = fwd_tc = fwd_l2 = fwd_hbm = 0
     if len(output_list) != len(fa_cases):
         raise RuntimeError(f"Profiler returned {len(output_list)} cases; expected {len(fa_cases)}")
+    for row, case in zip(output_list, fa_cases):
+        row["case name"] = case.strip()
     return output_list
+
 
 def clean_casename(name):
     _need_replace = ['--', '=', 'format', 'Formatted', '[', ']', ":", "*", " ", ","]
@@ -262,7 +234,7 @@ def run_fa_cycle_on_device(fa_cases, output_file, dev="gpu", run_local=False, ba
     # output_lines.append(new_row)
     if not os.path.exists("./logs"):
         os.makedirs("./logs")
-    kernel_pattern="-k 'regex:fwd*|mla*'"
+    kernel_pattern = f"-k 'regex:{_KERNEL_FILTER}'"
     if consecutive:
         timestamp = str(round(time.time() * 1000))
         log_file = f"./logs/gpu_cycles_single_case_{timestamp}.log"

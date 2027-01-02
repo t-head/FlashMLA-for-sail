@@ -1074,6 +1074,142 @@ def test_v32_packed_sparse_mtp(heads, batch, width):
             torch.testing.assert_close(lse[:, :, i], torch.full_like(lse[:, :, i], log_count))
 
 
+@pytest.mark.parametrize("batch,sq,pages", [(49, 1, 8), (49, 1, 4), (7, 4, 8), (7, 4, 16)])
+@pytest.mark.parametrize("padding", [0, 1, 2])
+def test_v32_h64_page_stride(batch, sq, pages, padding):
+    # Distinct pages hold 1, 2 and 4. Poison the padding so treating a
+    # logical KV index as a physical row cannot silently pass the test.
+    blocks = batch * pages
+    raw = _v32_packed_raw(blocks * (64 + padding), fill=0x7f).view(blocks, 64 + padding, 1, 656)
+    for page, code in enumerate((0x38, 0x40, 0x48)):
+        raw[page, :64, :, :512] = code
+    cache = raw.cuda().view(torch.float8_e4m3fn)[:, :64]
+    q = torch.zeros((batch, sq, 64, 576), dtype=torch.bfloat16, device="cuda")
+    ids = torch.full((batch, sq, 2048), -1, dtype=torch.int32, device="cuda")
+    metadata, splits = flash_mla.get_mla_metadata()
+    for slots in ([0, 1, 2, 3], [0, 63, 1024, 2047]):
+        ids.fill_(-1)
+        ids[..., slots] = torch.tensor([63, 64, 127, 128], dtype=torch.int32, device="cuda")
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, cache, None, None, 512, metadata, splits,
+            is_fp8_kvcache=True, indices=ids)
+        torch.testing.assert_close(out, torch.full_like(out, 2.25), rtol=0, atol=0)
+        torch.testing.assert_close(lse, torch.full_like(lse, math.log(4)))
+
+
+@pytest.mark.parametrize("batch", [49, 80])
+def test_v32_h64_page_stride_suffix(batch):
+    # The same valid stream can end in a long -1 suffix or contain holes.
+    # Compare both under one cached schedule and check the schedule against
+    # the ordinary metadata builder used for contiguous pages.
+    pages = 8 * batch
+    raw = _v32_packed_raw(pages * 65, fill=0x7f).view(pages, 65, 1, 656)
+    raw[::2, :64, :, :512] = 0x38
+    raw[1::2, :64, :, :512] = 0x40
+    cache = raw.cuda().view(torch.float8_e4m3fn)[:, :64]
+    q = torch.zeros((batch, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    base = torch.arange(batch, device="cuda", dtype=torch.int32)[:, None, None]
+    pos = torch.arange(2048, device="cuda", dtype=torch.int32)
+    count = 505 - (base * 53) % 250
+    ids = torch.where(pos < count, base * 512 + pos, -1)
+    holes = torch.full_like(ids, -1)
+    holes[..., 3::4] = ids[..., :512]
+    holes[..., 0] = pages * 64  # one beyond the last logical row
+
+    def decode(kv, indices, meta):
+        return flash_mla.flash_mla_with_kvcache(
+            q, kv, None, None, 512, meta, is_fp8_kvcache=True, indices=indices)
+
+    meta = flash_mla.get_mla_metadata()[0]
+    out, lse = decode(cache, ids, meta)
+    other, other_lse = decode(cache, holes, meta)
+    torch.testing.assert_close(other, out, rtol=0, atol=0)
+    torch.testing.assert_close(other_lse, lse, rtol=0, atol=0)
+    torch.testing.assert_close(lse, count.float().log().expand_as(lse))
+    reference = flash_mla.get_mla_metadata()[0]
+    decode(cache.contiguous(), ids, reference)
+    # Only the first five fields of each scheduler entry are defined.
+    assert torch.equal(meta.tile_scheduler_metadata[:, :5], reference.tile_scheduler_metadata[:, :5])
+    assert torch.equal(meta.num_splits, reference.num_splits)
+
+
+def test_v32_h64_page_stride_cancellation():
+    # The two probabilities round to the same BF16 value before normalization.
+    # Dropping their residual erases the small, nonzero result of P @ V.
+    batch = 49
+    raw = _v32_packed_raw(2 * 65, fill=0x7f).view(2, 65, 1, 656)
+    raw[0, 63, :, :512] = 0x50  # +8
+    raw[1, 0, :, :512] = 0xd0  # -8
+    cache = raw.cuda().view(torch.float8_e4m3fn)[:, :64]
+    q = torch.zeros((batch, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = 1 / 8192
+    ids = torch.full((batch, 1, 2048), -1, dtype=torch.int32, device="cuda")
+    ids[..., 0] = 63
+    ids[..., -1] = 64
+    metadata, splits = flash_mla.get_mla_metadata()
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, metadata, splits,
+        softmax_scale=1., is_fp8_kvcache=True, indices=ids)
+    x = 8 / 8192
+    torch.testing.assert_close(out, torch.full_like(out, 8 * math.tanh(x)), rtol=0.01, atol=1e-5)
+    torch.testing.assert_close(lse, torch.full_like(lse, math.log(2 * math.cosh(x))))
+
+
+def test_v32_h64_page_stride_compaction():
+    # Cross warp, tile and CTA boundaries, including an entirely empty row.
+    # A shared page can be referenced far more often than its capacity.
+    batch = 49
+    raw = _v32_packed_raw(65, fill=0x38)
+    raw[64, :512] = 0x7f
+    cache = raw.cuda().view(torch.float8_e4m3fn).view(1, 65, 1, 656)[:, :64]
+    q = torch.zeros((batch, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    counts = torch.tensor([0, 1, 31, 32, 33, 63, 64, 65, 511, 512, 513, 1023,
+                           1024, 1025, 1535, 1536, 1537, 2047, 2048], device="cuda")
+    counts = counts[torch.arange(batch, device="cuda") % counts.numel()]
+    # An odd stride permutes the 2048 positions without replacement.
+    slots = torch.arange(2048, device="cuda") * 997 % 2048
+    ids = torch.where(slots < counts[:, None, None], slots % 64, -1).int()
+    ids[0, 0, -1] = torch.iinfo(torch.int32).max
+    metadata, splits = flash_mla.get_mla_metadata()
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, metadata, splits,
+        is_fp8_kvcache=True, indices=ids)
+    expected = (counts > 0).to(out.dtype).view(batch, 1, 1, 1)
+    expected_lse = counts.float().log().masked_fill(counts == 0, math.inf)
+    torch.testing.assert_close(out, expected.expand_as(out), rtol=0, atol=0)
+    torch.testing.assert_close(lse, expected_lse.view(batch, 1, 1).expand_as(lse))
+
+
+def test_v32_h64_page_stride_compact_online_max():
+    # Compact 129 scattered keys into 64 + 64 + 1. The first channel rises
+    # from 1 to 3 to 8, so both later tiles must rescale the running sum and PV.
+    batch = 49
+    codes = torch.tensor([1., 2., 4.], dtype=torch.float32)
+    scales = torch.tensor([[1., 2., 1., 1.], [1.5, 0.5, 1., 1.], [2., 1., 0.5, 0.25]],
+                          dtype=torch.float32)
+    raw = _v32_packed_raw(3 * 65, fill=0x7f).view(3, 65, 1, 656)
+    raw[:, :64, :, :512] = codes.to(torch.float8_e4m3fn).view(torch.uint8)[:, None, None, None]
+    raw[:, :64, :, 512:528] = scales.view(torch.uint8)[:, None, None, :]
+    cache = raw.cuda().view(torch.float8_e4m3fn)[:, :64]
+    queries = torch.tensor([1., 0.5], dtype=torch.float32).repeat(32)
+    q = torch.zeros((batch, 1, 64, 576), dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = queries.cuda()
+    ids = torch.full((batch, 1, 2048), -1, dtype=torch.int32, device="cuda")
+    ids[..., ::16] = torch.arange(128, dtype=torch.int32, device="cuda")
+    ids[..., -1] = 128
+    out, lse = flash_mla.flash_mla_with_kvcache(
+        q, cache, None, None, 512, flash_mla.get_mla_metadata()[0],
+        softmax_scale=1., is_fp8_kvcache=True, indices=ids)
+
+    # Independent FP32 attention with one value per 128-channel scale group.
+    values = (codes[:, None] * scales).repeat_interleave(64, dim=0)[:129]
+    scores = queries[:, None] * values[:, 0]
+    expected = (scores.softmax(-1) @ values).repeat_interleave(128, dim=-1)
+    expected_lse = scores.logsumexp(-1)[:, None]
+    torch.testing.assert_close(out.float(), expected.cuda().expand_as(out), rtol=0.01, atol=0)
+    torch.testing.assert_close(lse, expected_lse.cuda().expand_as(lse), rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("heads,batch", [
     (128, 2), (128, 4), (128, 10), (128, 14), (128, 32),
     (64, 30), (64, 39),
