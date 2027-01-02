@@ -1162,11 +1162,11 @@ __device__ __forceinline__ void compute_attn_cpasync_m16n16_sm80(const Flash_fwd
         __syncthreads();
 
         const int64_t k_batch_stride = p.k_batch_stride;
-        const int k_row_stride = __ppu_read_firstlane(int(p.k_row_stride));
-        const int k_row_off = cp_row * k_row_stride + cp_c8;
+        const int64_t k_row_stride = p.k_row_stride;
+        const int64_t k_row_off = int64_t(cp_row) * k_row_stride + cp_c8;
         auto issue_k = [&](int tile16, int stg) {
             const int pg = __ppu_read_firstlane(__ldg(table + (tile16 >> 2)));
-            const int tile_off = __ppu_read_firstlane((tile16 & 3) * 16 * k_row_stride);
+            const int64_t tile_off = int64_t(tile16 & 3) * 16 * k_row_stride;
             const Bf16 *src = k_head_base + int64_t(pg) * k_batch_stride + tile_off + k_row_off;
             if (__builtin_expect(__ppu_read_firstlane((tile16 + 1) * 16 <= len), 1)) {
                 #pragma unroll

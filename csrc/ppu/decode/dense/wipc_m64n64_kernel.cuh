@@ -657,6 +657,17 @@ __device__ __forceinline__ void wg0_online_softmax_lazy8_sm80(WipcAiuSmem &smem,
                                                               float scale, int warp_m, int warp_n, int lane,
                                                               int row0, int row_pair, float (&rM)[2],
                                                               float (&rL)[2], uint32_t &exact_mode) {
+    if (__builtin_expect(__ppu_read_firstlane(scale <= 0.0f ? 1 : 0) != 0, 0)) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float v = rP(c, 0, nt);
+                if (__float_as_uint(v) != 0xff800000u) rP(c, 0, nt) = __fmul_rn(v, scale);
+            }
+        }
+        scale = 1.0f;
+    }
     float lmax[2] = {-INFINITY, -INFINITY};
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -791,6 +802,14 @@ template<typename RP>
 __device__ __forceinline__ void wg0_online_softmax_lazy8_2m4n_sm80(
     WipcAiuSmem &smem, RP &rP, int slot, int t, float scale, int wm, int wn, int lane,
     int row0, int rp, float (&rM)[2], float (&rL)[2], uint32_t &exact_mode) {
+    if (__builtin_expect(__ppu_read_firstlane(scale <= 0.0f ? 1 : 0) != 0, 0)) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float v = rP(c, 0, 0);
+            if (__float_as_uint(v) != 0xff800000u) rP(c, 0, 0) = __fmul_rn(v, scale);
+        }
+        scale = 1.0f;
+    }
     float lmax[2];
     #pragma unroll
     for (int j = 0; j < 2; ++j) {

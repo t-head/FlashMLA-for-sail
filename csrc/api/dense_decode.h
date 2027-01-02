@@ -63,8 +63,6 @@ dense_attn_decode_interface(
             kcache.stride(0), kcache.stride(2), kcache.stride(1),
             o_s0, o_s2, o_s1);
         const bool use_wipc = !use_cpasync_m16 &&
-            ((reinterpret_cast<uintptr_t>(o_ptr_chk) & 3u) == 0) &&
-            ((o_s1 & 1) == 0) &&
             use_dense_wipc_m64n64(dprops, bf16, seqlen_q, page_block_size, batch_size, kv_capacity);
 
         int block_size_n;
